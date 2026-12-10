@@ -20,6 +20,7 @@ import 'motion.dart';
 import 'pages/home_shell.dart' show shellLibraryPage;
 import 'progress.dart';
 import 'read_state.dart';
+import 'reader/reader_shortcuts.dart';
 import 'reader/reader_body.dart' show PagedBody;
 import 'reader/reader_page.dart' show clearReaderBookmarkCaches;
 import 'router.dart';
@@ -256,6 +257,18 @@ class _NextAppState extends ConsumerState<NextApp> with WidgetsBindingObserver {
               label: '我的',
               shortcut: const SingleActivator(LogicalKeyboardKey.digit4, meta: true),
               onSelected: () => goMain(Routes.profile),
+            ),
+          ],
+        ),
+        PlatformMenu(
+          label: '帮助',
+          menus: [
+            PlatformMenuItem(
+              label: '阅读快捷键',
+              onSelected: () {
+                final context = router.routerDelegate.navigatorKey.currentState?.overlay?.context;
+                if (context != null) showReaderShortcuts(context);
+              },
             ),
           ],
         ),

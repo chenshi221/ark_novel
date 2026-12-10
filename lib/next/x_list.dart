@@ -361,12 +361,13 @@ class XSegments<T> extends StatelessWidget {
 
 /// 一组小标签单选：标题在上，标签可以换行；[extra] 放在最后（比如「选择字体文件…」）
 class XChips<T> extends StatelessWidget {
-  const XChips({super.key, this.title, required this.value, required this.options, required this.onChanged, this.extra = const []});
+  const XChips({super.key, this.title, required this.value, required this.options, required this.onChanged, this.labelStyle, this.extra = const []});
 
   final String? title;
   final T? value; // null 时一个都不选中
   final Map<T, String> options;
   final ValueChanged<T> onChanged;
+  final TextStyle Function(T)? labelStyle;
   final List<Widget> extra;
 
   @override
@@ -386,7 +387,7 @@ class XChips<T> extends StatelessWidget {
                 AppPressScale(
                   scale: 0.96,
                   child: ChoiceChip(
-                    label: Text(e.value),
+                    label: Text(e.value, style: labelStyle?.call(e.key)),
                     selected: e.key == value,
                     showCheckmark: false,
                     selectedColor: scheme.primary.withValues(alpha: 0.14),

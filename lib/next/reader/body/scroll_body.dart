@@ -10,9 +10,15 @@ class ScrollBody extends StatefulWidget {
     this.highlight,
     required this.style,
     required this.margin,
+    this.ruleStyle = 0,
+    this.ruleOpacity = 0.3,
     this.paragraphSpacing = 0,
+    this.marginV = 0,
+    this.indent = 2,
+    this.textAlign = TextAlign.justify,
     this.title = '',
     this.headingAccent,
+    this.titleOptions = defaultTitleOptions,
     required this.startOffset,
     required this.onOffset,
     required this.onEnd,
@@ -34,6 +40,7 @@ class ScrollBody extends StatefulWidget {
     this.onUserInteract,
     this.showHeader = false,
     this.imageColorFilter,
+    this.imageTint,
   });
 
   final int tapZone;
@@ -45,19 +52,26 @@ class ScrollBody extends StatefulWidget {
   final VoidCallback? onUserInteract;
   final bool showHeader;
   final ColorFilter? imageColorFilter;
+  final Color? imageTint;
   final Chapter chapter;
   final SpanOf spanOf;
   final InlineSpan Function(int from, int to, (int, int)? hl)? spanOfHighlight;
   final ValueListenable<(int, int)?>? highlight;
   final TextStyle style;
   final double margin;
+  final int ruleStyle;
+  final double ruleOpacity;
   final double paragraphSpacing;
+  final double marginV;
+  final int indent;
+  final TextAlign textAlign;
   final List<HighlightEntry> userHighlights;
   final void Function(HighlightEntry)? onHighlightTap;
 
   /// 章节名，显示在正文开头
   final String title;
   final (Color, Widget Function(double width))? headingAccent;
+  final TitleOptions titleOptions;
   final int startOffset;
   final ValueChanged<int> onOffset;
 
@@ -87,6 +101,7 @@ class ScrollBody extends StatefulWidget {
 
 class _ScrollBodyState extends State<ScrollBody> {
   final _controller = ScrollController();
+  final _viewportKey = GlobalKey();
   final _imageList = GlobalKey();
   bool _internalJump = false;
   bool _autoOffsetPending = false;
@@ -97,7 +112,8 @@ class _ScrollBodyState extends State<ScrollBody> {
   Duration? _lastAutoReport;
   bool _reportScheduled = false;
   int _restoreToken = 0;
-  double? _layoutWidth;
+  Object? _layout;
+  int? _layoutAnchor;
 
   void _syncBlocks() {
     final text = widget.chapter.text;
@@ -142,7 +158,7 @@ class _ScrollBodyState extends State<ScrollBody> {
 
   double? _mountedContentYForOffset(int offset) {
     if (_blocks.isEmpty || !_controller.hasClients) return null;
-    final scrollRo = context.findRenderObject();
+    final scrollRo = _viewportKey.currentContext?.findRenderObject();
     if (scrollRo is! RenderBox) return null;
     final target = offset.clamp(0, widget.chapter.text.length);
     final scrollTopGlobal = scrollRo.localToGlobal(Offset.zero).dy;
@@ -150,9 +166,9 @@ class _ScrollBodyState extends State<ScrollBody> {
 
     for (final entry in _mountedBlocks.values) {
       // 字符偏移正好落在块末换行符时也归属该块末尾
-      if (target >= entry.start && target <= entry.end + 1) {
-        final ro = entry.key.currentContext?.findRenderObject();
-        if (ro is! RenderParagraph) continue;
+      if (target >= entry.start && target <= entry.end) {
+        final ro = _paragraphForKey(entry.key);
+        if (ro == null) continue;
         final localOff = (target - entry.start).clamp(0, entry.end - entry.start);
         final dy = ro.getOffsetForCaret(TextPosition(offset: localOff), Rect.zero).dy;
         return pixels + (ro.localToGlobal(Offset.zero).dy - scrollTopGlobal) + dy;
@@ -161,13 +177,14 @@ class _ScrollBodyState extends State<ScrollBody> {
     return null;
   }
 
-  void _jumpToOffset(int offset, {bool animate = false, int hopsLeft = 3, int? token, double? firstGuess}) {
+  void _jumpToOffset(int offset, {bool animate = false, int hopsLeft = 3, int? token, double? firstGuess, bool restoringLayout = false}) {
     if (!mounted || !_controller.hasClients) return;
     final tok = token ?? ++_restoreToken;
     final pos = _controller.position;
     final max = pos.maxScrollExtent;
     final target = offset.clamp(0, widget.chapter.text.length);
 
+    final jump = restoringLayout ? _jumpWithoutReporting : _controller.jumpTo;
     final exactY = _mountedContentYForOffset(target);
     if (exactY != null) {
       final to = (animate ? exactY - 80 : exactY).clamp(0.0, max);
@@ -180,7 +197,7 @@ class _ScrollBodyState extends State<ScrollBody> {
           }
         }
       } else {
-        _controller.jumpTo(to);
+        jump(to);
       }
       return;
     }
@@ -201,10 +218,10 @@ class _ScrollBodyState extends State<ScrollBody> {
       final step = math.max(pos.viewportDimension * 0.8, 240.0);
       guess = target < minStart ? (pos.pixels - step).clamp(0.0, max) : (pos.pixels + step).clamp(0.0, max);
     }
-    _controller.jumpTo(guess);
+    jump(guess);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted && tok == _restoreToken) {
-        _jumpToOffset(target, animate: animate, hopsLeft: hopsLeft - 1, token: tok);
+        _jumpToOffset(target, animate: animate, hopsLeft: hopsLeft - 1, token: tok, restoringLayout: restoringLayout);
       }
     });
   }
@@ -252,6 +269,7 @@ class _ScrollBodyState extends State<ScrollBody> {
       return false;
     }
     final next = (pos.pixels + dy).clamp(0.0, pos.maxScrollExtent);
+    _layoutAnchor = null;
     _jumpWithoutReporting(next);
     _autoOffsetPending = true;
     final now = WidgetsBinding.instance.currentSystemFrameTimeStamp;
@@ -420,7 +438,7 @@ class _ScrollBodyState extends State<ScrollBody> {
   }
 
   int _charAtTop() {
-    final scrollRo = context.findRenderObject();
+    final scrollRo = _viewportKey.currentContext?.findRenderObject();
     if (scrollRo is! RenderBox) return 0;
     final top = scrollRo.localToGlobal(Offset.zero).dy;
     final sliver = _imageSliver;
@@ -436,8 +454,8 @@ class _ScrollBodyState extends State<ScrollBody> {
     final indices = _mountedBlocks.keys.toList()..sort();
     for (final idx in indices) {
       final entry = _mountedBlocks[idx]!;
-      final ro = entry.key.currentContext?.findRenderObject();
-      if (ro is! RenderParagraph) continue;
+      final ro = _paragraphForKey(entry.key);
+      if (ro == null) continue;
       final pTop = ro.localToGlobal(Offset.zero).dy;
       if (pTop + ro.size.height < top) continue;
       final y = top - pTop;
@@ -461,22 +479,23 @@ class _ScrollBodyState extends State<ScrollBody> {
     final hasText = c.hasBodyText;
     final mediaSize = MediaQuery.sizeOf(context);
     final width = mediaSize.width - widget.margin * 2;
-    // 侧栏开合或窗口变宽时，旧像素位置不再对应原段落。先取排版前的字符，再按新版面定位。
-    if (_layoutWidth != null && _layoutWidth != width && _controller.hasClients && _controller.position.pixels > 0) {
-      final anchor = _charAtTop();
+    // 连续调整排版时保留第一次调整前的字符，直到用户实际移动读位。
+    final layout = (width, PaginateCache.normalizeStyle(widget.style), widget.indent, widget.marginV, widget.paragraphSpacing, widget.textAlign, hasText ? widget.titleOptions : null);
+    if (_layout != null && _layout != layout && _controller.hasClients && _controller.position.pixels > 0) {
+      final anchor = _layoutAnchor ??= _charAtTop();
       final token = ++_restoreToken;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (!_ownsNav || token != _restoreToken) return;
         if (anchor > c.text.length && c.images.isNotEmpty) {
           _restoreImage((anchor - c.text.length - 1).clamp(0, c.images.length - 1), token);
         } else {
-          _jumpToOffset(anchor, token: token);
+          _jumpToOffset(anchor, token: token, restoringLayout: true);
         }
       });
     }
-    _layoutWidth = width;
+    _layout = layout;
     final imgDecodeSize = Size(math.max(1.0, width), math.max(1.0, mediaSize.height));
-    final head = hasText ? PaginateCache.headingHeightCached(widget.title, widget.style, width) : 0.0;
+    final head = hasText ? PaginateCache.headingHeightCached(widget.title, widget.style, width, options: widget.titleOptions) : 0.0;
     final viewPadding = MediaQuery.viewPaddingOf(context);
     final padTop = viewPadding.top + (widget.showHeader ? 36 : 24);
     final bottomPad = viewPadding.bottom + 48; // 底部留出页脚的高度，别挡字
@@ -486,6 +505,7 @@ class _ScrollBodyState extends State<ScrollBody> {
 
     return NotificationListener<ScrollNotification>(
       onNotification: (n) {
+        if (n is ScrollUpdateNotification && !_internalJump) _layoutAnchor = null;
         if (n is ScrollStartNotification && n.dragDetails != null) {
           _restoreToken++;
           widget.onUserInteract?.call();
@@ -537,15 +557,17 @@ class _ScrollBodyState extends State<ScrollBody> {
           marked: widget.marked,
           color: widget.style.color ?? Colors.grey,
           top: viewPadding.top,
-          child: widget.wrap(
-            CustomScrollView(
+          child: Padding(
+            padding: EdgeInsets.symmetric(vertical: widget.marginV),
+            child: widget.wrap(CustomScrollView(
+              key: _viewportKey,
               controller: _controller,
               slivers: [
                 if (head > 0)
                   SliverPadding(
                     padding: EdgeInsets.fromLTRB(widget.margin, padTop, widget.margin, hasText ? 0 : textBottomPad),
                     sliver: SliverToBoxAdapter(
-                      child: chapterHeading(widget.title, widget.style, width, height: head, accent: widget.headingAccent),
+                      child: chapterHeading(widget.title, widget.style, width, height: head, accent: widget.headingAccent, options: widget.titleOptions),
                     ),
                   )
                 else
@@ -563,6 +585,9 @@ class _ScrollBodyState extends State<ScrollBody> {
                           start: start,
                           end: end,
                           bottomSpacing: gap,
+                          ruleStyle: widget.ruleStyle,
+                          ruleColor: (widget.style.color ?? Colors.black).withValues(alpha: (widget.style.color?.a ?? 1) * widget.ruleOpacity),
+                          textAlign: widget.textAlign,
                           strut: strut,
                           spanOf: widget.spanOf,
                           spanOfHighlight: widget.spanOfHighlight,
@@ -588,6 +613,7 @@ class _ScrollBodyState extends State<ScrollBody> {
                           index: idx,
                           decodeSize: imgDecodeSize,
                           colorFilter: widget.imageColorFilter,
+                          tint: widget.imageTint,
                         ),
                       ),
                     ),
@@ -600,7 +626,7 @@ class _ScrollBodyState extends State<ScrollBody> {
                     ),
                   ),
               ],
-            ),
+            )),
           ),
         ),
       ),
@@ -614,7 +640,10 @@ class _ScrollTextBlock extends StatefulWidget {
     required this.index,
     required this.start,
     required this.end,
+    required this.ruleStyle,
+    required this.ruleColor,
     required this.bottomSpacing,
+    required this.textAlign,
     required this.strut,
     required this.spanOf,
     required this.spanOfHighlight,
@@ -626,7 +655,10 @@ class _ScrollTextBlock extends StatefulWidget {
   final int index;
   final int start;
   final int end;
+  final int ruleStyle;
+  final Color ruleColor;
   final double bottomSpacing;
+  final TextAlign textAlign;
   final StrutStyle strut;
   final SpanOf spanOf;
   final InlineSpan Function(int from, int to, (int, int)? hl)? spanOfHighlight;
@@ -666,9 +698,10 @@ class _ScrollTextBlockState extends State<_ScrollTextBlock> {
 
   Widget _buildRich((int, int)? hl) {
     final span = widget.spanOfHighlight != null ? widget.spanOfHighlight!(widget.start, widget.end, hl) : widget.spanOf(widget.start, widget.end);
-    final rich = material.Text.rich(span, key: _key, textScaler: TextScaler.noScaling, strutStyle: widget.strut);
-    if (widget.bottomSpacing <= 0) return rich;
-    return Padding(padding: EdgeInsets.only(bottom: widget.bottomSpacing), child: rich);
+    final rich = material.Text.rich(span, key: _key, textAlign: widget.textAlign, textScaler: TextScaler.noScaling, strutStyle: widget.strut);
+    final text = _RuledText(style: widget.ruleStyle, color: widget.ruleColor, child: rich);
+    if (widget.bottomSpacing <= 0) return text;
+    return Padding(padding: EdgeInsets.only(bottom: widget.bottomSpacing), child: text);
   }
 
   @override

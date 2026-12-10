@@ -58,12 +58,23 @@ void main() {
     expect(syncPreference('r.bgImageOpacity', 0.86), isNull);
 
     // 页眉页脚字段
-    for (final k in ['r.headerLeft', 'r.headerRight', 'r.footerLeft', 'r.footerRight']) {
+    for (final k in ['r.headerLeft', 'r.headerRight', 'r.footerLeft', 'r.footerRight', 'r.headerCenter', 'r.footerCenter']) {
       expect(syncPreference(k, 0), 0, reason: k);
       expect(syncPreference(k, 6), 6, reason: k);
       expect(syncPreference(k, -1), isNull, reason: k);
-      expect(syncPreference(k, 7), isNull, reason: k);
+      expect(syncPreference(k, 7), 7, reason: k);
+      expect(syncPreference(k, 8), isNull, reason: k);
       expect(syncPreference(k, '1'), isNull, reason: k);
+    }
+
+    for (final k in ['r.frameStyle', 'r.ruleStyle']) {
+      expect(syncPreference(k, 3), 3);
+      expect(syncPreference(k, 4), isNull);
+    }
+    for (final k in ['r.frameOpacity', 'r.ruleOpacity']) {
+      expect(syncPreference(k, 0.1), 0.1);
+      expect(syncPreference(k, 1), 1.0);
+      expect(syncPreference(k, 0), isNull);
     }
 
     // 阅读目标

@@ -10,22 +10,26 @@ import 'package:ark_novel/models/common/charset_type.dart';
 import 'package:ark_novel/models/cat_chapter.dart';
 import 'package:ark_novel/models/cat_volume.dart';
 import 'package:ark_novel/models/common/wenku8_node.dart';
+import 'package:ark_novel/next/app.dart';
 import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/bookmarks.dart';
 import 'package:ark_novel/next/cache.dart';
 import 'package:ark_novel/next/characters.dart';
+import 'package:ark_novel/next/progress.dart';
+import 'package:ark_novel/next/volumes.dart';
 import 'package:ark_novel/next/rules.dart' show Mark, ReplaceRules;
 import 'package:ark_novel/next/hant.dart';
 import 'package:ark_novel/next/image_cache.dart';
 import 'package:ark_novel/next/pages/novel_page.dart';
 import 'package:ark_novel/next/reader/page_curl.dart';
 import 'package:ark_novel/next/reader/reader_body.dart';
+import 'package:ark_novel/next/reader/reader_gallery.dart';
 import 'package:ark_novel/next/reader/reader_page.dart';
 import 'package:ark_novel/next/reader/reader_sheets.dart';
 import 'package:ark_novel/next/reader/reader_tts.dart';
 import 'package:ark_novel/next/reader/tts_notice.dart';
 import 'package:ark_novel/next/reader/reader_chrome.dart';
-import 'package:ark_novel/next/routes.dart';
+import 'package:ark_novel/next/router.dart';
 import 'package:ark_novel/next/session.dart';
 import 'package:ark_novel/next/text.dart';
 import 'package:dio/dio.dart' show CancelToken;
@@ -153,6 +157,14 @@ class _StubNode extends NodeController {
 }
 
 void main() {
+  test('本章估时按剩余字数计算，速度不足时只显示本章进度', () {
+    expect(formatChapterEta(4000, 1000, null), '本章 25%');
+    expect(formatChapterEta(4000, 1000, 99), '本章 25%');
+    expect(formatChapterEta(0, 0, 500), '本章 0%');
+    expect(formatChapterEta(4000, 1000, 500), '本章约 6 分钟');
+    expect(formatChapterEta(4000, 4000, 500), '本章即将读完');
+  });
+
   test('朗读停止后同步释放正文及句表', () async {
     final tts = ReaderTtsController(engine: _NoopTtsEngine(), notice: _NoopNotice(), requestNotificationPermission: () {});
     addTearDown(tts.dispose);
@@ -243,6 +255,89 @@ void main() {
   tearDownAll(() async {
     await Hive.close();
     if (tempDir.existsSync()) tempDir.deleteSync(recursive: true);
+  });
+
+  testWidgets('全书插图按卷展示缓存，普通返回保留位置，去原文返回卷内当前图的章节和序号', (t) async {
+    t.view.devicePixelRatio = 1;
+    t.view.physicalSize = const Size(390, 800);
+    addTearDown(t.view.reset);
+    const aid = 'gallery';
+    const pictures = ['https://example.test/a', 'https://example.test/b'];
+    const text = '格式化后的正文';
+    final volumes = [
+      for (var i = 1; i < 13; i++) CatVolume(title: '第 $i 卷', chapters: []),
+      CatVolume(title: '第 13 卷', chapters: [CatChapter(cid: 'earlier', title: '插图')]),
+      CatVolume(title: '第 14 卷', chapters: [
+        CatChapter(cid: 'body', title: '正文'),
+        CatChapter(cid: 'illus', title: '插图'),
+        CatChapter(cid: 'locked', title: '插画'),
+      ]),
+    ];
+    await t.runAsync(() async {
+      await ChapterCache.put(aid, 'earlier', Content(text: '', images: ['https://example.test/old']));
+      await ChapterCache.put(aid, 'body', Content(text: text, images: pictures));
+    });
+    final loads = <String>[];
+    final saves = <GallerySource>[];
+    await t.pumpWidget(ProviderScope(
+      overrides: [
+        imageStoreProvider.overrideWithValue(_StubImageStore()),
+        chapterProvider((aid, 'body')).overrideWith((_) async => const Chapter(text: text, images: pictures, marks: [])),
+        for (final cid in ['illus', 'locked'])
+          chapterProvider((aid, cid)).overrideWith((_) async {
+            loads.add(cid);
+            return Chapter(text: '', images: cid == 'locked' ? [] : ['https://example.test/c'], marks: [], locked: cid == 'locked');
+          }),
+      ],
+      child: MaterialApp(home: Builder(builder: (context) => Scaffold(body: TextButton(
+        child: const material.Text('打开'),
+        onPressed: () async {
+          final source = await Navigator.of(context).push<GallerySource>(MaterialPageRoute(
+            builder: (_) => ReaderGallery(aid: aid, volumes: volumes, currentCid: 'body'),
+          ));
+          if (source != null) saves.add(source);
+        },
+      )))),
+    ));
+    Future<void> open() async {
+      await t.tap(find.text('打开'));
+      await t.pumpAndSettle();
+    }
+    await open();
+    expect(find.text('第 14 卷').hitTestable(), findsOneWidget);
+    expect(find.text('第 1 卷').hitTestable(), findsNothing);
+    expect(loads, isEmpty);
+    final missing = find.text('本卷插图未缓存，点击加载');
+    expect(missing, findsNWidgets(2));
+    await t.tap(missing.first);
+    await t.pumpAndSettle();
+    expect(loads, ['illus']);
+    await t.tap(missing);
+    await t.pumpAndSettle();
+    expect(find.text('章节受限'), findsOneWidget);
+    final scroll = t.widget<ListView>(find.byType(ListView)).controller!;
+    final position = scroll.offset;
+    await t.tap(find.bySemanticsLabel('插图 1').last);
+    await t.pumpAndSettle();
+    expect(find.text('1 / 3'), findsOneWidget);
+    await t.sendKeyEvent(LogicalKeyboardKey.escape);
+    await t.pumpAndSettle();
+    expect(scroll.offset, position);
+    await t.sendKeyEvent(LogicalKeyboardKey.escape);
+    await t.pumpAndSettle();
+    expect(saves, isEmpty);
+    expect(find.text('打开'), findsOneWidget);
+
+    await open();
+    await t.tap(find.bySemanticsLabel('插图 1').last);
+    await t.pumpAndSettle();
+    await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await t.pumpAndSettle();
+    expect(find.text('2 / 2'), findsOneWidget);
+    await t.tap(find.text('去原文'));
+    await t.pumpAndSettle();
+    expect(saves, [(cid: 'body', imageIndex: 1, offset: text.length + 2)]);
+    expect(find.text('打开'), findsOneWidget);
   });
 
   for (final cachedFirst in [true, false]) {
@@ -486,6 +581,238 @@ void main() {
       return Hive.box('session').put('incognito', true);
     });
 
+    testWidgets('阅读器外也能从帮助菜单打开阅读快捷键', (t) async {
+      final router = GoRouter(routes: [GoRoute(path: '/', builder: (_, _) => const Scaffold(body: TextField()))]);
+      addTearDown(router.dispose);
+      await t.pumpWidget(ProviderScope(overrides: [routerProvider.overrideWithValue(router)], child: const NextApp()));
+      await t.pumpAndSettle();
+      final menus = t.widget<PlatformMenuBar>(find.byType(PlatformMenuBar)).menus;
+      final help = menus.whereType<PlatformMenu>().singleWhere((menu) => menu.label == '帮助');
+      help.menus.singleWhere((item) => item.label == '阅读快捷键').onSelected!();
+      await t.pumpAndSettle();
+      expect(find.text('快捷键'), findsOneWidget);
+      expect(find.textContaining('Shift+空格'), findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    for (final platform in [TargetPlatform.android, TargetPlatform.macOS]) {
+      testWidgets('选字后先关闭选区，再退出阅读器（$platform）', (t) async {
+        await t.runAsync(() => Hive.box('session').putAll({'r.mode': 1, 'r.font': 0, 'r.dual': false}));
+        final router = GoRouter(
+          initialLocation: Routes.bookshelf,
+          routes: [
+            GoRoute(path: Routes.bookshelf, builder: (_, _) => const Scaffold(body: material.Text('书架首页'))),
+            GoRoute(path: '/reader', builder: (_, _) => const ReaderPage(aid: '1', cid: '401')),
+          ],
+        );
+        addTearDown(router.dispose);
+        await t.pumpWidget(ProviderScope(
+          overrides: [
+            chapterProvider(('1', '401')).overrideWith((_) async => const Chapter(text: '旅行日记', images: [], marks: [])),
+            novelProvider('1').overrideWith((_) => const Stream.empty()),
+            imageStoreProvider.overrideWithValue(_StubImageStore()),
+            sessionProvider.overrideWith(_StubSession.new),
+            nodeProvider.overrideWith(_StubNode.new),
+          ],
+          child: MaterialApp.router(routerConfig: router),
+        ));
+        await t.pumpAndSettle();
+        unawaited(router.push<void>('/reader'));
+        await t.pumpAndSettle();
+        final word = find.text('旅行日记', findRichText: true).first;
+        final point = t.getTopLeft(word) + const Offset(10, 10);
+        if (platform == TargetPlatform.macOS) {
+          await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+          await t.sendKeyEvent(LogicalKeyboardKey.slash);
+          await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+          await t.pumpAndSettle();
+          expect(find.text('快捷键'), findsOneWidget);
+          await t.tap(find.text('关闭'));
+          await t.pumpAndSettle();
+          await t.tapAt(point, kind: PointerDeviceKind.mouse, buttons: 2);
+        } else {
+          await t.longPressAt(point);
+        }
+        await t.pumpAndSettle();
+        expect(find.text('复制'), findsOneWidget);
+        Future<void> back() async {
+          if (platform == TargetPlatform.macOS) {
+            await t.sendKeyEvent(LogicalKeyboardKey.escape);
+          } else {
+            await t.binding.handlePopRoute();
+          }
+          await t.pumpAndSettle();
+        }
+        await back();
+        expect(find.text('复制'), findsNothing);
+        expect(find.byType(ReaderPage), findsOneWidget);
+        expect(t.widget<PagedBody>(find.byType(PagedBody)).hasSelection(), isFalse);
+        await back();
+        expect(find.text('书架首页'), findsOneWidget);
+      }, variant: TargetPlatformVariant.only(platform));
+    }
+
+    testWidgets('纯插图章内去原文后，⌘[ 回到同章原图页，不跳到上一章', (t) async {
+      const aid = 'gallery-illus';
+      final afterword = Chapter(text: List.generate(80, (i) => '后记第$i段。').join('\n'), images: const [], marks: const []);
+      final illus = Chapter(text: '', images: [for (var i = 0; i < 12; i++) 'https://example.test/$i'], marks: const []);
+      await t.runAsync(() async {
+        await Hive.box('session').putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0});
+        await Volumes.saveCatalogue(aid, [
+          CatVolume(title: '第十四卷', chapters: [CatChapter(cid: 'after', title: '后记'), CatChapter(cid: 'illus', title: '插图')]),
+        ]);
+        await ChapterCache.put(aid, 'illus', Content(text: illus.text, images: illus.images));
+      });
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          chapterProvider((aid, 'after')).overrideWith((_) async => afterword),
+          chapterProvider((aid, 'illus')).overrideWith((_) async => illus),
+          novelProvider(aid).overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: const MaterialApp(home: ReaderPage(aid: aid, cid: 'illus')),
+      ));
+      await t.pumpAndSettle();
+      PagedBody body() => t.widget<PagedBody>(find.byType(PagedBody));
+      expect(body().chapter, same(illus));
+      final originalPage = body().nav!.page.value;
+      await t.tapAt(t.getCenter(find.byType(PagedBody)));
+      await t.pumpAndSettle();
+      await t.tap(find.byTooltip('全书插图'));
+      await t.pumpAndSettle();
+      await t.tap(find.bySemanticsLabel('插图 10'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('去原文'));
+      await t.pumpAndSettle();
+      expect(body().chapter, same(illus));
+      expect(body().nav!.page.value.$1, 9);
+      await t.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await t.sendKeyEvent(LogicalKeyboardKey.bracketLeft);
+      await t.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await t.pumpAndSettle();
+      expect(body().chapter, same(illus));
+      expect(body().nav!.page.value, originalPage);
+    });
+
+    testWidgets('阅读器看旧卷插图普通返回不保存进度，去原文后可用快捷键回到原页', (t) async {
+      const aid = 'gallery-reader';
+      const old = Chapter(text: '旧章', images: ['https://example.test/first', 'https://example.test/second'], marks: []);
+      final current = Chapter(text: List.generate(600, (i) => '旅行日记第$i段。').join('\n'), images: const [], marks: const []);
+      await t.runAsync(() async {
+        await Hive.box('session').putAll({'progress:$aid': ['current', 1500, 123], 'r.mode': 1, 'r.dual': false, 'r.font': 0});
+        await Volumes.saveCatalogue(aid, [
+          CatVolume(title: '旧卷', chapters: [CatChapter(cid: 'old', title: '插图')]),
+          CatVolume(title: '当前卷', chapters: [CatChapter(cid: 'current', title: '正文')]),
+        ]);
+        await ChapterCache.put(aid, 'old', Content(text: old.text, images: old.images));
+      });
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          chapterProvider((aid, 'current')).overrideWith((_) async => current),
+          chapterProvider((aid, 'old')).overrideWith((_) async => old),
+          novelProvider(aid).overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: const MaterialApp(home: ReaderPage(aid: aid, cid: 'current')),
+      ));
+      await t.pumpAndSettle();
+      PagedBody body() => t.widget<PagedBody>(find.byType(PagedBody));
+      final originalPage = body().nav!.page.value;
+      expect(originalPage.$1, greaterThan(0));
+      await t.tapAt(t.getCenter(find.byType(PagedBody)));
+      await t.pumpAndSettle();
+      await t.runAsync(() => Hive.box('session').put('incognito', false));
+      final originalTime = ReadingProgress.lastRead(aid);
+      final originalOffset = ReadingProgress.of(aid)!.offset;
+      Future<void> view() async {
+        await t.tap(find.byTooltip('全书插图'));
+        await t.pumpAndSettle();
+        await t.tap(find.bySemanticsLabel('插图 2'));
+        await t.pumpAndSettle();
+      }
+      await view();
+      await t.tap(find.byTooltip('关闭'));
+      await t.pumpAndSettle();
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(body().nav!.page.value, originalPage);
+      expect(ReadingProgress.lastRead(aid), originalTime);
+      expect(ReadingProgress.of(aid)!.offset, originalOffset);
+      await t.runAsync(() => Hive.box('session').put('incognito', true));
+      await view();
+      await t.tap(find.text('去原文'));
+      await t.pumpAndSettle();
+      expect(body().chapter, same(old));
+      expect(body().nav!.page.value.$1, 2);
+      expect(body().startOffset, old.text.length + 2);
+      await t.sendKeyDownEvent(LogicalKeyboardKey.metaLeft);
+      await t.sendKeyEvent(LogicalKeyboardKey.bracketLeft);
+      await t.sendKeyUpEvent(LogicalKeyboardKey.metaLeft);
+      await t.pumpAndSettle();
+      expect(body().chapter, same(current));
+      expect(body().nav!.page.value, originalPage);
+    });
+
+    testWidgets('手机底栏切换夜间，设置首行调字号后原句仍在当前页', (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(360, 800);
+      addTearDown(t.view.reset);
+      final box = Hive.box('session');
+      await t.runAsync(() => box.putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0, 'r.theme': 0, 'r.fontSize': 31.0}));
+      final chapter = Chapter(text: List.generate(80, (i) => '第$i段的旅行日记。').join('\n'), images: const [], marks: const []);
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          chapterProvider(('1', '401')).overrideWith((_) async => chapter),
+          novelProvider('1').overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: const MaterialApp(home: ReaderPage(aid: '1', cid: '401')),
+      ));
+      await t.pumpAndSettle();
+      final body = find.byType(PagedBody);
+      final nav = t.widget<PagedBody>(body).nav!;
+      nav.toPage!(4);
+      await t.pumpAndSettle();
+      final anchor = nav.previewOffset!(nav.page.value.$1.toDouble())!;
+      await t.tapAt(t.getCenter(body));
+      await t.pumpAndSettle();
+      Future<void> press(String label) async {
+        await t.runAsync(() async {
+          await t.tap(find.text(label).hitTestable());
+          await box.flush();
+        });
+        await t.pumpAndSettle();
+      }
+
+      await press('夜间');
+      expect(box.get('r.theme'), 2);
+      expect(t.widget<PagedBody>(body).imageTint, Colors.black.withValues(alpha: 0.2));
+      await press('日间');
+      expect(box.get('r.theme'), 0);
+      expect(t.widget<PagedBody>(body).imageTint, isNull);
+      await press('设置');
+      expect(find.text('仅深色主题生效'), findsOneWidget);
+      expect(find.byIcon(Icons.check), findsOneWidget);
+      await press('A＋');
+      expect(box.get('r.fontSize'), 32.0);
+      expect(t.widget<TextButton>(find.widgetWithText(TextButton, 'A＋')).onPressed, isNull);
+      final page = nav.page.value.$1;
+      expect(nav.previewOffset!(page.toDouble()), lessThanOrEqualTo(anchor));
+      expect(nav.previewOffset!(page + 1.0), greaterThan(anchor));
+      await press('排版');
+      expect(t.widget<material.Text>(find.text('霞鹜文楷')).style?.fontFamily, 'LXGWWenKai');
+      expect(t.widget<material.Text>(find.text('思源宋体')).style?.fontFamily, 'NotoSerifSCBundled');
+      expect(t.widget<material.Text>(find.text('自选字体')).style?.fontFamily, isNull);
+      await press('翻页');
+      await press('A−');
+      expect(box.get('r.fontSize'), 31.0);
+    });
+
     testWidgets('两次主动跳页后可以逐次后退和前进，普通翻页不占历史', (t) async {
       await t.runAsync(() => Hive.box('session').putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0}));
       final chapter = Chapter(text: List.generate(600, (i) => '旅行日记第$i段。').join('\n'), images: const [], marks: const []);
@@ -599,7 +926,7 @@ void main() {
         t.view.physicalSize = Size(dual ? 1200 : 600, 800);
         t.view.devicePixelRatio = 1;
         addTearDown(t.view.reset);
-        await t.runAsync(() => Hive.box('session').putAll({'r.mode': mode, 'r.dual': dual, 'r.font': 0}));
+        await t.runAsync(() => Hive.box('session').putAll({'r.mode': mode, 'r.dual': dual, 'r.font': 0, 'r.footerLeft': 7}));
         final text = List.generate(160, (i) => '第$i段的旅行见闻。').join('\n');
         final chapter = Chapter(text: text, images: const [], marks: const []);
         await t.pumpWidget(ProviderScope(
@@ -615,6 +942,13 @@ void main() {
         await t.pumpAndSettle();
         await t.tapAt(Offset(dual ? 600 : 300, 400));
         await t.pumpAndSettle();
+        expect(find.text('本章 0%'), findsWidgets);
+        if (mode != 0) {
+          final footer = t.widgetList<material.Text>(find.byType(material.Text)).map((w) => w.data ?? '')
+              .firstWhere((line) => RegExp(r'^\d+/\d+ · 本卷 ').hasMatch(line));
+          final total = footer.split('/')[1].split(' ').first;
+          expect(find.text(dual ? '1–2 / $total' : '1 / $total'), findsOneWidget);
+        }
         final slider = t.widget<Slider>(find.byType(Slider));
         final target = mode == 0 ? 51.0 : (slider.max / 2).roundToDouble();
         final preview = find.byKey(const ValueKey('reader_scrub_preview'));
@@ -643,7 +977,10 @@ void main() {
         await t.pumpAndSettle();
         expect(preview, findsNothing);
         if (scrollNav != null) expect(scrollNav.scrollFraction!(), greaterThan(initialFraction!));
-        if (mode != 0) expect(t.widget<PagedBody>(find.byType(PagedBody)).nav!.page.value.$1, target.round());
+        if (mode != 0) {
+          expect(t.widget<PagedBody>(find.byType(PagedBody)).nav!.page.value.$1, target.round());
+          expect(find.text(dual ? '返回第 1–2 页' : '返回第 1 页'), findsOneWidget);
+        }
       });
     }
 
@@ -927,6 +1264,8 @@ void main() {
       await t.pumpAndSettle();
       expect(find.text('1 / 2'), findsOneWidget);
 
+      expect(find.text('去原文'), findsNothing);
+
       // 左滑切到第 2 张
       await t.fling(find.byType(PageView), const Offset(-400, 0), 1000);
       await t.pumpAndSettle();
@@ -1092,7 +1431,7 @@ void main() {
     });
 
     testWidgets('暖色护眼带插图章不退化为全屏 ColorFiltered，仅对插图施加局部滤镜', (t) async {
-      await t.runAsync(() => Hive.box('session').putAll({'r.warm': 0.35, 'r.mode': 0, 'r.fullscreen': false, 'incognito': true}));
+      await t.runAsync(() => Hive.box('session').putAll({'r.warm': 0.35, 'r.theme': 4, 'r.mode': 0, 'r.fullscreen': false, 'incognito': true}));
       const illustrated = Chapter(text: '　　带插图正文段落。', images: ['https://pic.wenku8.com/w1.jpg'], marks: []);
 
       await t.pumpWidget(
@@ -1111,7 +1450,8 @@ void main() {
       final filters = find.byType(ColorFiltered);
       expect(filters, findsOneWidget);
       expect(find.descendant(of: filters, matching: find.byType(ScrollBody)), findsNothing);
-      expect(find.descendant(of: filters, matching: find.byType(Image)), findsOneWidget);
+      final image = t.widget<Image>(find.descendant(of: filters, matching: find.byType(Image)));
+      expect(image.color, Colors.black.withValues(alpha: 0.2));
     });
 
     test('Bookmarks 索引缓存：has 零分配精确匹配且 toggle / remove / 外部写入自动失效', () async {

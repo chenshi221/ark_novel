@@ -334,6 +334,7 @@ class _ReaderScrollChromeBar extends StatelessWidget {
     required this.hasCustomBg,
     required this.margin,
     required this.edgePad,
+    required this.centerField,
     required this.leftField,
     required this.rightField,
     required this.chapterTitle,
@@ -343,6 +344,7 @@ class _ReaderScrollChromeBar extends StatelessWidget {
     required this.chapter,
     required this.volumeProgress,
     required this.volumeEta,
+    required this.chapterPace,
   });
 
   final bool isHeader;
@@ -350,6 +352,7 @@ class _ReaderScrollChromeBar extends StatelessWidget {
   final bool hasCustomBg;
   final double margin;
   final double edgePad;
+  final int centerField;
   final int leftField;
   final int rightField;
   final String chapterTitle;
@@ -359,6 +362,7 @@ class _ReaderScrollChromeBar extends StatelessWidget {
   final Chapter chapter;
   final double Function(double) volumeProgress;
   final String? Function(double)? volumeEta;
+  final int? chapterPace;
 
   @override
   Widget build(BuildContext context) {
@@ -380,8 +384,9 @@ class _ReaderScrollChromeBar extends StatelessWidget {
                 final imgs = chapter.images.length;
                 final frac = len > 0 ? (currentPos / len).clamp(0.0, 1.0) : (imgs > 1 && currentPos > 0 ? ((currentPos - 1) / (imgs - 1)).clamp(0.0, 1.0) : 0.0);
                 final volPct = (volumeProgress(frac) * 100).floor();
-                final needEta = leftField == ReaderChromeField.volumeEta || rightField == ReaderChromeField.volumeEta;
+                final needEta = centerField == ReaderChromeField.volumeEta || leftField == ReaderChromeField.volumeEta || rightField == ReaderChromeField.volumeEta;
                 return ReaderChromeRow(
+                  centerField: centerField,
                   leftField: leftField,
                   rightField: rightField,
                   style: TextStyle(fontSize: 11, color: palette.fg.withValues(alpha: 0.5)),
@@ -389,6 +394,7 @@ class _ReaderScrollChromeBar extends StatelessWidget {
                   bookTitle: bookTitle,
                   status: status,
                   pageProgress: '本章 ${(frac * 100).floor()}% · 本卷 $volPct%',
+                  chapterEta: formatChapterEta(len, currentPos, chapterPace),
                   volumeEta: needEta ? (volumeEta?.call(frac) ?? '本卷 $volPct%') : '',
                   volumeProgressText: '本卷 $volPct%',
                 );
@@ -490,4 +496,36 @@ Future<({String action, String note, int color})?> _showHighlightEditDialog(Buil
   WidgetsBinding.instance.addPostFrameCallback((_) => controller.dispose());
   if (action == null) return null;
   return (action: action, note: note, color: colorIdx);
+}
+
+
+/// 工具栏也可能由系统手势单独关闭，跟随浮层生命周期同步返回键状态。
+class _ReaderSelectionMenu extends StatefulWidget {
+  const _ReaderSelectionMenu({required this.onVisibility, required this.child});
+
+  final ValueChanged<bool> onVisibility;
+  final Widget child;
+
+  @override
+  State<_ReaderSelectionMenu> createState() => _ReaderSelectionMenuState();
+}
+
+class _ReaderSelectionMenuState extends State<_ReaderSelectionMenu> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.onVisibility(true);
+    });
+  }
+
+  @override
+  void dispose() {
+    final notify = widget.onVisibility;
+    WidgetsBinding.instance.addPostFrameCallback((_) => notify(false));
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }

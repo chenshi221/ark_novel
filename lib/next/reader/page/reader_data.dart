@@ -325,17 +325,25 @@ Future<List<int>> paginateReaderBookmarks({
   required Size box,
   required String title,
   required double paragraphSpacing,
+  int indent = 2,
+  TextAlign textAlign = TextAlign.start,
+  TitleOptions options = defaultTitleOptions,
 }) {
+  final head = PaginateCache.pageHeadingHeight(title, style, box, options);
   final cached = PaginateCache.peek(
     text: text,
     style: style,
     size: box,
+    firstTop: head,
+    options: options,
     title: title,
+    indent: indent,
+    textAlign: textAlign,
     paragraphSpacing: paragraphSpacing,
   );
   if (cached != null) return Future<List<int>>.value(cached);
 
-  final key = (text, PaginateCache.normalizeStyle(style), box, title, paragraphSpacing);
+  final key = (text, PaginateCache.normalizeStyle(style), box, title, paragraphSpacing, indent, textAlign, options);
   final pending = _bookmarkJobs[key];
   if (pending != null) {
     pending.waiters.add(active);
@@ -353,13 +361,15 @@ Future<List<int>> paginateReaderBookmarks({
         completer.complete(const []);
         return;
       }
-      final head = PaginateCache.headingHeightCached(title, style, box.width);
       final starts = PaginateCache.paginateCached(
         text: text,
         style: style,
         size: box,
         title: title,
         firstTop: head,
+        indent: indent,
+        textAlign: textAlign,
+        options: options,
         paragraphSpacing: paragraphSpacing,
         strut: readerStrut(style),
       );
@@ -383,7 +393,7 @@ Future<(int, int)?> _bookmarkPage(WidgetRef ref, Future<Chapter> chapter, String
   // 这次运行里排过版就直接用正文实际的版面（弹窗里的边距和阅读页不一样，不能自己算）；
   // 否则照 PagedBody 的算法：上下各留出标题 / 页脚的位置，宽屏开双页时一屏两页
   final fallbackCols = prefs.dual && size.width >= 900 ? 2 : 1;
-  final (box, cols) = layout ?? (Size(size.width / fallbackCols - prefs.margin * 2, size.height - view.top - view.bottom - 72), fallbackCols);
+  final (box, cols) = layout ?? (Size(size.width / fallbackCols - prefs.margin * 2, size.height - view.top - view.bottom - 72 - prefs.marginV * 2), fallbackCols);
   final starts = !c.hasBodyText
       ? const <int>[]
       : await paginateReaderBookmarks(
@@ -393,6 +403,9 @@ Future<(int, int)?> _bookmarkPage(WidgetRef ref, Future<Chapter> chapter, String
           box: box,
           title: title,
           paragraphSpacing: prefs.paragraphSpacing,
+          indent: prefs.indent,
+          textAlign: prefs.justify ? TextAlign.justify : TextAlign.start,
+          options: prefs.titleOptions,
         );
   if (!active()) return null;
   final total = starts.length + c.images.length;

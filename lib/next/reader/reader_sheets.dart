@@ -31,6 +31,8 @@ class ReaderPalette {
 
   final Color bg;
   final Color fg;
+
+  bool get isDark => ThemeData.estimateBrightnessForColor(bg) == Brightness.dark;
 }
 
 /// 「晴空」背景的章节标题色和装饰小旗色。
@@ -45,6 +47,12 @@ ReaderPalette readerPaletteOf(ReaderPrefs prefs, ColorScheme scheme) => switch (
   5 => const ReaderPalette(Color(0xFFF4ECDC), Color(0xFF3B2C20)), // 晴空：云朵的米白底、深褐字，章节标题赭红带旗
   _ => ReaderPalette(scheme.surface, scheme.onSurface),
 };
+
+ReaderPrefs toggleReaderNight(ReaderPrefs prefs, ColorScheme appScheme) {
+  if (!readerPaletteOf(prefs, appScheme).isDark) return prefs.copyWith(theme: 2, dayTheme: prefs.theme);
+  final day = prefs.copyWith(theme: prefs.dayTheme);
+  return readerPaletteOf(day, appScheme).isDark ? prefs.copyWith(theme: const ReaderPrefs().theme) : day;
+}
 
 /// 章节标题的颜色和标题下的装饰线：「晴空」背景是三角旗；角色主题是蜡笔线加小图案（发色按正文背景深浅挑）；其余没有。
 (Color, Widget Function(double))? readerHeadingAccent(BuildContext context, ReaderPrefs prefs, ReaderPalette palette) {
@@ -752,6 +760,7 @@ Future<void> showReaderTtsSheet(
 Future<void> showReaderSettingsSheet(
   BuildContext hostContext, {
   required int initialTab,
+  Widget Function(ReaderPrefs, Widget)? filterPreview,
   bool sidebarOpen = false,
   VoidCallback? onToggleSidebar,
   required ValueChanged<int> onTabChanged,
@@ -759,6 +768,7 @@ Future<void> showReaderSettingsSheet(
   required Future<void> Function() onOpenMoreSettings,
 }) {
   var currentTab = initialTab;
+  var showTitlePresets = false;
   ProviderContainer? hostContainer;
   try {
     hostContainer = ProviderScope.containerOf(hostContext, listen: false);
@@ -773,6 +783,7 @@ Future<void> showReaderSettingsSheet(
           final prefs = ref.watch(readerPrefsProvider);
           void set(ReaderPrefs p) => ref.read(readerPrefsProvider.notifier).update(p);
           void preview(ReaderPrefs p) => ref.read(readerPrefsProvider.notifier).preview(p);
+          void setFontSize(double value) => set(prefs.copyWith(fontSize: value));
           final android = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
           final app = Theme.of(context);
           final pal = readerPaletteOf(prefs, app.colorScheme);
@@ -796,6 +807,35 @@ Future<void> showReaderSettingsSheet(
                     height: MediaQuery.sizeOf(context).height * 0.56,
                     child: Column(
                       children: [
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: Row(children: [
+                            TextButton(
+                              onPressed: prefs.fontSize > 14 ? () => setFontSize((prefs.fontSize.round() - 1).clamp(14, 32).toDouble()) : null,
+                              style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+                              child: const Text('A−', semanticsLabel: '减小字号'),
+                            ),
+                            Text('${prefs.fontSize.round()}'),
+                            TextButton(
+                              onPressed: prefs.fontSize < 32 ? () => setFontSize((prefs.fontSize.round() + 1).clamp(14, 32).toDouble()) : null,
+                              style: TextButton.styleFrom(minimumSize: const Size(44, 44)),
+                              child: const Text('A＋', semanticsLabel: '增大字号'),
+                            ),
+                            const SizedBox(width: 8),
+                            const Icon(Icons.brightness_6_outlined, size: 18),
+                            Expanded(
+                              child: Semantics(
+                                label: hz(context, '页面亮度'),
+                                child: Slider(
+                                  min: 0.3, max: 1, divisions: 14, value: (1 - prefs.dim).clamp(0.3, 1.0),
+                                  label: '${((1 - prefs.dim) * 100).round()}%',
+                                  onChanged: (v) => preview(prefs.copyWith(dim: 1 - v)),
+                                  onChangeEnd: (v) => set(prefs.copyWith(dim: 1 - v)),
+                                ),
+                              ),
+                            ),
+                          ]),
+                        ),
                         Row(mainAxisAlignment: MainAxisAlignment.center, children: [
                           if (prefs.wideSidebar && MediaQuery.sizeOf(hostContext).width >= 900 && onToggleSidebar != null)
                             IconButton(
@@ -859,7 +899,17 @@ Future<void> showReaderSettingsSheet(
                                                             final p = readerPaletteOf(prefs.copyWith(theme: i), app.colorScheme);
                                                             return DecoratedBox(
                                                               decoration: BoxDecoration(shape: BoxShape.circle, color: p.bg, border: Border.all(color: scheme.outline)),
-                                                              child: Center(child: Text('文', style: TextStyle(fontSize: 14, color: i == 5 ? readerSkyAccent.$1 : p.fg))),
+                                                              child: Stack(alignment: Alignment.center, fit: StackFit.expand, children: [
+                                                                Center(child: Text('文', style: TextStyle(fontSize: 14, color: i == 5 ? readerSkyAccent.$1 : p.fg))),
+                                                                if (prefs.theme == i)
+                                                                  Positioned(
+                                                                    right: 0, bottom: 0,
+                                                                    child: DecoratedBox(
+                                                                      decoration: BoxDecoration(color: scheme.primary, shape: BoxShape.circle),
+                                                                      child: Icon(Icons.check, size: 14, color: scheme.onPrimary),
+                                                                    ),
+                                                                  ),
+                                                              ]),
                                                             );
                                                           },
                                                         ),
@@ -878,8 +928,15 @@ Future<void> showReaderSettingsSheet(
                                           ],
                                         ),
                                       ),
-                                      // 越往左越暗：滑块值是亮度，存的是遮罩不透明度
-                                      XSlider(compact: true, title: '页面亮度', label: '${((1 - prefs.dim) * 100).round()}%', slider: Slider(min: 0.3, max: 1.0, divisions: 14, value: (1 - prefs.dim).clamp(0.3, 1.0), onChanged: (v) => preview(prefs.copyWith(dim: 1 - v)), onChangeEnd: (v) => set(prefs.copyWith(dim: 1 - v)))),
+                                      XSlider(
+                                        title: '夜间插图压暗',
+                                        label: pal.isDark ? '${(prefs.nightImageDim * 100).round()}%' : '仅深色主题生效',
+                                        slider: Slider(
+                                          max: 0.6, divisions: 12, value: prefs.nightImageDim,
+                                          onChanged: pal.isDark ? (v) => preview(prefs.copyWith(nightImageDim: v)) : null,
+                                          onChangeEnd: pal.isDark ? (v) => set(prefs.copyWith(nightImageDim: v)) : null,
+                                        ),
+                                      ),
                                       if (android) ...[
                                         XSwitch(title: '独立屏幕亮度', help: '不跟随系统亮度，最高能调得比系统更亮；退出阅读后恢复。', value: prefs.customBrightness, onChanged: (v) => set(prefs.copyWith(customBrightness: v))),
                                         AppCollapse(
@@ -955,17 +1012,65 @@ Future<void> showReaderSettingsSheet(
                                             ],
                                           );
                                         }(),
+                                      const XGroupTitle('页面装饰'),
+                                      ExcludeFocus(
+                                        excluding: prefs.mode == 0,
+                                        child: IgnorePointer(
+                                          ignoring: prefs.mode == 0,
+                                          child: Opacity(
+                                            opacity: prefs.mode == 0 ? 0.45 : 1,
+                                            child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+                                              XChips<int>(
+                                                title: prefs.mode == 0 ? '版框（仅翻页模式）' : '版框',
+                                                value: prefs.frameStyle,
+                                                options: const {0: '无', 1: '单线', 2: '双线', 3: '外粗内细'},
+                                                onChanged: (v) => set(prefs.copyWith(frameStyle: v)),
+                                              ),
+                                              XSlider(
+                                                compact: true, title: '版框浓度', label: '${(prefs.frameOpacity * 100).round()}%',
+                                                slider: Slider(min: 0.1, max: 1, divisions: 18, value: prefs.frameOpacity,
+                                                  onChanged: prefs.mode == 0 ? null : (v) => preview(prefs.copyWith(frameOpacity: v)),
+                                                  onChangeEnd: (v) => set(prefs.copyWith(frameOpacity: v))),
+                                              ),
+                                            ]),
+                                          ),
+                                        ),
+                                      ),
+                                      XChips<int>(
+                                        title: '全文划线', value: prefs.ruleStyle,
+                                        options: const {0: '无', 1: '实线', 2: '虚线', 3: '点线'},
+                                        onChanged: (v) => set(prefs.copyWith(ruleStyle: v)),
+                                      ),
+                                      XSlider(
+                                        compact: true, title: '划线浓度', label: '${(prefs.ruleOpacity * 100).round()}%',
+                                        slider: Slider(min: 0.1, max: 1, divisions: 18, value: prefs.ruleOpacity,
+                                          onChanged: (v) => preview(prefs.copyWith(ruleOpacity: v)), onChangeEnd: (v) => set(prefs.copyWith(ruleOpacity: v))),
+                                      ),
                                     ],
                                     if (currentTab == 1) ...[
-                                      _LayoutSlider(title: '字号', label: (v) => '${v.round()}', min: 14, max: 32, divisions: 18, value: prefs.fontSize, onCommit: (v) => set(prefs.copyWith(fontSize: v))),
+                                      _LayoutSlider(title: '字号', label: (v) => '${v.round()}', min: 14, max: 32, divisions: 18, value: prefs.fontSize, onCommit: setFontSize),
                                       _LayoutSlider(title: '行距', label: (v) => v.toStringAsFixed(1), min: 1.3, max: 2.4, divisions: 11, value: prefs.lineHeight, onCommit: (v) => set(prefs.copyWith(lineHeight: v))),
                                       _LayoutSlider(title: '字间距', label: (v) => v == 0 ? '默认' : v.toStringAsFixed(1), min: -0.5, max: 4.0, divisions: 18, value: prefs.letterSpacing, onCommit: (v) => set(prefs.copyWith(letterSpacing: v))),
                                       _LayoutSlider(title: '段间距', label: (v) => v <= 0 ? '紧排' : '${v.round()}', min: 0, max: 24, divisions: 12, value: prefs.paragraphSpacing, onCommit: (v) => set(prefs.copyWith(paragraphSpacing: v))),
-                                      _LayoutSlider(title: '页边距', label: (v) => '${v.round()}', min: 8, max: 48, divisions: 20, value: prefs.margin, onCommit: (v) => set(prefs.copyWith(margin: v))),
+                                      _LayoutSlider(title: '左右边距', label: (v) => '${v.round()}', min: 8, max: 48, divisions: 20, value: prefs.margin, onCommit: (v) => set(prefs.copyWith(margin: v))),
+                                      _LayoutSlider(title: '上下边距', label: (v) => '${v.round()}', min: 0, max: 48, divisions: 24, value: prefs.marginV, onCommit: (v) => set(prefs.copyWith(marginV: v))),
+                                      XSwitch(title: '两端对齐', value: prefs.justify, onChanged: (v) => set(prefs.copyWith(justify: v))),
+                                      XSegments<int>(
+                                        title: '段落缩进', value: prefs.indent, options: const {0: '无', 1: '1 字', 2: '2 字'},
+                                        onChanged: (v) => set(prefs.copyWith(indent: v)),
+                                      ),
                                       XChips<int>(
                                         title: '字体',
                                         value: prefs.font,
                                         options: FontStore.names,
+                                        labelStyle: (k) {
+                                          final font = FontStore.resolve(k);
+                                          return TextStyle(
+                                            inherit: false, fontFamily: font.family, fontFamilyFallback: font.fallback,
+                                            fontSize: 14, color: k == prefs.font ? scheme.primary : scheme.onSurface,
+                                            fontWeight: k == prefs.font ? FontWeight.w600 : FontWeight.w400,
+                                          );
+                                        },
                                         onChanged: (k) async {
                                           if (k == 2) {
                                             if (FontStore.customFamily == null && !await FontStore.pick()) return;
@@ -984,6 +1089,19 @@ Future<void> showReaderSettingsSheet(
                                             ),
                                         ],
                                       ),
+                                      XTile(
+                                        title: '标题样式',
+                                        subtitle: titlePresets[prefs.titleStyle].$1,
+                                        trailing: Icon(showTitlePresets ? Icons.expand_less : Icons.expand_more),
+                                        onTap: () => setSheet(() => showTitlePresets = !showTitlePresets),
+                                      ),
+                                      if (showTitlePresets) _TitlePresets(prefs, pal, readerHeadingAccent(hostContext, prefs, pal), set, filterPreview),
+                                      XChips<int>(title: '标题对齐', value: prefs.titleAlign, options: const {0: '跟随样式', 1: '靠左', 2: '居中'},
+                                          onChanged: (v) => set(prefs.copyWith(titleAlign: v))),
+                                      _LayoutSlider(title: '标题上方留白', label: (v) => '${v.round()} 行', min: 0, max: 3, divisions: 3,
+                                          value: prefs.titleTop.toDouble(), onCommit: (v) => set(prefs.copyWith(titleTop: v.round()))),
+                                      _LayoutSlider(title: '标题与正文间距', label: (v) => '${v.toStringAsFixed(1)} 倍字号', min: 0, max: 3, divisions: 15,
+                                          value: prefs.titleBottom, onCommit: (v) => set(prefs.copyWith(titleBottom: v))),
                                       XSwitch(title: '繁体', value: prefs.hant, onChanged: (v) => set(prefs.copyWith(hant: v))),
                                     ],
                                     if (currentTab == 2) ...[
@@ -1066,7 +1184,8 @@ Future<void> _showChromeFieldsSheet(BuildContext context, ThemeData sheetTheme) 
       builder: (context, ref, _) {
         final prefs = ref.watch(readerPrefsProvider);
         void set(ReaderPrefs p) => ref.read(readerPrefsProvider.notifier).update(p);
-        final isDefault = prefs.headerLeft == ReaderChromeField.chapterTitle &&
+        final isDefault = prefs.headerCenter == ReaderChromeField.empty && prefs.footerCenter == ReaderChromeField.empty &&
+            prefs.headerLeft == ReaderChromeField.chapterTitle &&
             prefs.headerRight == ReaderChromeField.empty &&
             prefs.footerLeft == ReaderChromeField.timeAndBattery &&
             prefs.footerRight == ReaderChromeField.pageOrProgress;
@@ -1090,8 +1209,10 @@ Future<void> _showChromeFieldsSheet(BuildContext context, ThemeData sheetTheme) 
                           onPressed: () => set(
                             prefs.copyWith(
                               headerLeft: ReaderChromeField.chapterTitle,
+                              headerCenter: ReaderChromeField.empty,
                               headerRight: ReaderChromeField.empty,
                               footerLeft: ReaderChromeField.timeAndBattery,
+                              footerCenter: ReaderChromeField.empty,
                               footerRight: ReaderChromeField.pageOrProgress,
                             ),
                           ),
@@ -1102,9 +1223,11 @@ Future<void> _showChromeFieldsSheet(BuildContext context, ThemeData sheetTheme) 
                   ),
                 ),
                 XChips<int>(title: '页眉左侧', value: prefs.headerLeft, options: ReaderChromeField.labels, onChanged: (v) => set(prefs.copyWith(headerLeft: v))),
+                XChips<int>(title: '页眉中间', value: prefs.headerCenter, options: ReaderChromeField.labels, onChanged: (v) => set(prefs.copyWith(headerCenter: v))),
                 XChips<int>(title: '页眉右侧', value: prefs.headerRight, options: ReaderChromeField.labels, onChanged: (v) => set(prefs.copyWith(headerRight: v))),
                 const XDivider(),
                 XChips<int>(title: '页脚左侧', value: prefs.footerLeft, options: ReaderChromeField.labels, onChanged: (v) => set(prefs.copyWith(footerLeft: v))),
+                XChips<int>(title: '页脚中间', value: prefs.footerCenter, options: ReaderChromeField.labels, onChanged: (v) => set(prefs.copyWith(footerCenter: v))),
                 XChips<int>(title: '页脚右侧', value: prefs.footerRight, options: ReaderChromeField.labels, onChanged: (v) => set(prefs.copyWith(footerRight: v))),
               ],
             ),
@@ -1114,6 +1237,45 @@ Future<void> _showChromeFieldsSheet(BuildContext context, ThemeData sheetTheme) 
     ),
   ),
 );
+
+class _TitlePresets extends StatelessWidget {
+  const _TitlePresets(this.prefs, this.palette, this.accent, this.onChanged, this.filterPreview);
+  final Widget Function(ReaderPrefs, Widget)? filterPreview;
+  final ReaderPrefs prefs;
+  final ReaderPalette palette;
+  final (Color, Widget Function(double))? accent;
+  final ValueChanged<ReaderPrefs> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final font = FontStore.resolve(prefs.font);
+    final body = readerStyle(prefs, palette.fg, family: font.family, fallback: font.fallback);
+    return Padding(padding: const EdgeInsets.symmetric(horizontal: 20), child: LayoutBuilder(builder: (context, box) {
+      final columns = (box.maxWidth / 260).floor().clamp(1, 3);
+      final width = (box.maxWidth - (columns - 1) * 8) / columns;
+      return Wrap(spacing: 8, runSpacing: 8, children: [
+        for (final (id, preset) in titlePresets.indexed)
+          SizedBox(width: width, child: Semantics(button: true, selected: id == prefs.titleStyle, child: InkWell(
+            onTap: () => onChanged(prefs.copyWith(titleStyle: id)),
+            child: DecoratedBox(decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: id == prefs.titleStyle ? accent?.$1 ?? palette.fg : palette.fg.withValues(alpha: .32), width: id == prefs.titleStyle ? 2 : 1),
+            ), child: Padding(padding: const EdgeInsets.all(12), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [Expanded(child: Text(preset.$1, style: const TextStyle(fontWeight: FontWeight.bold))),
+                if (id == prefs.titleStyle) Icon(Icons.check, size: 20, color: palette.fg)]),
+              Text(preset.$2),
+              const SizedBox(height: 14),
+              LayoutBuilder(builder: (context, inner) {
+                final sample = ColoredBox(color: palette.bg, child: chapterHeading('第十二章 灯塔来信', body, inner.maxWidth,
+                    accent: accent, options: prefs.copyWith(titleStyle: id).titleOptions));
+                return filterPreview?.call(prefs, sample) ?? sample;
+              }),
+            ]))),
+          ))),
+      ]);
+    }));
+  }
+}
 
 /// 字号、行距、页边距：拖动时只改数字，松手才生效。每改一档都要整章重新排版，拖动中每档都排一次会卡顿。
 class _LayoutSlider extends StatefulWidget {
@@ -1137,21 +1299,39 @@ class _LayoutSliderState extends State<_LayoutSlider> {
   @override
   Widget build(BuildContext context) {
     final v = (_dragging ?? widget.value).clamp(widget.min, widget.max);
+    final step = (widget.max - widget.min) / widget.divisions;
+    final tick = ((v - widget.min) / step).round();
+    Widget button(int delta) {
+      final next = (tick + delta).clamp(0, widget.divisions);
+      final enabled = delta < 0 ? v > widget.min : v < widget.max;
+      return SizedBox.square(
+        dimension: 40,
+        child: IconButton(
+          tooltip: hz(context, '${delta < 0 ? '减小' : '增大'}${widget.title}'),
+          onPressed: enabled ? () => widget.onCommit((widget.min + step * next).clamp(widget.min, widget.max)) : null,
+          icon: Icon(delta < 0 ? Icons.remove : Icons.add, size: 18),
+        ),
+      );
+    }
     return XSlider(
       compact: true,
       title: widget.title,
       label: widget.label(v),
-      slider: Slider(
-        min: widget.min,
-        max: widget.max,
-        divisions: widget.divisions,
-        value: v,
-        onChanged: (x) => setState(() => _dragging = x),
-        onChangeEnd: (x) {
-          setState(() => _dragging = null);
-          if (x != widget.value) widget.onCommit(x);
-        },
-      ),
+      slider: Row(children: [
+        button(-1),
+        Expanded(child: Slider(
+          min: widget.min,
+          max: widget.max,
+          divisions: widget.divisions,
+          value: v,
+          onChanged: (x) => setState(() => _dragging = x),
+          onChangeEnd: (x) {
+            setState(() => _dragging = null);
+            if (x != widget.value) widget.onCommit(x);
+          },
+        )),
+        button(1),
+      ]),
     );
   }
 }

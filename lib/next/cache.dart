@@ -311,6 +311,16 @@ class ChapterCache {
     }
   }
 
+  /// 插图墙只读图片地址，跳过正文解压。缺少缓存时由调用方决定是否提示联网。
+  static Future<List<String>?> cachedImages(String aid, String cid) async {
+    final hot = _hotChapters['$aid:$cid'];
+    if (hot != null) return hot.images;
+    if (!has(aid, cid)) return null;
+    await _pendingMutation;
+    final row = await (await ensureTextReady()).get('$aid:$cid');
+    return row is Map && row['i'] is List ? (row['i'] as List).cast<String>() : null;
+  }
+
   /// 缓存的一章；没有、或者存坏了（解压不了）返回 null，当作没缓存重新取。
   static Future<Content?> get(String aid, String cid) async {
     final key = '$aid:$cid';

@@ -22,8 +22,10 @@ class ReaderChromeField {
   static const int volumeEta = 5;
   static const int volumeProgress = 6;
 
+  static const int chapterEta = 7;
+
   static const int minValue = 0;
-  static const int maxValue = 6;
+  static const int maxValue = chapterEta;
 
   static const Map<int, String> labels = {
     empty: '留空',
@@ -33,6 +35,7 @@ class ReaderChromeField {
     pageOrProgress: '页码/进度',
     volumeEta: '本卷剩余时间',
     volumeProgress: '本卷进度',
+    chapterEta: '本章剩余时间',
   };
 }
 
@@ -40,16 +43,21 @@ class ReaderChromeField {
 /// 默认配置 `(headerLeft: 1, headerRight: 0, footerLeft: 3, footerRight: 4)` 与既有体验完全一致。
 class ReaderChromeConfig {
   const ReaderChromeConfig({
+    this.headerCenter = ReaderChromeField.empty,
     this.headerLeft = ReaderChromeField.chapterTitle,
     this.headerRight = ReaderChromeField.empty,
+    this.footerCenter = ReaderChromeField.empty,
     this.footerLeft = ReaderChromeField.timeAndBattery,
     this.footerRight = ReaderChromeField.pageOrProgress,
     this.bookTitle = '',
     this.volumeEta,
+    this.chapterPace,
   });
 
+  final int headerCenter;
   final int headerLeft;
   final int headerRight;
+  final int footerCenter;
   final int footerLeft;
   final int footerRight;
   final String bookTitle;
@@ -57,16 +65,20 @@ class ReaderChromeConfig {
   /// 根据本章进度比例（0~1）返回格式化的「本卷剩余预计时间」文本；数据不足时返回 null。
   final String? Function(double chapterFraction)? volumeEta;
 
-  bool get hasHeader => headerLeft != ReaderChromeField.empty || headerRight != ReaderChromeField.empty;
-  bool get hasFooter => footerLeft != ReaderChromeField.empty || footerRight != ReaderChromeField.empty;
+  final int? chapterPace;
+
+  bool get hasHeader => headerCenter != ReaderChromeField.empty || headerLeft != ReaderChromeField.empty || headerRight != ReaderChromeField.empty;
+  bool get hasFooter => footerCenter != ReaderChromeField.empty || footerLeft != ReaderChromeField.empty || footerRight != ReaderChromeField.empty;
   bool get needsVolumeEta =>
+      headerCenter == ReaderChromeField.volumeEta ||
       headerLeft == ReaderChromeField.volumeEta ||
       headerRight == ReaderChromeField.volumeEta ||
+      footerCenter == ReaderChromeField.volumeEta ||
       footerLeft == ReaderChromeField.volumeEta ||
       footerRight == ReaderChromeField.volumeEta;
 
-  /// 用于缓存键比较（忽略闭包实例差异，仅比较字段配置和书名）。
-  int get layoutSignature => Object.hash(headerLeft, headerRight, footerLeft, footerRight, bookTitle);
+  /// 用于缓存键比较（忽略闭包实例差异，比较影响页眉页脚显示的配置）。
+  int get layoutSignature => Object.hash(headerLeft, headerRight, footerLeft, footerRight, headerCenter, footerCenter, bookTitle, chapterPace);
 }
 
 /// 纯函数：根据已预统计的后续章节字数/章数估算本卷剩余阅读时间（秒），单章内翻页为 O(1)。
@@ -143,6 +155,17 @@ int? estimateVolumeRemainingSeconds({
   );
 }
 
+String formatChapterEta(int length, int offset, int? charsPerMinute) {
+  final read = offset.clamp(0, length);
+  if (length == 0 || charsPerMinute == null || charsPerMinute < 100 || charsPerMinute > 5000) {
+    return '本章 ${length == 0 ? 0 : read * 100 ~/ length}%';
+  }
+  final remaining = length - read;
+  if (remaining == 0) return '本章即将读完';
+  if (remaining < charsPerMinute) return '本章约 <1 分钟';
+  return '本章约 ${(remaining / charsPerMinute).round()} 分钟';
+}
+
 /// 格式化本卷剩余预计时间；当 [remainingSeconds] 为 null（数据不足）时优雅回退为本卷进度或空串。
 String formatVolumeEta(int? remainingSeconds, {double? fallbackVolumeProgress}) {
   if (remainingSeconds == null) {
@@ -158,7 +181,7 @@ String formatVolumeEta(int? remainingSeconds, {double? fallbackVolumeProgress}) 
   return m == 0 ? '本卷约剩 $h 小时' : '本卷约剩 $h 小时 $m 分';
 }
 
-/// 阅读器缓存的阅读速度快照（仅在配置了 `volumeEta` 字段时惰性计算，且每本书只读一次章节统计）。
+/// 阅读器缓存的阅读速度快照（仅在配置了剩余时间字段时惰性计算，且每本书只读一次章节统计）。
 class ReaderPaceSnapshot {
   const ReaderPaceSnapshot({this.charsPerMin, this.globalSecPerChapter});
 
@@ -296,13 +319,14 @@ String resolveVolumeEtaText({
   return formatVolumeEta(sec, fallbackVolumeProgress: volumeProgress);
 }
 
-/// 可自定义的页眉 / 页脚单行组件（支持左右两个字段槽位）。
+/// 可自定义的页眉 / 页脚单行组件（支持左、中、右三个字段槽位）。
 ///
 /// 章节名与书名使用 `material.Text` 绕开界面繁简转换（保持正文设置一致）；
 /// 时间、电量、进度与剩余时间走应用 [Text] 以跟随界面繁简。
 class ReaderChromeRow extends StatelessWidget {
   const ReaderChromeRow({
     super.key,
+    this.centerField = ReaderChromeField.empty,
     required this.leftField,
     required this.rightField,
     required this.style,
@@ -311,9 +335,11 @@ class ReaderChromeRow extends StatelessWidget {
     this.status,
     this.pageProgress = '',
     this.volumeEta = '',
+    this.chapterEta = '',
     this.volumeProgressText = '',
   });
 
+  final int centerField;
   final int leftField;
   final int rightField;
   final TextStyle style;
@@ -322,6 +348,7 @@ class ReaderChromeRow extends StatelessWidget {
   final ValueListenable<String>? status;
   final String pageProgress;
   final String volumeEta;
+  final String chapterEta;
   final String volumeProgressText;
 
   Widget? _buildSlot(int field, {required TextAlign align}) {
@@ -343,6 +370,8 @@ class ReaderChromeRow extends StatelessWidget {
       case ReaderChromeField.pageOrProgress:
         if (pageProgress.isEmpty) return null;
         return Text(pageProgress, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: align, style: style);
+      case ReaderChromeField.chapterEta:
+        return Text(chapterEta, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: align, style: style);
       case ReaderChromeField.volumeEta:
         if (volumeEta.isEmpty) return null;
         return Text(volumeEta, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: align, style: style);
@@ -358,6 +387,15 @@ class ReaderChromeRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final left = _buildSlot(leftField, align: TextAlign.start);
     final right = _buildSlot(rightField, align: TextAlign.end);
+    final center = _buildSlot(centerField, align: TextAlign.center);
+    if (center != null) {
+      if (left == null && right == null) return Center(child: center);
+      return Row(children: [
+        Expanded(child: left ?? const SizedBox.shrink()),
+        Expanded(child: center),
+        Expanded(child: right ?? const SizedBox.shrink()),
+      ]);
+    }
     if (left == null && right == null) return const SizedBox.shrink();
     return Row(
       children: [
