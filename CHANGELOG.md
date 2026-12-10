@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.12.0](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.11.2...ark_novel-v1.12.0) (2026-12-10)
+
+
+### Features
+
+* 正文支持两端对齐，可调段落缩进和上下边距 ([67f0d80](https://github.com/chenshi221/ark_novel/commit/67f0d802269d3f908ce4c72e928380e479c6e064))
+* 章节标题新增 8 种样式，可调对齐和上下留白 ([67f0d80](https://github.com/chenshi221/ark_novel/commit/67f0d802269d3f908ce4c72e928380e479c6e064))
+
 ## [1.11.2](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.11.1...ark_novel-v1.11.2) (2026-12-08)
 
 
