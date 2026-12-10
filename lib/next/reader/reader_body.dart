@@ -1,3 +1,4 @@
+import 'dart:ui' show BoxHeightStyle;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart' as material show Text;
@@ -17,6 +18,7 @@ import '../rules.dart';
 import '../settings.dart';
 import '../text.dart';
 import '../widgets.dart';
+import 'chapter_heading.dart';
 import 'page_curl.dart';
 import 'page_physics.dart';
 import 'paginator.dart';
@@ -24,8 +26,11 @@ import 'reader_bg.dart';
 import 'reader_chrome.dart';
 import 'reader_image_viewer.dart';
 
+export 'chapter_heading.dart' show chapterHeading, titlePresets;
+
 part 'body/scroll_body.dart';
 part 'body/paged_body.dart';
+part 'body/page_decoration.dart';
 
 /// 章节：正文（已套用替换规则、统一缩进）、插图地址、高亮位置。
 class Chapter {
@@ -93,7 +98,7 @@ class FlowPages {
 }
 
 /// 双页时一页显示页眉、页脚的哪部分：[full] 全部（单页、或只有这一边是正文），[left] 章节名和时间电量，[right] 页码进度。
-enum _Chrome { full, left, right }
+enum _Chrome { full, left, right, none }
 
 /// 往前翻章时用的"落在最后一页"标记（偏移量超出任何正文）。
 const kToEnd = 1 << 30;
@@ -117,6 +122,8 @@ TextStyle readerStyle(ReaderPrefs prefs, Color color, {String? family, List<Stri
 
 /// 正文每一行固定高度（字号 × 行距）：变色、高亮的字所在的行不会再比别的行高，切页和显示的行高才对得上。
 StrutStyle readerStrut(TextStyle s) => StrutStyle.fromTextStyle(s, forceStrutHeight: true);
+
+typedef ReaderPagePosition = (int, int, {int columns, int leadingSlots, int totalPages});
 
 /// 键盘（和其他外部操作）驱动翻页 / 滚动：正文组件把自己的动作挂到这里。
 class ReaderNav {
@@ -154,7 +161,18 @@ class ReaderNav {
   VoidCallback? reportAutoOffset;
 
   /// 翻页模式：当前第几屏（从 0 起）、共几屏，底部进度条用；滚动模式不用
-  final page = ValueNotifier<(int, int)>((0, 0));
+  final page = ValueNotifier<ReaderPagePosition>((0, 0, columns: 1, leadingSlots: 0, totalPages: 0));
+
+  String pageLabel(int screen, {bool withTotal = false}) {
+    final position = page.value;
+    final totalPages = position.totalPages;
+    if (totalPages == 0) return '—';
+    final start = screen * position.columns - position.leadingSlots + 1;
+    final first = start.clamp(1, totalPages);
+    final last = (start + position.columns - 1).clamp(1, totalPages);
+    final pages = first == last ? '$first' : '$first–$last';
+    return withTotal ? '$pages / $totalPages' : pages;
+  }
 
   /// 翻页模式跳到第几屏；滚动模式跳到本章的某个比例（0~1）
   void Function(int)? toPage;
@@ -227,6 +245,8 @@ InlineSpan buildSpan(
   (int, int)? hl,
   Color? hlColor,
   List<HighlightEntry> userHighlights = const [],
+  int indent = 2,
+  bool justify = false,
 ]) {
   if (from >= to) return TextSpan(style: base, text: '');
   final firstMark = c.marks.isEmpty ? 0 : _firstMarkOverlapping(c.marks, from);
@@ -235,7 +255,7 @@ InlineSpan buildSpan(
   final hasUser = firstUser < userHighlights.length && userHighlights[firstUser].start < to;
   final hasReading = hl != null && hl.$2 > from && hl.$1 < to;
   if (!hasMark && !hasUser && !hasReading) {
-    return TextSpan(style: base, text: c.text.substring(from, to));
+    return readerIndentSpan(c.text, from, to, base, indent, style: base, justify: justify);
   }
 
   final cuts = <int>{from, to};
@@ -300,7 +320,7 @@ InlineSpan buildSpan(
       );
     }
     if (reading) style = (style ?? const TextStyle()).copyWith(backgroundColor: (hlColor ?? Colors.amber).withValues(alpha: 0.35));
-    children.add(TextSpan(text: c.text.substring(a, b), style: style));
+    children.add(readerIndentSpan(c.text, a, b, base, indent, style: style, justify: justify));
   }
   return TextSpan(style: base, children: children);
 }
@@ -321,25 +341,6 @@ List<(int, int)> splitParagraphRanges(String text, int from, int to) {
     pStart = nl + 1;
   }
   return out;
-}
-
-/// 每章开头的章节标题，高度固定成 [headingHeight] 算的值（分页按这个高度给第一页留位置；调用方已算好时直接传 [height] 避免重复排版）。
-/// [accent]：标题染色，并在标题下面的留白里画一条装饰线（「晴空」背景的三角旗、角色主题的蜡笔线；不占额外高度，不影响分页）
-Widget chapterHeading(String title, TextStyle body, double width, {double? height, (Color, Widget Function(double width))? accent}) {
-  final text = material.Text(title, style: headingStyle(body).copyWith(color: accent?.$1), textScaler: TextScaler.noScaling);
-  return SizedBox(
-    height: height ?? headingHeight(title, body, width),
-    child: Align(
-      alignment: Alignment.topLeft,
-      child: accent == null
-          ? text
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [text, SizedBox(height: (body.fontSize ?? 18) * 0.35), accent.$2(math.min(width * 0.45, 160))],
-            ),
-    ),
-  );
 }
 
 /// 阅读点击：抬手确认翻页时消费这一次点击，避免 [SelectionArea] 把连点翻页当成双击选词。
@@ -537,10 +538,19 @@ class ReaderFooter extends StatelessWidget {
   );
 }
 
+// SelectionArea 中的 Text.rich 在 RenderParagraph 外还有 MouseRegion 等代理节点。
+RenderParagraph? _paragraphForKey(GlobalKey key) {
+  var render = key.currentContext?.findRenderObject();
+  while (render is RenderProxyBox) {
+    render = render.child;
+  }
+  return render is RenderParagraph ? render : null;
+}
+
 /// 查找屏幕位置 [global] 在 [key] 对应的段落中命中的全局字符偏移（未落在字形上返回 null）。
 int? _hitOffsetInKey(GlobalKey key, int base, Offset global) {
-  final ro = key.currentContext?.findRenderObject();
-  if (ro is! RenderParagraph) return null;
+  final ro = _paragraphForKey(key);
+  if (ro == null) return null;
   final local = ro.globalToLocal(global);
   if (local.dx < -2 || local.dy < -2 || local.dx > ro.size.width + 2 || local.dy > ro.size.height + 2) return null;
   final pos = ro.getPositionForOffset(local).offset;
@@ -655,7 +665,8 @@ Widget _readerImageWidget(
   int index = 0,
   Size? decodeSize,
   ColorFilter? colorFilter,
-}) => _ReaderIllustration(url: url, color: color, gallery: gallery, index: index, decodeSize: decodeSize, colorFilter: colorFilter);
+  Color? tint,
+}) => _ReaderIllustration(url: url, color: color, gallery: gallery, index: index, decodeSize: decodeSize, colorFilter: colorFilter, tint: tint);
 
 class _ReaderIllustration extends ConsumerStatefulWidget {
   const _ReaderIllustration({
@@ -665,6 +676,7 @@ class _ReaderIllustration extends ConsumerStatefulWidget {
     this.index = 0,
     this.decodeSize,
     this.colorFilter,
+    this.tint,
   });
 
   final String url;
@@ -673,6 +685,7 @@ class _ReaderIllustration extends ConsumerStatefulWidget {
   final int index;
   final Size? decodeSize;
   final ColorFilter? colorFilter;
+  final Color? tint;
 
   @override
   ConsumerState<_ReaderIllustration> createState() => _ReaderIllustrationState();
@@ -737,6 +750,7 @@ class _ReaderIllustrationState extends ConsumerState<_ReaderIllustration> {
       widget.url,
       fit: BoxFit.contain,
       decodeSize: widget.decodeSize,
+      tint: widget.tint,
       loading: _IllustrationPlaceholderTrack(
         onDelta: _onPlaceholderDelta,
         child: SizedBox(

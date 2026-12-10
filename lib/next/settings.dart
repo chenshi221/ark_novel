@@ -67,9 +67,12 @@ void applyOrientation(int v) => SystemChrome.setPreferredOrientations(switch (v)
   _ => const [DeviceOrientation.portraitUp],
 });
 
+typedef TitleOptions = ({int style, int align, int top, double bottom});
+const defaultTitleOptions = (style: 0, align: 0, top: 0, bottom: 1.2);
+
 /// 阅读器的外观和翻页方式。
 class ReaderPrefs {
-  const ReaderPrefs({this.fontSize = 18, this.lineHeight = 1.8, this.letterSpacing = 0, this.paragraphSpacing = 0, this.theme = 5, this.mode = 3, this.ttsRate = 0.5, this.margin = 22, this.font = 1, this.ttsPitch = 1.0, this.ttsVoice = '', this.ttsHighlight = true, this.ttsAutoNext = true, this.dual = true, this.wideSidebar = false, this.dim = 0, this.volumeKeys = true, this.tapZone = 0, this.tapInvert = 0, this.keepScreenOn = true, this.fullscreen = true, this.showStatus = true, this.skipRead = false, this.chapterToast = false, this.warm = 0, this.grayscale = false, this.invert = false, this.customBrightness = false, this.brightness = 0.5, this.volumeInvert = false, this.pageAnim = true, this.prefetch = 2, this.prefetchWifi = false, this.prefetchBook = false, this.hant = false, this.autoScrollSpeed = 60, this.autoTurnSeconds = 8, this.bgTexture = 0, this.bgImageOpacity = 0.35, this.headerLeft = 1, this.headerRight = 0, this.footerLeft = 3, this.footerRight = 4});
+  const ReaderPrefs({this.fontSize = 18, this.lineHeight = 1.8, this.letterSpacing = 0, this.paragraphSpacing = 0, this.theme = 5, this.mode = 3, this.font = 1, this.margin = 22, this.ttsRate = 0.5, this.ttsPitch = 1.0, this.ttsVoice = '', this.ttsHighlight = true, this.ttsAutoNext = true, this.dual = true, this.wideSidebar = false, this.dim = 0, this.volumeKeys = true, this.tapZone = 0, this.tapInvert = 0, this.keepScreenOn = true, this.fullscreen = true, this.showStatus = true, this.skipRead = false, this.chapterToast = false, this.warm = 0, this.grayscale = false, this.invert = false, this.customBrightness = false, this.brightness = 0.5, this.volumeInvert = false, this.pageAnim = true, this.prefetch = 2, this.prefetchWifi = false, this.prefetchBook = false, this.hant = false, this.autoScrollSpeed = 60, this.autoTurnSeconds = 8, this.bgTexture = 0, this.bgImageOpacity = 0.35, this.headerLeft = 1, this.headerRight = 0, this.footerLeft = 3, this.footerRight = 4, this.dayTheme = 5, this.nightImageDim = 0.2, this.justify = true, this.indent = 2, this.marginV = 0, this.headerCenter = 0, this.footerCenter = 0, this.frameStyle = 0, this.frameOpacity = 0.35, this.ruleStyle = 0, this.ruleOpacity = 0.3, this.titleStyle = 0, this.titleAlign = 0, this.titleTop = 0, this.titleBottom = 1.2});
 
   final double fontSize;
   final double lineHeight;
@@ -171,13 +174,30 @@ class ReaderPrefs {
   final int bgTexture;
   final double bgImageOpacity;
 
-  /// 页眉 / 页脚字段（0 留空、1 章节名、2 书名、3 时间与电量、4 页码/进度、5 本卷剩余时间、6 本卷进度）
+  /// 页眉 / 页脚字段（0 留空、1 章节名、2 书名、3 时间与电量、4 页码/进度、5 本卷剩余时间、6 本卷进度、7 本章剩余时间）
   final int headerLeft;
   final int headerRight;
   final int footerLeft;
   final int footerRight;
+  final int dayTheme;
+  final double nightImageDim;
+  final bool justify;
+  final int indent;
+  final double marginV;
 
-  ReaderPrefs copyWith({double? fontSize, double? lineHeight, double? letterSpacing, double? paragraphSpacing, int? theme, int? mode, double? ttsRate, double? margin, int? font, double? ttsPitch, String? ttsVoice, bool? ttsHighlight, bool? ttsAutoNext, bool? dual, bool? wideSidebar, double? dim, bool? volumeKeys, int? tapZone, int? tapInvert, bool? keepScreenOn, bool? fullscreen, bool? showStatus, bool? skipRead, bool? chapterToast, double? warm, bool? grayscale, bool? invert, bool? customBrightness, double? brightness, bool? volumeInvert, bool? pageAnim, int? prefetch, bool? prefetchWifi, bool? prefetchBook, bool? hant, double? autoScrollSpeed, int? autoTurnSeconds, int? bgTexture, double? bgImageOpacity, int? headerLeft, int? headerRight, int? footerLeft, int? footerRight}) => ReaderPrefs(
+  final int headerCenter;
+  final int footerCenter;
+  final int frameStyle;
+  final double frameOpacity;
+  final int ruleStyle;
+  final double ruleOpacity;
+
+  final int titleStyle;
+  final int titleAlign;
+  final int titleTop;
+  final double titleBottom;
+  TitleOptions get titleOptions => (style: titleStyle, align: titleAlign, top: titleTop, bottom: titleBottom);
+  ReaderPrefs copyWith({double? fontSize, double? lineHeight, double? letterSpacing, double? paragraphSpacing, int? theme, int? mode, int? font, double? margin, double? ttsRate, double? ttsPitch, String? ttsVoice, bool? ttsHighlight, bool? ttsAutoNext, bool? dual, bool? wideSidebar, double? dim, bool? volumeKeys, int? tapZone, int? tapInvert, bool? keepScreenOn, bool? fullscreen, bool? showStatus, bool? skipRead, bool? chapterToast, double? warm, bool? grayscale, bool? invert, bool? customBrightness, double? brightness, bool? volumeInvert, bool? pageAnim, int? prefetch, bool? prefetchWifi, bool? prefetchBook, bool? hant, double? autoScrollSpeed, int? autoTurnSeconds, int? bgTexture, double? bgImageOpacity, int? headerLeft, int? headerRight, int? footerLeft, int? footerRight, int? dayTheme, double? nightImageDim, bool? justify, int? indent, double? marginV, int? headerCenter, int? footerCenter, int? frameStyle, double? frameOpacity, int? ruleStyle, double? ruleOpacity, int? titleStyle, int? titleAlign, int? titleTop, double? titleBottom}) => ReaderPrefs(
     fontSize: fontSize ?? this.fontSize,
     lineHeight: lineHeight ?? this.lineHeight,
     letterSpacing: letterSpacing ?? this.letterSpacing,
@@ -221,6 +241,21 @@ class ReaderPrefs {
     headerRight: headerRight ?? this.headerRight,
     footerLeft: footerLeft ?? this.footerLeft,
     footerRight: footerRight ?? this.footerRight,
+    dayTheme: dayTheme ?? this.dayTheme,
+    nightImageDim: nightImageDim ?? this.nightImageDim,
+    headerCenter: headerCenter ?? this.headerCenter,
+    footerCenter: footerCenter ?? this.footerCenter,
+    frameStyle: frameStyle ?? this.frameStyle,
+    frameOpacity: frameOpacity ?? this.frameOpacity,
+    ruleStyle: ruleStyle ?? this.ruleStyle,
+    ruleOpacity: ruleOpacity ?? this.ruleOpacity,
+    justify: justify ?? this.justify,
+    indent: indent ?? this.indent,
+    marginV: marginV ?? this.marginV,
+    titleStyle: titleStyle ?? this.titleStyle,
+    titleAlign: titleAlign ?? this.titleAlign,
+    titleTop: titleTop ?? this.titleTop,
+    titleBottom: titleBottom ?? this.titleBottom,
   );
 
   @override
@@ -269,14 +304,26 @@ class ReaderPrefs {
           headerLeft == other.headerLeft &&
           headerRight == other.headerRight &&
           footerLeft == other.footerLeft &&
-          footerRight == other.footerRight;
+          footerRight == other.footerRight &&
+          dayTheme == other.dayTheme &&
+          nightImageDim == other.nightImageDim &&
+          headerCenter == other.headerCenter &&
+          footerCenter == other.footerCenter &&
+          frameStyle == other.frameStyle &&
+          frameOpacity == other.frameOpacity &&
+          ruleStyle == other.ruleStyle &&
+          ruleOpacity == other.ruleOpacity &&
+          justify == other.justify &&
+          indent == other.indent &&
+          marginV == other.marginV &&
+          titleOptions == other.titleOptions;
 
   @override
   int get hashCode => Object.hashAll([
     fontSize, lineHeight, letterSpacing, paragraphSpacing, theme, mode, ttsRate, margin, font, ttsPitch, ttsVoice, ttsHighlight, ttsAutoNext,
     dual, dim, wideSidebar, volumeKeys, tapZone, tapInvert, keepScreenOn, fullscreen, showStatus, skipRead, chapterToast,
     warm, grayscale, invert, customBrightness, brightness, volumeInvert, pageAnim, prefetch, prefetchWifi, prefetchBook, hant,
-    autoScrollSpeed, autoTurnSeconds, bgTexture, bgImageOpacity, headerLeft, headerRight, footerLeft, footerRight,
+    autoScrollSpeed, autoTurnSeconds, bgTexture, bgImageOpacity, headerLeft, headerRight, footerLeft, footerRight, dayTheme, nightImageDim, headerCenter, footerCenter, frameStyle, frameOpacity, ruleStyle, ruleOpacity, justify, indent, marginV, titleOptions,
   ]);
 }
 
@@ -325,10 +372,25 @@ class ReaderPrefsController extends Notifier<ReaderPrefs> {
       autoTurnSeconds: ((_box.get('r.autoTurnSeconds') as int?) ?? 8).clamp(3, 30),
       bgTexture: ((_box.get('r.bgTexture') as int?) ?? 0).clamp(0, 3),
       bgImageOpacity: ((_box.get('r.bgImageOpacity') as num?)?.toDouble() ?? 0.35).clamp(0.05, 0.85),
-      headerLeft: ((_box.get('r.headerLeft') as int?) ?? 1).clamp(0, 6),
-      headerRight: ((_box.get('r.headerRight') as int?) ?? 0).clamp(0, 6),
-      footerLeft: ((_box.get('r.footerLeft') as int?) ?? 3).clamp(0, 6),
-      footerRight: ((_box.get('r.footerRight') as int?) ?? 4).clamp(0, 6),
+      headerLeft: ((_box.get('r.headerLeft') as int?) ?? 1).clamp(0, 7),
+      headerRight: ((_box.get('r.headerRight') as int?) ?? 0).clamp(0, 7),
+      footerLeft: ((_box.get('r.footerLeft') as int?) ?? 3).clamp(0, 7),
+      footerRight: ((_box.get('r.footerRight') as int?) ?? 4).clamp(0, 7),
+      dayTheme: ((_box.get('r.dayTheme') as int?) ?? 5).clamp(0, 5),
+      nightImageDim: ((_box.get('r.nightImageDim') as num?)?.toDouble() ?? 0.2).clamp(0.0, 0.6),
+      headerCenter: ((_box.get('r.headerCenter') as int?) ?? 0).clamp(0, 7),
+      footerCenter: ((_box.get('r.footerCenter') as int?) ?? 0).clamp(0, 7),
+      frameStyle: ((_box.get('r.frameStyle') as int?) ?? 0).clamp(0, 3),
+      frameOpacity: ((_box.get('r.frameOpacity') as num?)?.toDouble() ?? 0.35).clamp(0.1, 1.0),
+      ruleStyle: ((_box.get('r.ruleStyle') as int?) ?? 0).clamp(0, 3),
+      ruleOpacity: ((_box.get('r.ruleOpacity') as num?)?.toDouble() ?? 0.3).clamp(0.1, 1.0),
+      justify: (_box.get('r.justify') as bool?) ?? true,
+      indent: ((_box.get('r.indent') as int?) ?? 2).clamp(0, 2),
+      marginV: ((_box.get('r.marginV') as num?)?.toDouble() ?? 0).clamp(0.0, 48.0),
+      titleStyle: ((_box.get('r.titleStyle') as num?)?.toInt() ?? 0).clamp(0, 8),
+      titleAlign: ((_box.get('r.titleAlign') as num?)?.toInt() ?? 0).clamp(0, 2),
+      titleTop: ((_box.get('r.titleTop') as num?)?.toInt() ?? 0).clamp(0, 3),
+      titleBottom: ((_box.get('r.titleBottom') as num?)?.toDouble() ?? 1.2).clamp(0, 3.0),
     );
     _persisted = loaded;
     return loaded;
@@ -379,6 +441,21 @@ class ReaderPrefsController extends Notifier<ReaderPrefs> {
     if (prev.headerRight != next.headerRight) diff['r.headerRight'] = next.headerRight;
     if (prev.footerLeft != next.footerLeft) diff['r.footerLeft'] = next.footerLeft;
     if (prev.footerRight != next.footerRight) diff['r.footerRight'] = next.footerRight;
+    if (prev.dayTheme != next.dayTheme) diff['r.dayTheme'] = next.dayTheme;
+    if (prev.nightImageDim != next.nightImageDim) diff['r.nightImageDim'] = next.nightImageDim;
+    if (prev.headerCenter != next.headerCenter) diff['r.headerCenter'] = next.headerCenter;
+    if (prev.footerCenter != next.footerCenter) diff['r.footerCenter'] = next.footerCenter;
+    if (prev.frameStyle != next.frameStyle) diff['r.frameStyle'] = next.frameStyle;
+    if (prev.frameOpacity != next.frameOpacity) diff['r.frameOpacity'] = next.frameOpacity;
+    if (prev.ruleStyle != next.ruleStyle) diff['r.ruleStyle'] = next.ruleStyle;
+    if (prev.ruleOpacity != next.ruleOpacity) diff['r.ruleOpacity'] = next.ruleOpacity;
+    if (prev.justify != next.justify) diff['r.justify'] = next.justify;
+    if (prev.indent != next.indent) diff['r.indent'] = next.indent;
+    if (prev.marginV != next.marginV) diff['r.marginV'] = next.marginV;
+    if (prev.titleStyle != next.titleStyle) diff['r.titleStyle'] = next.titleStyle;
+    if (prev.titleAlign != next.titleAlign) diff['r.titleAlign'] = next.titleAlign;
+    if (prev.titleTop != next.titleTop) diff['r.titleTop'] = next.titleTop;
+    if (prev.titleBottom != next.titleBottom) diff['r.titleBottom'] = next.titleBottom;
     return diff;
   }
 

@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:ark_novel/next/image_cache.dart';
+import 'package:ark_novel/next/settings.dart';
+import 'package:ark_novel/next/widgets.dart' show NetImage;
 import 'package:ark_novel/next/reader/auto_scroll.dart';
 import 'package:ark_novel/next/reader/reader_body.dart';
 import 'package:flutter/material.dart';
@@ -42,6 +44,32 @@ class _StubImageStore implements ImageStore {
 void main() {
   const style = TextStyle(fontSize: 18, height: 1.8, color: Colors.black);
   const chapter = Chapter(text: '', images: ['https://pic.wenku8.com/test/1.jpg'], marks: []);
+
+  testWidgets('分页和滚动的纯插图章在全部九种样式下都不显示标题，图片位置与页数不变', (t) async {
+    const images = Chapter(text: '', images: ['https://img.example/1', 'https://img.example/2'], marks: []);
+    final store = _StubImageStore()..handler = () => Future.error(Exception('offline'));
+    final nav = ReaderNav();
+    for (final paged in [false, true]) {
+      Rect? defaultImage;
+      for (var id = 0; id < titlePresets.length; id++) {
+        final options = ReaderPrefs(titleStyle: id).titleOptions;
+        final Widget body = paged
+            ? PagedBody(chapter: images, spanOf: (a, b) => const TextSpan(), title: '插图', titleOptions: options,
+                style: style, margin: 16, startOffset: 0, nav: nav, curl: false, color: Colors.black, background: Colors.white,
+                onOffset: (_) {}, onEnd: () {}, onNext: null, onPrev: null, wrap: (w) => w, onMark: (_) {}, hasSelection: () => false, onTapZone: () {})
+            : ScrollBody(chapter: images, spanOf: (a, b) => const TextSpan(), title: '插图', titleOptions: options,
+                style: style, margin: 16, startOffset: 0, nav: nav, onOffset: (_) {}, onEnd: () {}, onNext: null,
+                wrap: (w) => w, onMark: (_) {}, hasSelection: () => false, onTapZone: () {});
+        await t.pumpWidget(ProviderScope(overrides: [imageStoreProvider.overrideWithValue(store)], child: MaterialApp(home: Scaffold(body: body))));
+        await t.pumpAndSettle();
+        expect(find.text('插图', findRichText: true), findsNothing, reason: '样式 $id');
+        final image = t.getRect(find.byType(NetImage).first);
+        defaultImage ??= image;
+        expect(image, defaultImage);
+        if (paged) expect(nav.page.value.$2, images.images.length);
+      }
+    }
+  });
 
   testWidgets('滚动阅读页：插图加载中显示占位，失败显示点击重试且点重试不触发菜单', (t) async {
     final store = _StubImageStore();

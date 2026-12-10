@@ -2,6 +2,11 @@ import 'dart:math' as math;
 
 import 'package:flutter/painting.dart';
 
+import '../settings.dart';
+import 'chapter_heading.dart';
+
+export 'chapter_heading.dart' show headingHeight, headingStyle;
+
 /// 超过该长度的长章按自然段分块测量，避免单个超大 [TextPainter] 阻塞主线程。
 const _chunkThreshold = 16000;
 const _chunkTarget = 6000;
@@ -31,20 +36,31 @@ class PaginateCache {
     required Size size,
     required String title,
     required double firstTop,
+    required TitleOptions options,
     required double paragraphSpacing,
     required TextDirection textDirection,
-  }) => (size, layoutStyle, paragraphSpacing, firstTop, text.length, _textFingerprint(text), title, textDirection);
+    required TextAlign textAlign,
+    required int indent,
+  }) => (size, layoutStyle, paragraphSpacing, firstTop, text.length, _textFingerprint(text), title, textDirection, textAlign, indent, options);
 
   /// 缓存章节标题高度（LRU 上限 [maxHeadingEntries]）。
-  static double headingHeightCached(String title, TextStyle body, double width) {
+  static double headingHeightCached(String title, TextStyle body, double width, {TitleOptions options = defaultTitleOptions}) {
     if (title.trim().isEmpty) return 0;
     final layoutStyle = normalizeStyle(body);
-    final key = (title, layoutStyle, width);
+    final key = (title, layoutStyle, width, options);
     final hit = _headings.remove(key);
     if (hit != null) return _headings[key] = hit;
-    final h = headingHeight(title, layoutStyle, width);
+    final h = headingHeight(title, layoutStyle, width, options: options);
     if (_headings.length >= maxHeadingEntries) _headings.remove(_headings.keys.first);
     return _headings[key] = h;
+  }
+
+  /// 默认章首沿用自然高度。新预置在矮窗口中为首行正文留位，显示端按同一高度缩放。
+  static double pageHeadingHeight(String title, TextStyle body, Size size, TitleOptions options) {
+    final natural = headingHeightCached(title, body, size.width, options: options);
+    if (options.style == 0) return natural;
+    final line = ((body.fontSize ?? 18) * (body.height ?? 1.0)).ceilToDouble() + 1;
+    return math.min(natural, math.max(0, size.height - line));
   }
 
   /// 命中时直接返回缓存的分页结果，未命中返回 null（供书签分帧队列判断是否需排队）。
@@ -54,20 +70,26 @@ class PaginateCache {
     required Size size,
     required String title,
     double? firstTop,
+    TitleOptions options = defaultTitleOptions,
     double paragraphSpacing = 0,
     TextDirection textDirection = TextDirection.ltr,
+    TextAlign textAlign = TextAlign.start,
+    int indent = 2,
   }) {
     if (text.isEmpty) return const [0];
     final layoutStyle = normalizeStyle(style);
-    final head = firstTop ?? headingHeightCached(title, layoutStyle, size.width);
+    final head = firstTop ?? pageHeadingHeight(title, layoutStyle, size, options);
     final key = _pageKey(
       text: text,
       layoutStyle: layoutStyle,
       size: size,
       title: title,
       firstTop: head,
+      options: options,
       paragraphSpacing: paragraphSpacing,
       textDirection: textDirection,
+      textAlign: textAlign,
+      indent: indent,
     );
     final hit = _pages.remove(key);
     if (hit != null) return _pages[key] = hit;
@@ -81,27 +103,34 @@ class PaginateCache {
     required Size size,
     required String title,
     double? firstTop,
+    TitleOptions options = defaultTitleOptions,
     double paragraphSpacing = 0,
     StrutStyle? strut,
     TextDirection textDirection = TextDirection.ltr,
+    TextAlign textAlign = TextAlign.start,
+    int indent = 2,
   }) {
     if (text.isEmpty) return const [0];
     final layoutStyle = normalizeStyle(style);
-    final head = firstTop ?? headingHeightCached(title, layoutStyle, size.width);
+    final head = firstTop ?? pageHeadingHeight(title, layoutStyle, size, options);
     final key = _pageKey(
       text: text,
       layoutStyle: layoutStyle,
       size: size,
       title: title,
       firstTop: head,
+      options: options,
       paragraphSpacing: paragraphSpacing,
       textDirection: textDirection,
+      textAlign: textAlign,
+      indent: indent,
     );
     final hit = _pages.remove(key);
     if (hit != null) return _pages[key] = hit;
     final effectiveStrut = strut ?? StrutStyle.fromTextStyle(layoutStyle, forceStrutHeight: true);
     final starts = List<int>.unmodifiable(
-      paginate(text, layoutStyle, size, textDirection: textDirection, strut: effectiveStrut, firstTop: head, paragraphSpacing: paragraphSpacing),
+      paginate(text, layoutStyle, size,
+          textAlign: textAlign, indent: indent, textDirection: textDirection, strut: effectiveStrut, firstTop: head, paragraphSpacing: paragraphSpacing),
     );
     if (_pages.length >= maxEntries) _pages.remove(_pages.keys.first);
     return _pages[key] = starts;
@@ -111,6 +140,66 @@ class PaginateCache {
     _pages.clear();
     _headings.clear();
   }
+}
+
+/// 两端对齐时 Flutter 会把行首的可断行空白（含全角空格）压成零宽，多行段落的首行缩进因此消失。
+/// 这时把段首两个全角空格换成同样长度的不断行空格 U+2007 显示，并用字距补成全角宽：字符数不变，偏移照旧。
+const readerIndentStandIn = '\u2007';
+
+final _standInSpacing = <(String?, double, FontWeight?, double, double), double?>{};
+
+/// 让一个 [readerIndentStandIn] 的宽度等于 [factor] 个全角空格所需的字号；量不出宽度时返回 null。
+/// 用字号而不是字距补宽：字距会被拆到字形两侧，段首会向左越出版心。
+double? _standInFontSize(TextStyle base, double factor) {
+  final key = (base.fontFamily, base.fontSize ?? 14, base.fontWeight, base.letterSpacing ?? 0, factor);
+  if (_standInSpacing.containsKey(key)) return _standInSpacing[key];
+  return _standInSpacing[key] = () {
+    // 单个空白字符量宽会被当成行尾空白，夹在两个字之间量才准
+    double advance(String ch) {
+      final p = TextPainter(text: TextSpan(text: '国$ch国', style: base.copyWith(letterSpacing: 0)), textDirection: TextDirection.ltr)..layout();
+      final w = p.getBoxesForSelection(const TextSelection(baseOffset: 2, extentOffset: 3)).first.left -
+          p.getBoxesForSelection(const TextSelection(baseOffset: 0, extentOffset: 1)).first.right;
+      p.dispose();
+      return w;
+    }
+    if (_standInSpacing.length > 64) _standInSpacing.clear();
+    final standIn = advance(readerIndentStandIn);
+    if (standIn < 0.01) return null;
+    return (base.fontSize ?? 14) * (advance('\u3000') + (base.letterSpacing ?? 0)) * factor / standIn;
+  }();
+}
+
+/// 只调整原文段首的两个全角空格。切片可能从高亮或分页边界开始，须在原文中判断段首。
+TextSpan readerIndentSpan(String text, int from, int to, TextStyle base, int indent, {TextStyle? style, bool justify = false}) {
+  final slice = text.substring(from, to);
+  final standInSize = justify && indent > 0 ? _standInFontSize(base, indent / 2) : null;
+  final standIn = standInSize != null;
+  if ((indent == 2 && !standIn) || slice.isEmpty) return TextSpan(text: slice, style: style);
+  final children = <InlineSpan>[];
+  var copied = 0;
+  var pos = from;
+  if (pos > 0 && text.codeUnitAt(pos - 1) == 0x3000) pos--;
+  while (pos < to) {
+    if ((pos == 0 || text.codeUnitAt(pos - 1) == 10) && text.startsWith('　　', pos)) {
+      final start = math.max(from, pos) - from;
+      final end = math.min(to, pos + 2) - from;
+      if (start > copied) children.add(TextSpan(text: slice.substring(copied, start)));
+      final factor = indent / 2;
+      children.add(standIn
+          ? TextSpan(text: readerIndentStandIn * (end - start), style: TextStyle(fontSize: standInSize, letterSpacing: 0))
+          : TextSpan(text: slice.substring(start, end), style: TextStyle(
+              fontSize: math.max(0.01, (base.fontSize ?? 14) * factor),
+              letterSpacing: (base.letterSpacing ?? 0) * factor,
+            )));
+      copied = end;
+    }
+    final newline = slice.indexOf('\n', math.max(0, pos - from));
+    if (newline < 0) break;
+    pos = from + newline + 1;
+  }
+  if (children.isEmpty) return TextSpan(text: slice, style: style);
+  if (copied < slice.length) children.add(TextSpan(text: slice.substring(copied)));
+  return TextSpan(style: style, children: children);
 }
 
 /// 把一章文字按页面大小切页，返回每页第一个字符的偏移（第一页恒为 0）。
@@ -125,22 +214,27 @@ List<int> paginate(
   TextStyle style,
   Size size, {
   TextDirection textDirection = TextDirection.ltr,
+  TextAlign textAlign = TextAlign.start,
+  int indent = 2,
   StrutStyle? strut,
   double firstTop = 0,
   double paragraphSpacing = 0,
 }) {
   if (text.isEmpty) return [0];
   if (paragraphSpacing > 0) {
-    return _paginateParagraphs(text, style, size, textDirection: textDirection, strut: strut, firstTop: firstTop, paragraphSpacing: paragraphSpacing);
+    return _paginateParagraphs(text, style, size,
+        textAlign: textAlign, indent: indent, textDirection: textDirection, strut: strut, firstTop: firstTop, paragraphSpacing: paragraphSpacing);
   }
   if (text.length <= _chunkThreshold) {
-    return _paginateRange(text, style, size, textDirection: textDirection, strut: strut, firstTop: firstTop);
+    return _paginateRange(text, style, size, textAlign: textAlign, indent: indent, textDirection: textDirection, strut: strut, firstTop: firstTop);
   }
-  return _paginateChunked(text, style, size, textDirection: textDirection, strut: strut, firstTop: firstTop);
+  return _paginateChunked(text, style, size, textAlign: textAlign, indent: indent, textDirection: textDirection, strut: strut, firstTop: firstTop);
 }
 
-List<int> _paginateRange(String text, TextStyle style, Size size, {required TextDirection textDirection, StrutStyle? strut, required double firstTop}) {
-  final painter = TextPainter(text: TextSpan(text: text, style: style), textDirection: textDirection, strutStyle: strut)..layout(maxWidth: size.width);
+List<int> _paginateRange(String text, TextStyle style, Size size,
+    {required TextAlign textAlign, required int indent, required TextDirection textDirection, StrutStyle? strut, required double firstTop}) {
+  final painter = TextPainter(text: readerIndentSpan(text, 0, text.length, style, indent, style: style, justify: textAlign == TextAlign.justify), textAlign: textAlign,
+      textDirection: textDirection, strutStyle: strut)..layout(maxWidth: size.width);
   final starts = <int>[0];
   var pageTop = -firstTop;
   for (final line in painter.computeLineMetrics()) {
@@ -156,7 +250,8 @@ List<int> _paginateRange(String text, TextStyle style, Size size, {required Text
 }
 
 /// 超长章节按自然段（`\n`）分块测量：块间仅在非末尾的硬换行处断开，保持逐行高度累加与全局字符偏移与单 [TextPainter] 完全一致。
-List<int> _paginateChunked(String text, TextStyle style, Size size, {required TextDirection textDirection, StrutStyle? strut, required double firstTop}) {
+List<int> _paginateChunked(String text, TextStyle style, Size size,
+    {required TextAlign textAlign, required int indent, required TextDirection textDirection, StrutStyle? strut, required double firstTop}) {
   final starts = <int>[0];
   var pageTop = -firstTop;
   var yOffset = 0.0;
@@ -181,7 +276,8 @@ List<int> _paginateChunked(String text, TextStyle style, Size size, {required Te
     }
 
     final chunk = text.substring(chunkStart, chunkEnd);
-    final painter = TextPainter(text: TextSpan(text: chunk, style: style), textDirection: textDirection, strutStyle: strut)..layout(maxWidth: size.width);
+    final painter = TextPainter(text: readerIndentSpan(chunk, 0, chunk.length, style, indent, style: style, justify: textAlign == TextAlign.justify), textAlign: textAlign,
+      textDirection: textDirection, strutStyle: strut)..layout(maxWidth: size.width);
     final lines = painter.computeLineMetrics();
     for (final line in lines) {
       final top = yOffset + line.baseline - line.ascent;
@@ -214,6 +310,8 @@ List<int> _paginateParagraphs(
   TextStyle style,
   Size size, {
   required TextDirection textDirection,
+  required TextAlign textAlign,
+  required int indent,
   StrutStyle? strut,
   required double firstTop,
   required double paragraphSpacing,
@@ -230,7 +328,7 @@ List<int> _paginateParagraphs(
   final extraSpace = math.max(0.0, style.letterSpacing ?? 0.0) + math.max(0.0, style.wordSpacing ?? 0.0);
   // 保守单字符宽上界（覆盖 CJK 全角、宽标点、Ahem 等宽测试字体及西文宽字形）
   final maxCharAdvance = (fontSize + extraSpace) * 1.25;
-  final canProbeFast = strut != null &&
+  final canProbeFast = indent == 2 && strut != null &&
       strut.forceStrutHeight == true &&
       textDirection == TextDirection.ltr &&
       size.width > 0 &&
@@ -238,6 +336,7 @@ List<int> _paginateParagraphs(
   if (canProbeFast) {
     final probe = TextPainter(
       text: TextSpan(text: ' ', style: style),
+      textAlign: textAlign,
       textDirection: textDirection,
       strutStyle: strut,
     )..layout(maxWidth: size.width);
@@ -264,7 +363,8 @@ List<int> _paginateParagraphs(
     } else {
       final para = text.substring(pStart, pEnd);
       final painter = TextPainter(
-        text: TextSpan(text: para.isEmpty ? ' ' : para, style: style),
+        text: para.isEmpty ? TextSpan(text: ' ', style: style) : readerIndentSpan(para, 0, para.length, style, indent, style: style, justify: textAlign == TextAlign.justify),
+        textAlign: textAlign,
         textDirection: textDirection,
         strutStyle: strut,
       )..layout(maxWidth: size.width);
@@ -312,18 +412,6 @@ bool _canSkipSingleLineLayout(String text, int start, int end, double maxCharAdv
     if (cu >= 0xFB00 && cu <= 0xFEFF) return false; // 表现形式/变体选择符/BOM
   }
   return true;
-}
-
-/// 每章开头的章节标题：比正文大、加粗。
-TextStyle headingStyle(TextStyle body) => body.copyWith(fontSize: (body.fontSize ?? 18) * 1.35, fontWeight: FontWeight.w700, height: 1.4);
-
-/// 章节标题连同下面空出的一行占多高；正文显示和分页都按这个高度留位置，两边才对得上。
-double headingHeight(String title, TextStyle body, double width) {
-  if (title.trim().isEmpty) return 0;
-  final painter = TextPainter(text: TextSpan(text: title, style: headingStyle(body)), textDirection: TextDirection.ltr)..layout(maxWidth: width);
-  final h = painter.height + (body.fontSize ?? 18) * 1.2;
-  painter.dispose();
-  return h;
 }
 
 /// 字符偏移所在的页码（二分查找）。

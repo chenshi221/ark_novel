@@ -10,7 +10,14 @@ class PagedBody extends StatefulWidget {
     this.highlight,
     required this.style,
     required this.margin,
+    this.frameStyle = 0,
+    this.frameOpacity = 0.35,
+    this.ruleStyle = 0,
+    this.ruleOpacity = 0.3,
     this.paragraphSpacing = 0,
+    this.marginV = 0,
+    this.indent = 2,
+    this.textAlign = TextAlign.justify,
     required this.title,
     required this.curl,
     this.cover = false,
@@ -40,6 +47,7 @@ class PagedBody extends StatefulWidget {
     this.onPullDown,
     this.marked,
     this.headingAccent,
+    this.titleOptions = defaultTitleOptions,
     this.prevChapter,
     this.nextChapter,
     this.volumeCover,
@@ -49,11 +57,19 @@ class PagedBody extends StatefulWidget {
     this.pageBackground,
     this.backgroundKey,
     this.imageColorFilter,
+    this.imageTint,
     this.chromeConfig,
     this.onUserInteract,
   });
 
+  final int frameStyle;
+  final double frameOpacity;
+  final int ruleStyle;
+  final double ruleOpacity;
   final double paragraphSpacing;
+  final double marginV;
+  final int indent;
+  final TextAlign textAlign;
   final List<HighlightEntry> userHighlights;
   final void Function(HighlightEntry)? onHighlightTap;
 
@@ -62,6 +78,7 @@ class PagedBody extends StatefulWidget {
 
   /// 可选的局部插图/卷封面色彩滤镜（仅开暖色护眼时用于避免全屏 `ColorFiltered` `saveLayer`）。
   final ColorFilter? imageColorFilter;
+  final Color? imageTint;
   final ReaderChromeConfig? chromeConfig;
   final VoidCallback? onUserInteract;
 
@@ -85,6 +102,7 @@ class PagedBody extends StatefulWidget {
   final VoidCallback? onPullDown;
   final bool Function()? marked;
   final (Color, Widget Function(double width))? headingAccent;
+  final TitleOptions titleOptions;
 
   /// 最近一次排版用的单页大小和一屏几页：书签算页码时用，和正文排版一模一样
   static (Size, int)? lastLayout;
@@ -295,7 +313,7 @@ class _PagedBodyState extends State<PagedBody> {
     if (layout == null) {
       if (_peekLayout.length >= 4) _peekLayout.remove(_peekLayout.keys.first);
       final has = p.chapter.hasBodyText;
-      final h = has ? PaginateCache.headingHeightCached(p.title, widget.style, size.width) : 0.0;
+      final h = has ? PaginateCache.pageHeadingHeight(p.title, widget.style, size, widget.titleOptions) : 0.0;
       layout = _peekLayout[key] = (h, has ? _paged(p.chapter, p.title, size, h) : const [0]);
     }
     final (head, starts) = layout;
@@ -333,7 +351,10 @@ class _PagedBodyState extends State<PagedBody> {
       size: size,
       title: title,
       firstTop: head,
+      options: widget.titleOptions,
       paragraphSpacing: widget.paragraphSpacing,
+      indent: widget.indent,
+      textAlign: widget.textAlign,
       strut: readerStrut(layoutStyle),
     );
   }
@@ -368,7 +389,8 @@ class _PagedBodyState extends State<PagedBody> {
     if (nav == null) return;
     // 在 build 里分页后也要更新，推迟到这一帧画完，免得在 build 期间通知别的组件
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && identical(nav._owner, this)) nav.page.value = (_page, _units);
+      if (!mounted || !identical(nav._owner, this)) return;
+      nav.page.value = (_page, _units, columns: _cols, leadingSlots: _me.covers + _lead, totalPages: _total);
     });
   }
 
@@ -422,15 +444,23 @@ class _PagedBodyState extends State<PagedBody> {
     // 只有一边是正文页（另一边是插图、封面或空着）时，那一页显示完整的一份
     final left = unit * _cols, right = left + 1;
     final split = _isText(left) && _isText(right);
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.stretch, // 两页都占满高度，不然字数不同时上下错开
-      children: [
-        for (var k = 0; k < _cols; k++) ...[
-          Expanded(child: _slot(context, left + k, live, pad, chrome: !split ? _Chrome.full : (k == 0 ? _Chrome.left : _Chrome.right))),
-          if (k < _cols - 1) VerticalDivider(width: 1, thickness: 1, indent: 24, endIndent: 24, color: line),
+    final mixed = split && _at(left)!.$3 != _at(right)!.$3;
+    _Chrome chromeFor(int slot) {
+      if (!split) return _Chrome.full;
+      if (mixed) return _at(slot)!.$3 ? _Chrome.full : _Chrome.none;
+      return slot == left ? _Chrome.left : _Chrome.right;
+    }
+    return Stack(fit: StackFit.expand, children: [
+      Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (var k = 0; k < _cols; k++)
+            Expanded(child: _slot(context, left + k, live, pad, chrome: chromeFor(left + k))),
         ],
-      ],
-    );
+      ),
+      // 分隔线叠在书脊上，两页正文的宽度均与分页器使用的半屏宽一致。
+      IgnorePointer(child: Center(child: VerticalDivider(width: 1, thickness: 1, indent: 24, endIndent: 24, color: line))),
+    ]);
   }
 
   /// 第 [slot] 个位置是哪一章的第几页（含封面）；相邻章节没加载好、超出范围时为 null。
@@ -457,6 +487,7 @@ class _PagedBodyState extends State<PagedBody> {
     index: index,
     decodeSize: _imgBox.isEmpty ? null : _imgBox,
     colorFilter: widget.imageColorFilter,
+    tint: widget.imageTint,
   );
 
   /// 排在第 [slot] 个位置的页：前面、后面排不下的是相邻章节的页，还没加载好就空着。
@@ -464,8 +495,12 @@ class _PagedBodyState extends State<PagedBody> {
     final at = _at(slot);
     if (at == null) return const SizedBox.shrink();
     final (f, i, mine) = at;
-    if (i < f.covers) return Center(child: _readerImage(f.cover!));
-    return _single(context, f, i - f.covers, live && mine, pad, chrome);
+    final page = i < f.covers ? Center(child: _readerImage(f.cover!)) : _single(context, f, i - f.covers, live && mine, pad, chrome);
+    final view = MediaQuery.viewPaddingOf(context);
+    return CustomPaint(
+      painter: widget.frameStyle == 0 ? null : _FramePainter(widget.frameStyle, widget.color.withValues(alpha: widget.color.a * widget.frameOpacity), pad, view),
+      child: page,
+    );
   }
 
   Widget _single(BuildContext context, FlowPages f, int i, bool live, EdgeInsets pad, _Chrome chrome) {
@@ -480,29 +515,35 @@ class _PagedBodyState extends State<PagedBody> {
     final cfg = widget.chromeConfig ?? const ReaderChromeConfig();
     final frac = f.total > 0 ? (i + 1) / f.total : 1.0;
     final volProg = f.volumeProgress?.call(frac) ?? frac;
-    final pageProgress = '${i + 1}/${f.total} · ${(volProg * 100).floor()}%';
     final volProgressText = '本卷 ${(volProg * 100).floor()}%';
-    final needEta = cfg.headerLeft == ReaderChromeField.volumeEta ||
-        cfg.headerRight == ReaderChromeField.volumeEta ||
-        cfg.footerLeft == ReaderChromeField.volumeEta ||
-        cfg.footerRight == ReaderChromeField.volumeEta;
-    final etaText = needEta ? (cfg.volumeEta?.call(frac) ?? volProgressText) : '';
-    var hLeft = chrome == _Chrome.right ? ReaderChromeField.empty : cfg.headerLeft;
-    var hRight = chrome == _Chrome.left ? ReaderChromeField.empty : cfg.headerRight;
+    final pageProgress = '${i + 1}/${f.total} · $volProgressText';
+    final chapterEta = formatChapterEta(c.text.length, f.starts[i], cfg.chapterPace);
+    final etaText = cfg.needsVolumeEta ? (cfg.volumeEta?.call(frac) ?? volProgressText) : '';
+    var hLeft = chrome == _Chrome.right || chrome == _Chrome.none ? ReaderChromeField.empty : cfg.headerLeft;
+    var hRight = chrome == _Chrome.left || chrome == _Chrome.none ? ReaderChromeField.empty : cfg.headerRight;
+    var hCenter = chrome == _Chrome.right || chrome == _Chrome.none ? ReaderChromeField.empty : cfg.headerCenter;
     // 首屏已展示大号章节标题时，页眉不再重复显示章节名
     if (i == 0 && f.head > 0) {
       if (hLeft == ReaderChromeField.chapterTitle) hLeft = ReaderChromeField.empty;
+      if (hCenter == ReaderChromeField.chapterTitle) hCenter = ReaderChromeField.empty;
       if (hRight == ReaderChromeField.chapterTitle) hRight = ReaderChromeField.empty;
     }
-    final fLeft = chrome == _Chrome.right ? ReaderChromeField.empty : cfg.footerLeft;
-    final fRight = chrome == _Chrome.left ? ReaderChromeField.empty : cfg.footerRight;
+    final fLeft = chrome == _Chrome.right || chrome == _Chrome.none ? ReaderChromeField.empty : cfg.footerLeft;
+    final fRight = chrome == _Chrome.left || chrome == _Chrome.none ? ReaderChromeField.empty : cfg.footerRight;
+    final fCenter = chrome == _Chrome.right || chrome == _Chrome.none ? ReaderChromeField.empty : cfg.footerCenter;
     final useLiveHighlight = live && identical(c, _c) && widget.highlight != null && widget.spanOfHighlight != null;
     final strut = readerStrut(widget.style);
     Widget buildPageText(SpanOf spanBuilder) {
       Widget textAt(int start, int end) {
-        final span = spanBuilder(start, end);
-        if (!live || !identical(c, _c)) return material.Text.rich(span, textScaler: TextScaler.noScaling, strutStyle: strut);
-        return _PageText(page: i, start: start, span: span, strut: strut, registry: _mountedText);
+        final continues = widget.textAlign == TextAlign.justify && end > start && end < c.text.length &&
+            c.text.codeUnitAt(end - 1) != 10 && c.text.codeUnitAt(end) != 10;
+        final span = continues
+            ? _continuedPageSpan(c.text, start, end, i + 2 < f.starts.length ? f.starts[i + 2] : c.text.length, spanBuilder, _width, widget.style, strut)
+            : spanBuilder(start, end);
+        final text = !live || !identical(c, _c)
+            ? material.Text.rich(span, textAlign: widget.textAlign, textScaler: TextScaler.noScaling, strutStyle: strut)
+            : _PageText(page: i, start: start, span: span, strut: strut, textAlign: widget.textAlign, registry: _mountedText);
+        return _RuledText(style: widget.ruleStyle, color: widget.color.withValues(alpha: widget.color.a * widget.ruleOpacity), child: text);
       }
       if (widget.paragraphSpacing <= 0) return textAt(f.starts[i], end);
       final ranges = splitParagraphRanges(c.text, f.starts[i], end);
@@ -521,7 +562,7 @@ class _PagedBodyState extends State<PagedBody> {
     return Stack(
       children: [
         // 页尾的换行会多出一个空行超出页面，所以不用 Column：标题单独放，正文往下让出标题的高度
-        if (i == 0 && f.head > 0) Positioned(top: pad.top, left: pad.left, right: pad.right, child: chapterHeading(f.title, widget.style, _width, height: f.head, accent: widget.headingAccent)),
+        if (i == 0 && f.head > 0) Positioned(top: pad.top, left: pad.left, right: pad.right, child: chapterHeading(f.title, widget.style, _width, height: f.head, accent: widget.headingAccent, options: widget.titleOptions)),
         Padding(
           padding: i == 0 ? pad.copyWith(top: pad.top + f.head) : pad,
           child: useLiveHighlight
@@ -533,12 +574,13 @@ class _PagedBodyState extends State<PagedBody> {
                 )
               : buildPageText(f.spanOf),
         ),
-        if (hLeft != ReaderChromeField.empty || hRight != ReaderChromeField.empty)
+        if (hLeft != ReaderChromeField.empty || hCenter != ReaderChromeField.empty || hRight != ReaderChromeField.empty)
           Positioned(
             top: view.top + 10,
             left: widget.margin,
             right: widget.margin,
             child: ReaderChromeRow(
+              centerField: hCenter,
               leftField: hLeft,
               rightField: hRight,
               style: faint,
@@ -547,15 +589,17 @@ class _PagedBodyState extends State<PagedBody> {
               status: widget.status,
               pageProgress: pageProgress,
               volumeEta: etaText,
+              chapterEta: chapterEta,
               volumeProgressText: volProgressText,
             ),
           ),
-        if (widget.showFooter && (fLeft != ReaderChromeField.empty || fRight != ReaderChromeField.empty))
+        if (widget.showFooter && (fLeft != ReaderChromeField.empty || fCenter != ReaderChromeField.empty || fRight != ReaderChromeField.empty))
           Positioned(
             bottom: view.bottom + 10,
             left: widget.margin,
             right: widget.margin,
             child: ReaderChromeRow(
+              centerField: fCenter,
               leftField: fLeft,
               rightField: fRight,
               style: faint,
@@ -564,6 +608,7 @@ class _PagedBodyState extends State<PagedBody> {
               status: widget.status,
               pageProgress: pageProgress,
               volumeEta: etaText,
+              chapterEta: chapterEta,
               volumeProgressText: volProgressText,
             ),
           ),
@@ -644,7 +689,7 @@ class _PagedBodyState extends State<PagedBody> {
   @override
   Widget build(BuildContext context) {
     final view = MediaQuery.viewPaddingOf(context);
-    final pad = EdgeInsets.fromLTRB(widget.margin, view.top + 36, widget.margin, view.bottom + 36);
+    final pad = EdgeInsets.fromLTRB(widget.margin, view.top + 36 + widget.marginV, widget.margin, view.bottom + 36 + widget.marginV);
     return LayoutBuilder(
       builder: (context, box) {
         final cols = widget.dual && box.maxWidth >= 900 ? 2 : 1;
@@ -653,13 +698,13 @@ class _PagedBodyState extends State<PagedBody> {
         PagedBody.lastLayout = (size, cols);
         // 同样的版面（大小、排版样式、段间距、正文）不重复分页；开关菜单栏、拖滑块、换主题/暖色这类不改字形宽高的重建不会触发全文排版
         final layoutStyle = PaginateCache.normalizeStyle(widget.style);
-        final sig = Object.hash(size, cols, layoutStyle, widget.paragraphSpacing, _c.text.length, _c.text.hashCode, widget.title, widget.volumeCover != null);
+        final sig = Object.hash(size, cols, layoutStyle, widget.paragraphSpacing, widget.textAlign, widget.indent, widget.titleOptions, _c.text.length, _c.text.hashCode, widget.title, widget.volumeCover != null);
         if (sig != _sig) {
           final keep = _anchor;
           _sig = sig;
           _cols = cols;
           _width = size.width;
-          _head = _hasText ? PaginateCache.headingHeightCached(widget.title, widget.style, size.width) : 0;
+          _head = _hasText ? PaginateCache.pageHeadingHeight(widget.title, widget.style, size, widget.titleOptions) : 0;
           _starts = _hasText ? _paged(_c, widget.title, size, _head) : const [0];
           _meCache = null;
           _peekLayout.clear();
@@ -709,7 +754,9 @@ class _PagedBodyState extends State<PagedBody> {
               widget.background,
               widget.backgroundKey,
               widget.imageColorFilter,
+              widget.imageTint,
               widget.chromeConfig?.layoutSignature,
+              (widget.frameStyle, widget.frameOpacity, widget.ruleStyle, widget.ruleOpacity, view),
               widget.color,
               widget.showFooter,
               widget.headingAccent?.$1,
@@ -789,10 +836,93 @@ class _PagedBodyState extends State<PagedBody> {
   }
 }
 
+/// Flutter 把每个 Text 的末行当成段末。仅在测量时带上下一页，以原生两端对齐的
+/// 字簇宽度恢复本页末行间距。显示树始终只包含 [start, end) 的原文和原高亮。
+InlineSpan _continuedPageSpan(String text, int start, int end, int nextEnd, SpanOf spanOf, double width, TextStyle style, StrutStyle strut) {
+  final page = spanOf(start, end);
+  final painter = TextPainter(text: page, textDirection: TextDirection.ltr, textAlign: TextAlign.justify, strutStyle: strut)..layout(maxWidth: width);
+  try {
+    final lines = painter.computeLineMetrics();
+    final line = lines.last;
+    if (width - line.width < 0.05) return page;
+    final rowStart = painter.getLineBoundary(TextPosition(offset: end - start, affinity: TextAffinity.upstream)).start;
+    final reference = TextPainter(
+      text: spanOf(start, nextEnd), textDirection: TextDirection.ltr, textAlign: TextAlign.justify, strutStyle: strut,
+    )..layout(maxWidth: width);
+    final runs = <(int, int, double)>[];
+    try {
+      var pos = rowStart;
+      for (final cluster in text.substring(start + rowStart, end).characters) {
+        final next = pos + cluster.length;
+        final selection = TextSelection(baseOffset: pos, extentOffset: next);
+        final before = painter.getBoxesForSelection(selection);
+        final after = reference.getBoxesForSelection(selection);
+        if (before.isNotEmpty && after.isNotEmpty) {
+          final extra = after.last.toRect().width - before.last.toRect().width;
+          if (extra.abs() > 0.001) {
+            if (runs.isNotEmpty && runs.last.$2 == pos && (runs.last.$3 - extra).abs() < 0.001) {
+              runs.last = (runs.last.$1, next, runs.last.$3);
+            } else {
+              runs.add((pos, next, extra));
+            }
+          }
+        }
+        pos = next;
+      }
+    } finally {
+      reference.dispose();
+    }
+    // 连续西文等没有原生伸展点的行，在可见字簇上均分行尾余量。
+    if (runs.isEmpty) {
+      final visible = text.substring(start + rowStart, end).trimRight();
+      if (visible.isEmpty) return page;
+      runs.add((rowStart, rowStart + visible.length, (width - line.width) / visible.characters.length));
+    }
+
+    InlineSpan spaced(double scale) {
+      var pos = 0;
+      final children = <InlineSpan>[];
+      for (final (a, b, extra) in runs) {
+        if (a > pos) children.add(spanOf(start + pos, start + a));
+        final run = spanOf(start + a, start + b) as TextSpan;
+        final base = run.style ?? style;
+        children.add(TextSpan(text: run.text, children: run.children,
+            style: base.copyWith(letterSpacing: (base.letterSpacing ?? 0) + extra * scale)));
+        pos = b;
+      }
+      if (start + pos < end) children.add(spanOf(start + pos, end));
+      return TextSpan(style: style, children: children);
+    }
+
+    // 不同字体的字距舍入略有差异，以引擎复测保住原行数与行首。
+    var lo = 0.0, hi = 1.0;
+    var best = page;
+    for (var i = 0; i < 12; i++) {
+      final scale = i == 0 ? 1.0 : (lo + hi) / 2;
+      final candidate = spaced(scale);
+      painter.text = candidate;
+      painter.layout(maxWidth: width);
+      final measured = painter.computeLineMetrics();
+      if (measured.length == lines.length && measured.last.width <= width + 0.001 &&
+          painter.getLineBoundary(TextPosition(offset: end - start, affinity: TextAffinity.upstream)).start == rowStart) {
+        best = candidate;
+        lo = scale;
+        if (scale == 1 || width - measured.last.width < 0.05) break;
+      } else {
+        hi = scale;
+      }
+    }
+    return best;
+  } finally {
+    painter.dispose();
+  }
+}
+
 class _PageText extends StatefulWidget {
-  const _PageText({required this.page, required this.start, required this.span, required this.strut, required this.registry});
+  const _PageText({required this.page, required this.start, required this.span, required this.strut, required this.textAlign, required this.registry});
 
   final int page, start;
+  final TextAlign textAlign;
   final InlineSpan span;
   final StrutStyle strut;
   final Set<_PageTextState> registry;
@@ -817,5 +947,5 @@ class _PageTextState extends State<_PageText> {
   }
 
   @override
-  Widget build(BuildContext context) => material.Text.rich(widget.span, key: textKey, textScaler: TextScaler.noScaling, strutStyle: widget.strut);
+  Widget build(BuildContext context) => material.Text.rich(widget.span, key: textKey, textAlign: widget.textAlign, textScaler: TextScaler.noScaling, strutStyle: widget.strut);
 }

@@ -1,6 +1,6 @@
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/physics.dart' show SpringSimulation;
-import 'package:flutter/services.dart' show SystemUiOverlayStyle;
+import 'package:flutter/services.dart' show LogicalKeyboardKey, SystemUiOverlayStyle;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:share_plus/share_plus.dart';
 
@@ -28,17 +28,17 @@ class _ViewerCurveAnimatable extends Animatable<double> {
 }
 
 /// 打开阅读器插图全屏查看器：支持多图左右切换、双击定点缩放、双指缩放、单击显隐工具栏、未放大时下滑关闭。
-Future<void> showReaderImageViewer(BuildContext context, {required List<String> urls, int initialIndex = 0}) {
+Future<int?> showReaderImageViewer(BuildContext context, {required List<String> urls, int initialIndex = 0, bool showSource = false}) {
   if (urls.isEmpty) return Future.value();
   final safeIndex = initialIndex.clamp(0, urls.length - 1);
   final reduce = AppMotion.reduce(context);
-  return showGeneralDialog<void>(
+  return showGeneralDialog<int>(
     context: context,
     barrierDismissible: true,
     barrierLabel: hz(context, '关闭'),
     barrierColor: Colors.transparent,
     transitionDuration: reduce ? Duration.zero : AppMotion.standard,
-    pageBuilder: (ctx, _, _) => _ReaderImageViewer(urls: urls, initialIndex: safeIndex),
+    pageBuilder: (ctx, _, _) => _ReaderImageViewer(urls: urls, initialIndex: safeIndex, showSource: showSource),
     transitionBuilder: (_, anim, _, child) {
       if (reduce) return FadeTransition(opacity: anim, child: child);
       final curved = anim.drive(_ViewerCurveAnimatable(anim, curve: AppMotion.decelerate, reverseCurve: AppMotion.exit));
@@ -51,10 +51,11 @@ Future<void> showReaderImageViewer(BuildContext context, {required List<String> 
 }
 
 class _ReaderImageViewer extends ConsumerStatefulWidget {
-  const _ReaderImageViewer({required this.urls, required this.initialIndex});
+  const _ReaderImageViewer({required this.urls, required this.initialIndex, required this.showSource});
 
   final List<String> urls;
   final int initialIndex;
+  final bool showSource;
 
   @override
   ConsumerState<_ReaderImageViewer> createState() => _ReaderImageViewerState();
@@ -131,7 +132,7 @@ class _ReaderImageViewerState extends ConsumerState<_ReaderImageViewer> with Sin
     final scale = 1.0 - progress * 0.14;
     final showBar = _chrome && _dragY.abs() < 6;
 
-    return AnnotatedRegion<SystemUiOverlayStyle>(
+    final viewer = AnnotatedRegion<SystemUiOverlayStyle>(
       value: SystemUiOverlayStyle.light.copyWith(statusBarColor: Colors.transparent, systemNavigationBarColor: Colors.transparent),
       child: Material(
         color: Colors.black.withValues(alpha: bgAlpha),
@@ -197,6 +198,13 @@ class _ReaderImageViewerState extends ConsumerState<_ReaderImageViewer> with Sin
                                 child: Text('${_index + 1} / ${widget.urls.length}', style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w500)),
                               ),
                             const Spacer(),
+                            if (widget.showSource)
+                              TextButton.icon(
+                                style: TextButton.styleFrom(foregroundColor: Colors.white, backgroundColor: Colors.black54),
+                                onPressed: () => Navigator.of(context).pop(_index),
+                                icon: const Icon(Icons.menu_book_outlined),
+                                label: const Text('去原文'),
+                              ),
                             if (!isWebPreview)
                               IconButton.filledTonal(
                                 tooltip: hz(context, '保存或分享图片'),
@@ -222,6 +230,14 @@ class _ReaderImageViewerState extends ConsumerState<_ReaderImageViewer> with Sin
           ],
         ),
       ),
+    );
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.escape): () => Navigator.of(context).maybePop(),
+        const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _pageController.jumpToPage((_index - 1).clamp(0, widget.urls.length - 1)),
+        const SingleActivator(LogicalKeyboardKey.arrowRight): () => _pageController.jumpToPage((_index + 1).clamp(0, widget.urls.length - 1)),
+      },
+      child: Focus(autofocus: true, child: viewer),
     );
   }
 }

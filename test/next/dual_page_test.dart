@@ -202,7 +202,7 @@ void flowTests() {
 
   // 翻到本章最后一屏，返回屏数
   Future<int> toEnd(WidgetTester t, ReaderNav nav) async {
-    final (_, units) = nav.page.value;
+    final units = nav.page.value.$2;
     nav.toPage!(units - 1);
     await t.pumpAndSettle();
     return units;
@@ -252,7 +252,7 @@ void flowTests() {
     for (var n = 40; n < 80 && odd == null; n++) {
       final c = chapter('甲', n);
       final (nav, _, _) = await pump(t, c);
-      final (_, units) = nav.page.value;
+      final units = nav.page.value.$2;
       await toEnd(t, nav);
       if (find.textContaining('${units * 2 - 1}/${units * 2 - 1}').evaluate().isNotEmpty) odd = c;
     }
@@ -260,6 +260,9 @@ void flowTests() {
     final next = chapter('乙', 60);
     final (nav, turns, _) = await pump(t, odd!, next: peek(next, '下章'));
     await toEnd(t, nav);
+    final lastPage = nav.page.value.totalPages;
+    expect(nav.pageLabel(nav.page.value.$1, withTotal: true), '$lastPage / $lastPage');
+    expect(find.textContaining('$lastPage/$lastPage · 本卷'), findsOneWidget);
     expect(find.textContaining('乙第0段'), findsOneWidget); // 右页接上了
     nav.next!();
     await t.pumpAndSettle();
@@ -281,7 +284,8 @@ void flowTests() {
     expect(turns2.single.$1, -1);
     expect(turns2.single.$2, 0); // 上一章从左页开始，最后一页仍在左页
     final (nav3, _, _) = await pump(t, odd, next: peek(next, '下章'), lead: turns2.single.$2, start: turns2.single.$3);
-    final (page3, units3) = nav3.page.value;
+    final page3 = nav3.page.value.$1;
+    final units3 = nav3.page.value.$2;
     expect(page3, units3 - 2);
   });
 

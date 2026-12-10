@@ -322,6 +322,7 @@ class NetImage extends ConsumerStatefulWidget {
     this.thumbnail = false,
     this.lowPriority = false,
     this.decodeSize,
+    this.tint,
   });
 
   final String url;
@@ -345,6 +346,7 @@ class NetImage extends ConsumerStatefulWidget {
 
   /// 已知的逻辑展示尺寸：传入后直接算解码档位，省掉图片内部的 [LayoutBuilder]
   final Size? decodeSize;
+  final Color? tint;
 
   @override
   ConsumerState<NetImage> createState() => _NetImageState();
@@ -514,7 +516,8 @@ class _NetImageState extends ConsumerState<NetImage> {
     final crop = splitCrop(widget.url).crop;
     if (isWebPreview) {
       return _cropped(
-        Image.network(displayImageUrl(splitCrop(widget.url).url), fit: widget.fit, alignment: widget.alignment, errorBuilder: (_, _, _) => fallback()),
+        Image.network(displayImageUrl(splitCrop(widget.url).url), fit: widget.fit, alignment: widget.alignment,
+            color: widget.tint, colorBlendMode: BlendMode.srcATop, errorBuilder: (_, _, _) => fallback()),
         crop,
       );
     }
@@ -547,6 +550,8 @@ class _NetImageState extends ConsumerState<NetImage> {
           // 仅在点击重试（_attempt 变化）时重置 _ImageState 清除旧 _lastException；SR 版本升级保持同 key 实现 gaplessPlayback
           key: ValueKey(_attempt),
           image: provider,
+          color: widget.tint,
+          colorBlendMode: BlendMode.srcATop,
           fit: widget.fit,
           alignment: widget.alignment,
           gaplessPlayback: true,
