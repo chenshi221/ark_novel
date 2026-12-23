@@ -901,13 +901,22 @@ class ShelfCoverCard extends StatelessWidget {
 
 /// 第几本：书少（≤ 9 本）用一排可点击的小圆点，当前那颗拉长；书多用细滑块，可以拖着快速找书。
 class ShelfPageIndicator extends StatelessWidget {
-  const ShelfPageIndicator({super.key, required this.index, required this.count, required this.onPick, required this.onTapDot, this.keyPrefix = 'shelf-3d'});
+  const ShelfPageIndicator({
+    super.key,
+    required this.index,
+    required this.count,
+    required this.onPick,
+    required this.onTapDot,
+    this.keyPrefix = 'shelf-3d',
+    this.activeColor,
+  });
 
   final int index;
   final int count;
   final ValueChanged<int> onPick;
   final ValueChanged<int> onTapDot;
   final String keyPrefix;
+  final Color? activeColor;
 
   @override
   Widget build(BuildContext context) {
@@ -937,7 +946,7 @@ class ShelfPageIndicator extends StatelessWidget {
                       width: i == index ? 16 : 5,
                       height: 4.5,
                       decoration: BoxDecoration(
-                        color: i == index ? scheme.onSurface.withValues(alpha: 0.75) : scheme.onSurface.withValues(alpha: 0.16),
+                        color: i == index ? activeColor ?? scheme.onSurface.withValues(alpha: 0.75) : scheme.onSurface.withValues(alpha: 0.16),
                         borderRadius: BorderRadius.circular(3),
                       ),
                     ),
@@ -956,9 +965,9 @@ class ShelfPageIndicator extends StatelessWidget {
             child: ExcludeFocus(
               child: SliderTheme(
                 data: SliderTheme.of(context).copyWith(
-                  activeTrackColor: scheme.onSurface.withValues(alpha: 0.62),
+                  activeTrackColor: activeColor ?? scheme.onSurface.withValues(alpha: 0.62),
                   inactiveTrackColor: scheme.onSurface.withValues(alpha: 0.12),
-                  thumbColor: scheme.onSurface.withValues(alpha: 0.82),
+                  thumbColor: activeColor ?? scheme.onSurface.withValues(alpha: 0.82),
                   trackHeight: 1.5,
                   tickMarkShape: SliderTickMarkShape.noTickMark,
                   thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 4.5, elevation: 0, pressedElevation: 0),

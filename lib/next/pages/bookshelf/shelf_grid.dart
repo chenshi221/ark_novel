@@ -617,7 +617,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
                           onOpen: (b) => _openAndRefresh(Routes.volumes(b.aid), b.aid),
                           onRead: (b, cid) => _openAndRefresh(Routes.reader(b.aid, cid), b.aid),
                           onToggleSelect: (b) => _toggle(b.aid),
-                          menuButtonOf: _bookMenuButton,
+                          menuButtonOf: (b) => _bookMenuButton(b, subtle: isDesktop),
                           onContextMenu: _bookContextMenu,
                         )
                       : Shelf3DView(
@@ -988,10 +988,12 @@ class _ShelfState extends ConsumerState<_Shelf> {
     if (mounted) action?.call();
   }
 
-  Widget _bookMenuButton(LibBook book) => PopupMenuButton<VoidCallback>(
+  Widget _bookMenuButton(LibBook book, {bool subtle = false}) => PopupMenuButton<VoidCallback>(
     tooltip: hz(context, '书籍操作'),
     icon: const Icon(Icons.more_horiz),
-    style: IconButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.surfaceContainerHigh),
+    style: subtle
+        ? IconButton.styleFrom(foregroundColor: Theme.of(context).colorScheme.onSurfaceVariant, side: BorderSide(color: Theme.of(context).colorScheme.outline))
+        : IconButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.surfaceContainerHigh),
     iconSize: 19,
     padding: EdgeInsets.zero,
     constraints: const BoxConstraints(minWidth: 136),

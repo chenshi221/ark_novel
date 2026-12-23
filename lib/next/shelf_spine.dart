@@ -26,7 +26,12 @@ import 'widgets.dart';
 /// 未选中的书紧凑竖插在架子上（书脊朝外），当前选中的书向前抽出、微倾并旋转 90° 展示完整封面，
 /// 同时用平滑阶跃函数 [smoothStepB] 将左右相邻书脊自然推开，形成实体书架穿插感。
 abstract final class ShelfSpineLayout {
-  static double infoHeight(double textScale) => Shelf3DLayout.infoHeight(textScale);
+  // 桌面端让翻书键和页码共用一行，单本书无需为这行预留空间。
+  static double infoHeight(double textScale, {bool single = false}) {
+    if (!isDesktop) return Shelf3DLayout.infoHeight(textScale);
+    final navigation = single ? 0.0 : 32.0 + 4;
+    return navigation + (26 + 18 + 36) * textScale + 2 + 12 + 4;
+  }
 
   /// 按书高动态预留上下安全呼吸区：覆盖 3D 透视拉近、微倾角旋转包围盒、悬停上抽与底部阴影，防止关闭顶部横幅后封面顶角越界。
   static double stagePad(double h) => math.max(68.0, h * 0.22);
@@ -687,14 +692,16 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     final textScale = MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 1.4);
     return LayoutBuilder(
       builder: (context, c) {
-        final infoH = ShelfSpineLayout.infoHeight(textScale);
+        final infoH = ShelfSpineLayout.infoHeight(textScale, single: books.length == 1);
         final height = c.maxHeight.isFinite ? c.maxHeight : 640.0;
         final m = ShelfSpineLayout.metrics(c.maxWidth, math.max(200.0, height - infoH));
         _h = m.h;
         _d = m.d;
         _ws = m.ws;
         _gap = m.gap;
-        final stageH = ShelfSpineLayout.stageHeight(m.h);
+        // 桌面小窗达到书高下限后先收上下留白，各保留至少 12px 给抽书倾角和悬停抬升，再允许滚动。
+        final naturalStage = ShelfSpineLayout.stageHeight(m.h);
+        final stageH = isDesktop ? (height - infoH).clamp(m.h + 24, naturalStage) : naturalStage;
         final canScroll = stageH + infoH > height + 1;
         final pc = _controller((m.d * 0.5 / math.max(c.maxWidth, 1.0)).clamp(0.08, 0.85));
         final cur = _cur.clamp(0, books.length - 1);
@@ -983,47 +990,88 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     final selecting = widget.selected.isNotEmpty;
     final selected = widget.selected.contains(book.aid);
     final action = widget.actionOf(book);
-    final showArrows = width >= 640 && n > 1;
+    final desktop = isDesktop;
+    final showArrows = n > 1 && width >= (desktop ? 280 : 640);
     final subtitle = widget.subtitleOf(book);
+    final menu = selecting ? null : widget.menuButtonOf?.call(book);
+    final actionHeight = (desktop ? 36.0 : 40.0) * textScale;
+    final icon = action.cid == null ? Icons.auto_stories_outlined : Icons.play_arrow_rounded;
+    void read() => action.cid == null ? widget.onOpen(book) : widget.onRead(book, action.cid!);
+    Widget arrow(bool next) {
+      final target = cur + (next ? 1 : -1);
+      return IconButton(
+        key: ValueKey(next ? 'shelf-spine-next' : 'shelf-spine-prev'),
+        tooltip: hz(context, next ? '下一本' : '上一本'),
+        color: scheme.onSurface.withValues(alpha: 0.56),
+        disabledColor: scheme.onSurface.withValues(alpha: 0.18),
+        onPressed: target >= 0 && target < n ? () => _go(target) : null,
+        style: desktop ? IconButton.styleFrom(fixedSize: const Size.square(32), padding: EdgeInsets.zero) : null,
+        icon: desktop
+            ? Icon(next ? Icons.chevron_right_rounded : Icons.chevron_left_rounded, size: 21)
+            : Icon(next ? Icons.arrow_forward_rounded : Icons.arrow_back_rounded, size: 18),
+      );
+    }
+
+    final indicator = ShelfPageIndicator(
+      keyPrefix: 'shelf-spine',
+      index: cur,
+      count: n,
+      activeColor: desktop ? scheme.primary : null,
+      onPick: (i) => _pc?.jumpToPage(i),
+      onTapDot: _go,
+    );
     // 不对按钮套 AnimatedSwitcher(key: aid)，避免快滑或拖滑块时高频重挂按钮的 Semantics / Focus 节点
-    final Widget button = selecting
-        ? ShelfActionButton(
-            active: selected,
-            onPressed: () => widget.onToggleSelect(book),
-            icon: selected ? Icons.check_circle_outline : Icons.radio_button_unchecked,
-            label: selected ? '已选中' : '选中',
-          )
-        : ShelfActionButton(
-            onPressed: () => action.cid == null ? widget.onOpen(book) : widget.onRead(book, action.cid!),
-            icon: action.cid == null ? Icons.auto_stories_outlined : Icons.play_arrow_rounded,
-            label: action.label,
-          );
+    final Widget button;
+    if (selecting) {
+      button = ShelfActionButton(
+        active: selected,
+        onPressed: () => widget.onToggleSelect(book),
+        icon: selected ? Icons.check_circle_outline : Icons.radio_button_unchecked,
+        label: selected ? '已选中' : '选中',
+      );
+    } else if (desktop) {
+      button = AppPressScale(
+        child: FilledButton.icon(
+          onPressed: read,
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(112, 36),
+            padding: const EdgeInsets.symmetric(horizontal: 20),
+            shape: const StadiumBorder(),
+            visualDensity: VisualDensity.standard,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          icon: Icon(icon, size: 18),
+          label: Text(action.label),
+        ),
+      );
+    } else {
+      button = ShelfActionButton(onPressed: read, icon: icon, label: action.label);
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 24),
       child: Column(
         children: [
-          SizedBox(
-            height: 24,
-            child: Center(
-              child: n > 1
-                  ? ShelfPageIndicator(keyPrefix: 'shelf-spine', index: cur, count: n, onPick: (i) => _pc?.jumpToPage(i), onTapDot: _go)
-                  : null,
+          if (desktop && n > 1) ...[
+            SizedBox(
+              height: 32,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                spacing: 12,
+                children: [
+                  if (showArrows) arrow(false),
+                  Flexible(child: indicator),
+                  if (showArrows) arrow(true),
+                ],
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
+            const SizedBox(height: 4),
+          ] else if (!desktop) ...[
+            SizedBox(height: 24, child: Center(child: n > 1 ? indicator : null)),
+            const SizedBox(height: 12),
+          ],
           Row(
             children: [
-              if (showArrows)
-                IconButton(
-                  key: const ValueKey('shelf-spine-prev'),
-                  tooltip: hz(context, '上一本'),
-                  color: scheme.onSurface.withValues(alpha: 0.56),
-                  disabledColor: scheme.onSurface.withValues(alpha: 0.18),
-                  onPressed: cur > 0 ? () => _go(cur - 1) : null,
-                  icon: const Icon(Icons.arrow_back_rounded, size: 18),
-                )
-              else
-                const SizedBox(width: 12),
+              if (!desktop) showArrows ? arrow(false) : const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   children: [
@@ -1042,7 +1090,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
                         ),
                       ),
                     ),
-                    const SizedBox(height: 4),
+                    SizedBox(height: desktop ? 2 : 4),
                     SizedBox(
                       height: 18 * textScale,
                       child: MaskedRollSwitcher(
@@ -1061,26 +1109,21 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
                   ],
                 ),
               ),
-              if (showArrows)
-                IconButton(
-                  key: const ValueKey('shelf-spine-next'),
-                  tooltip: hz(context, '下一本'),
-                  color: scheme.onSurface.withValues(alpha: 0.56),
-                  disabledColor: scheme.onSurface.withValues(alpha: 0.18),
-                  onPressed: cur < n - 1 ? () => _go(cur + 1) : null,
-                  icon: const Icon(Icons.arrow_forward_rounded, size: 18),
-                )
-              else
-                const SizedBox(width: 12),
+              if (!desktop) showArrows ? arrow(true) : const SizedBox(width: 12),
             ],
           ),
-          const SizedBox(height: 14),
+          SizedBox(height: desktop ? 12 : 14),
           SizedBox(
-            height: 40 * textScale,
-            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-              button,
-              if (!selecting && widget.menuButtonOf != null) ...[const SizedBox(width: 6), widget.menuButtonOf!(book)],
-            ]),
+            height: actionHeight,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: desktop ? CrossAxisAlignment.stretch : CrossAxisAlignment.center,
+              spacing: desktop ? 10 : 6,
+              children: [
+                button,
+                if (menu != null) desktop ? SizedBox(width: actionHeight, child: menu) : menu,
+              ],
+            ),
           ),
         ],
       ),
