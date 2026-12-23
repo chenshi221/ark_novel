@@ -9,11 +9,14 @@ import 'package:flutter/services.dart' show HardwareKeyboard, HapticFeedback, Ke
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'cover_color.dart';
+import 'env.dart';
 import 'library.dart';
 import 'motion.dart';
 import 'pages/cover_picker_page.dart' show kCoverAspect;
 import 'pages/volumes_page.dart' show volumeHeroShuttle;
 import 'shelf_3d.dart';
+import 'spine/jacket.dart';
+import 'spine/lettering.dart' show verticalPunct;
 import 'text.dart';
 import 'volumes.dart' show volumeChangeForProvider;
 import 'widgets.dart';
@@ -73,7 +76,7 @@ abstract final class ShelfSpineLayout {
   }) {
     final o = openness(r) * reveal;
     final rotY = (math.pi / 2) * o + (reduceMotion ? 0.0 : tiltY * o);
-    final rotZ = reduceMotion ? 0.0 : -0.056 * o; // 抽出时逆时针微倾约 3.2°，克制稳重
+    final rotZ = reduceMotion ? 0.0 : (isDesktop ? -0.024 : -0.056) * o; // 桌面约 1.4°，移动端约 3.2°
     // z_world 负方向朝向观察者：竖插时书脊落在 z=0，抽出后封面向观察者推近 0.14H
     final z = (1.0 - o) * (d / 2) + o * (ws / 2) - (reduceMotion ? 0.0 : o * 0.14 * h);
     // 中央展开封面严格垂直居中，仅侧面书脊悬停时轻轻上抽，避免顶部越界
@@ -879,7 +882,6 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     final pose = ShelfSpineLayout.pose(r, _h, _ws, _d, _gap, reveal: _reveal.value, lift: lift, tiltY: _tiltY * _reveal.value, reduceMotion: _reduceMotion);
     final effTiltX = _reduceMotion ? 0.0 : _tiltX * pose.o;
     final front = r.abs() < 0.5;
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final selected = widget.selected.contains(book.aid);
 
     final box = Matrix4.identity()
@@ -931,7 +933,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
             decodeSize: Size(_d, _h),
             shade: pose.coverShade,
             selected: selected,
-            shadowAlpha: (dark ? 0.52 : 0.34) * shadowFactor,
+            shadowOpacity: shadowFactor,
           );
         },
       );
@@ -1093,7 +1095,7 @@ class _SpineCoverFace extends StatelessWidget {
     required this.url,
     required this.shade,
     required this.selected,
-    required this.shadowAlpha,
+    required this.shadowOpacity,
     this.decodeSize,
   });
 
@@ -1101,7 +1103,7 @@ class _SpineCoverFace extends StatelessWidget {
   final String url;
   final double shade;
   final bool selected;
-  final double shadowAlpha;
+  final double shadowOpacity;
   final Size? decodeSize;
 
   @override
@@ -1110,19 +1112,17 @@ class _SpineCoverFace extends StatelessWidget {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final primary = Theme.of(context).colorScheme.primary;
     final backing = _spinePalette(aid, url.isEmpty ? null : savedCoverColor(url), dark).bg;
-    final baseShadow = dark ? 0.52 : 0.34;
-    final shadowOpacity = (shadowAlpha / baseShadow).clamp(0.0, 1.0);
+    final desktop = isDesktop;
     final shadowBox = RepaintBoundary(
       child: DecoratedBox(
         decoration: BoxDecoration(
           borderRadius: radius,
           boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: baseShadow),
-              blurRadius: 28,
-              spreadRadius: -6,
-              offset: const Offset(0, 18),
-            ),
+            if (desktop) ...[
+              BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.26 : 0.13), blurRadius: 6, spreadRadius: -1, offset: const Offset(0, 3)),
+              BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.36 : 0.18), blurRadius: 20, spreadRadius: -4, offset: const Offset(0, 10)),
+            ] else
+              BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.52 : 0.34), blurRadius: 28, spreadRadius: -6, offset: const Offset(0, 18)),
           ],
         ),
       ),
@@ -1143,21 +1143,41 @@ class _SpineCoverFace extends StatelessWidget {
                 // 不透明背板放在 ClipRRect 内且 CoverImage 关掉内部圆角与浅白底衬，彻底消除四角漏黑点与裁剪底边漏白
                 ColoredBox(color: backing),
                 CoverImage(url, decodeSize: decodeSize, borderRadius: 0, backgroundColor: backing),
-                // 封面左侧极淡的书脊装订压痕，和转过去的书脊自然衔接
+                // 斜光下的书背圆弧、压槽和纸页边只在静态封面层绘制，跟随书本一起旋转。
                 Positioned(
                   left: 0,
                   top: 0,
                   bottom: 0,
-                  width: 8,
+                  width: desktop ? 13 : 8,
                   child: DecoratedBox(
                     decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [Colors.black.withValues(alpha: 0.22), Colors.white.withValues(alpha: 0.08), Colors.transparent],
-                        stops: const [0.0, 0.35, 1.0],
-                      ),
+                      gradient: desktop
+                          ? const LinearGradient(
+                              colors: [Color(0x53000000), Color(0x24FFFFFF), Colors.transparent, Color(0x2A000000), Color(0x29FFFFFF), Colors.transparent],
+                              stops: [0, 0.19, 0.42, 0.55, 0.65, 1],
+                            )
+                          : LinearGradient(
+                              colors: [Colors.black.withValues(alpha: 0.22), Colors.white.withValues(alpha: 0.08), Colors.transparent],
+                              stops: const [0.0, 0.35, 1.0],
+                            ),
                     ),
                   ),
                 ),
+                if (desktop)
+                  const Positioned(
+                    right: 0,
+                    top: 1,
+                    bottom: 1,
+                    width: 3.5,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [Color(0x60000000), Color(0xFFFBF7EE), Color(0xFFD8D1C3), Color(0xFFF4EFE5), Color(0x75000000)],
+                          stops: [0, 0.22, 0.5, 0.74, 1],
+                        ),
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -1215,25 +1235,21 @@ const _bunkoRichColors = [
   return (bg: richBg, ink: warmInk, accent: warmInk, isPaper: false);
 }
 
-/// 静态书脊印刷体（独立 RepaintBoundary，不接收每帧变化的 `shade`/`lifted`/`standingFactor`）：
-/// 1. 深彩油墨脊与暖米纸脊交错；
-/// 2. 顶部封面满宽出血插图 + 底部柔化渐变自然融入书脊底色；
-/// 3. 中部单层 CustomPaint 竖排衬线/文楷书名；
-/// 4. 底部 1px 印刷方框标 + 左右立体书盒折痕与纸边厚度感。
+/// 桌面绘制插画书衣，移动端保留原有封面出血、纸色与卷标。
 class _StaticSpineBody extends ConsumerWidget {
   const _StaticSpineBody({
     required this.book,
     required this.coverOf,
     required this.unreadCount,
     required this.volumeCount,
-    this.spineWidth,
+    required this.spineWidth,
   });
 
   final LibBook book;
   final String Function(LibBook) coverOf;
   final int unreadCount;
   final int volumeCount;
-  final double? spineWidth;
+  final double spineWidth;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1242,12 +1258,16 @@ class _StaticSpineBody extends ConsumerWidget {
     final saved = url.isEmpty ? null : savedCoverColor(url);
     final asyncColor = url.isEmpty ? null : ref.watch(coverColorProvider(url)).value;
     final dark = Theme.of(context).brightness == Brightness.dark;
+    if (isDesktop) {
+      return DesktopSpine(book: book, cover: asyncColor ?? saved, volumeCount: volumeCount, unread: unreadCount > 0);
+    }
+
     final pal = _spinePalette(book.aid, asyncColor ?? saved, dark);
     final scheme = Theme.of(context).colorScheme;
     final tag = book.done ? '完' : (volumeCount > 0 ? '$volumeCount卷' : '文库');
     final titleFamily = Theme.of(context).textTheme.titleLarge?.fontFamily;
     final titleFallback = Theme.of(context).textTheme.titleLarge?.fontFamilyFallback;
-    final bleedDecodeSize = spineWidth != null ? Size(spineWidth!, spineWidth! / 0.78) : null;
+    final bleedDecodeSize = Size(spineWidth, spineWidth / 0.78);
     const radius = BorderRadius.all(Radius.circular(2.5));
 
     return RepaintBoundary(
@@ -1470,28 +1490,6 @@ class _BookSpine extends StatelessWidget {
   }
 }
 
-const _verticalPunct = <String, String>{
-  '（': '︵',
-  '）': '︶',
-  '(': '︵',
-  ')': '︶',
-  '「': '﹁',
-  '」': '﹂',
-  '『': '﹃',
-  '』': '﹄',
-  '《': '︽',
-  '》': '︾',
-  '【': '︻',
-  '】': '︼',
-  '—': '︱',
-  '―': '︱',
-  '－': '︱',
-  '-': '︱',
-  '～': '︴',
-  '~': '︴',
-  '…': '⋮',
-};
-
 /// 书脊竖排书名：单层 CustomPaint + 缓存 TextPainter 绘制，CJK 直排、竖排标点映射、连续拉丁/数字横转 90°、超出自动补 `⋮`，并支持界面繁简转换。
 class _VerticalSpineTitle extends StatefulWidget {
   const _VerticalSpineTitle({required this.title, required this.color, this.fontFamily, this.fontFamilyFallback});
@@ -1520,11 +1518,11 @@ class _VerticalSpineTitle extends StatefulWidget {
         flushAscii();
         continue;
       }
-      if (rune < 128 && _asciiRun.hasMatch(ch) && !_verticalPunct.containsKey(ch)) {
+      if (rune < 128 && _asciiRun.hasMatch(ch) && !verticalPunct.containsKey(ch)) {
         buf.write(ch);
       } else {
         flushAscii();
-        tokens.add(_verticalPunct[ch] ?? ch);
+        tokens.add(verticalPunct[ch] ?? ch);
       }
     }
     flushAscii();
