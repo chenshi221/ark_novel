@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.12.1](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.12.0...ark_novel-v1.12.1) (2026-12-23)
+
+
+### Features
+
+* 桌面书架新增 36 款插画书脊，随书名、题材和封面配色自动搭配 ([1dd8de1](https://github.com/chenshi221/ark_novel/commit/1dd8de11f22ff94bd61e6957b6cc6f1863c711b5))
+* 桌面书脊模式把翻书箭头移到页码两侧，突出续读按钮 ([80b5174](https://github.com/chenshi221/ark_novel/commit/80b51747399e7fdfea99ce2639bb1fd39fbfae44))
+* 桌面书脊模式显示上次读到的章节 ([d4aa09f](https://github.com/chenshi221/ark_novel/commit/d4aa09f0922dfc1ad0083a4e01063d8f9a7623e6))
+
 ## [1.12.0](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.11.2...ark_novel-v1.12.0) (2026-12-10)
 
 
