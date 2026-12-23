@@ -610,14 +610,15 @@ class _ShelfState extends ConsumerState<_Shelf> {
                           heroEnabled: tab == widget.catId,
                           coverOf: _cover,
                           badgeOf: _badge,
-                          subtitleOf: _shelf3dLine,
+                          infoChangesOf: isDesktop ? (b) => Hive.box('session').listenable(keys: ['history2', 'progress:${b.aid}']) : null,
+                          subtitleOf: isDesktop ? _desktopSpineLine : _shelf3dLine,
                           actionOf: _shelf3dAction,
                           unreadOf: (b) => _unread(b.aid),
                           volumeCountOf: (b) => Volumes.of(b.aid).length,
                           onOpen: (b) => _openAndRefresh(Routes.volumes(b.aid), b.aid),
                           onRead: (b, cid) => _openAndRefresh(Routes.reader(b.aid, cid), b.aid),
                           onToggleSelect: (b) => _toggle(b.aid),
-                          menuButtonOf: _bookMenuButton,
+                          menuButtonOf: (b) => _bookMenuButton(b, subtle: isDesktop),
                           onContextMenu: _bookContextMenu,
                         )
                       : Shelf3DView(
@@ -917,6 +918,14 @@ class _ShelfState extends ConsumerState<_Shelf> {
     return vols.isEmpty ? (label: '打开', cid: null) : (label: '开始读', cid: startCid(b.aid, vols.first));
   }
 
+  String _desktopSpineLine(LibBook b) {
+    final progress = ReadingProgress.of(b.aid);
+    final chapter = progress == null ? null : ReadingHistory.chapterFor(b.aid, progress.cid);
+    if (chapter == null) return _shelf3dLine(b);
+    final n = _unread(b.aid);
+    return ['上次读到', chapter, if (n > 0) '未读 $n 章'].join(' · ');
+  }
+
   /// 立体模式书名下面那一行：连载状态 · 读到第几卷 · 未读几章
   String _shelf3dLine(LibBook b) {
     final vols = Volumes.of(b.aid).length;
@@ -988,10 +997,12 @@ class _ShelfState extends ConsumerState<_Shelf> {
     if (mounted) action?.call();
   }
 
-  Widget _bookMenuButton(LibBook book) => PopupMenuButton<VoidCallback>(
+  Widget _bookMenuButton(LibBook book, {bool subtle = false}) => PopupMenuButton<VoidCallback>(
     tooltip: hz(context, '书籍操作'),
     icon: const Icon(Icons.more_horiz),
-    style: IconButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.surfaceContainerHigh),
+    style: subtle
+        ? IconButton.styleFrom(foregroundColor: Theme.of(context).colorScheme.onSurfaceVariant, side: BorderSide(color: Theme.of(context).colorScheme.outline))
+        : IconButton.styleFrom(backgroundColor: Theme.of(context).colorScheme.surfaceContainerHigh),
     iconSize: 19,
     padding: EdgeInsets.zero,
     constraints: const BoxConstraints(minWidth: 136),

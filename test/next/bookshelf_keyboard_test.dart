@@ -1,3 +1,4 @@
+import 'package:ark_novel/next/history.dart';
 import 'package:ark_novel/next/library.dart';
 import 'package:ark_novel/next/pages/bookshelf_page.dart';
 import 'package:ark_novel/next/session.dart';
@@ -23,6 +24,56 @@ void main() {
   });
 
   tearDown(Hive.close);
+
+  for (final (platform, display) in [(TargetPlatform.macOS, 5), (TargetPlatform.android, 5), (TargetPlatform.macOS, 4)]) {
+    testWidgets('仅桌面书脊按实际续读位置显示章节（布局 $display）', (tester) async {
+      await Hive.box('session').putAll({
+        'shelfDisplay': display,
+        'shelf3d:': '1',
+        'progress:1': ['101', 0],
+        'progress:2': ['202', 0],
+        'progress:3': ['303', 0],
+        'updates:known': {'1': 2},
+      });
+      await ReadingHistory.record('1', '书 1', '', '101', '  第一章 夜航  ');
+      await ReadingHistory.record('2', '书 2', '', '201', '旧的章节');
+      await ReadingHistory.record('3', '书 3', '', '303', '  ');
+      await ReadingHistory.record('4', '书 4', '', '101', '另一本书的章节');
+      await tester.pumpWidget(ProviderScope(
+        overrides: [sessionProvider.overrideWith(_Guest.new)],
+        child: const MaterialApp(home: BookshelfPage()),
+      ));
+      await tester.pumpAndSettle();
+      final desktopSpine = platform == TargetPlatform.macOS && display == 5;
+      expect(find.text(desktopSpine ? '上次读到 · 第一章 夜航 · 未读 2 章' : '已完结 · 未读 2 章'), findsOneWidget);
+      if (desktopSpine) {
+        final spine = tester.widget<ShelfSpineView>(find.byWidgetPredicate((w) => w is ShelfSpineView && w.keyboardActive));
+        String line(String aid) => spine.subtitleOf(spine.books.singleWhere((b) => b.aid == aid));
+        expect(line('2'), '连载中');
+        expect(line('3'), '连载中');
+        expect(line('4'), '连载中 · 还没读');
+        final more = find.byTooltip('书籍操作').hitTestable();
+        final read = find.bySubtype<FilledButton>().hitTestable();
+        expect(tester.getSize(more).height, tester.getSize(read).height);
+        await tester.tap(more);
+        await tester.pumpAndSettle();
+        expect(find.text('选择多本'), findsOneWidget);
+        await tester.tapAt(const Offset(10, 10));
+        await tester.pumpAndSettle();
+
+        // 桌面打开阅读历史时书架仍会保留，删除记录后不能再显示旧章名。
+        await ReadingHistory.remove('1');
+        await tester.pumpAndSettle();
+        expect(find.text('已完结 · 未读 2 章'), findsOneWidget);
+        await ReadingHistory.record('1', '书 1', '', '102', '第二章 晨雾');
+        await tester.pumpAndSettle();
+        expect(find.textContaining('第二章 晨雾'), findsNothing);
+        await Hive.box('session').put('progress:1', ['102', 0]);
+        await tester.pumpAndSettle();
+        expect(find.text('上次读到 · 第二章 晨雾 · 未读 2 章'), findsOneWidget);
+      }
+    }, variant: TargetPlatformVariant.only(platform));
+  }
 
   for (final display in [0, 1, 2, 3, 4, 5, '自定义排序']) {
     testWidgets('书架布局 $display 从可见菜单进入单本操作并多选', (tester) async {

@@ -9,11 +9,14 @@ import 'package:flutter/services.dart' show HardwareKeyboard, HapticFeedback, Ke
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'cover_color.dart';
+import 'env.dart';
 import 'library.dart';
 import 'motion.dart';
 import 'pages/cover_picker_page.dart' show kCoverAspect;
 import 'pages/volumes_page.dart' show volumeHeroShuttle;
 import 'shelf_3d.dart';
+import 'spine/jacket.dart';
+import 'spine/lettering.dart' show verticalPunct;
 import 'text.dart';
 import 'volumes.dart' show volumeChangeForProvider;
 import 'widgets.dart';
@@ -23,7 +26,12 @@ import 'widgets.dart';
 /// 未选中的书紧凑竖插在架子上（书脊朝外），当前选中的书向前抽出、微倾并旋转 90° 展示完整封面，
 /// 同时用平滑阶跃函数 [smoothStepB] 将左右相邻书脊自然推开，形成实体书架穿插感。
 abstract final class ShelfSpineLayout {
-  static double infoHeight(double textScale) => Shelf3DLayout.infoHeight(textScale);
+  // 桌面端让翻书键和页码共用一行，单本书无需为这行预留空间。
+  static double infoHeight(double textScale, {bool single = false}) {
+    if (!isDesktop) return Shelf3DLayout.infoHeight(textScale);
+    final navigation = single ? 0.0 : 32.0 + 4;
+    return navigation + (26 + 18 + 36) * textScale + 2 + 12 + 4;
+  }
 
   /// 按书高动态预留上下安全呼吸区：覆盖 3D 透视拉近、微倾角旋转包围盒、悬停上抽与底部阴影，防止关闭顶部横幅后封面顶角越界。
   static double stagePad(double h) => math.max(68.0, h * 0.22);
@@ -73,7 +81,7 @@ abstract final class ShelfSpineLayout {
   }) {
     final o = openness(r) * reveal;
     final rotY = (math.pi / 2) * o + (reduceMotion ? 0.0 : tiltY * o);
-    final rotZ = reduceMotion ? 0.0 : -0.056 * o; // 抽出时逆时针微倾约 3.2°，克制稳重
+    final rotZ = reduceMotion ? 0.0 : (isDesktop ? -0.024 : -0.056) * o; // 桌面约 1.4°，移动端约 3.2°
     // z_world 负方向朝向观察者：竖插时书脊落在 z=0，抽出后封面向观察者推近 0.14H
     final z = (1.0 - o) * (d / 2) + o * (ws / 2) - (reduceMotion ? 0.0 : o * 0.14 * h);
     // 中央展开封面严格垂直居中，仅侧面书脊悬停时轻轻上抽，避免顶部越界
@@ -144,6 +152,7 @@ class ShelfSpineView extends StatefulWidget {
     this.preloadEnabled = true,
     required this.coverOf,
     required this.badgeOf,
+    this.infoChangesOf,
     required this.subtitleOf,
     required this.actionOf,
     required this.onOpen,
@@ -164,6 +173,7 @@ class ShelfSpineView extends StatefulWidget {
   final bool preloadEnabled;
   final String Function(LibBook book) coverOf;
   final Widget? Function(LibBook book) badgeOf;
+  final Listenable Function(LibBook book)? infoChangesOf;
   final String Function(LibBook book) subtitleOf;
   final ({String label, String? cid}) Function(LibBook book) actionOf;
   final void Function(LibBook book) onOpen;
@@ -684,17 +694,22 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     final textScale = MediaQuery.textScalerOf(context).scale(1).clamp(1.0, 1.4);
     return LayoutBuilder(
       builder: (context, c) {
-        final infoH = ShelfSpineLayout.infoHeight(textScale);
+        final infoH = ShelfSpineLayout.infoHeight(textScale, single: books.length == 1);
         final height = c.maxHeight.isFinite ? c.maxHeight : 640.0;
         final m = ShelfSpineLayout.metrics(c.maxWidth, math.max(200.0, height - infoH));
         _h = m.h;
         _d = m.d;
         _ws = m.ws;
         _gap = m.gap;
-        final stageH = ShelfSpineLayout.stageHeight(m.h);
+        // 桌面小窗达到书高下限后先收上下留白，各保留至少 12px 给抽书倾角和悬停抬升，再允许滚动。
+        final naturalStage = ShelfSpineLayout.stageHeight(m.h);
+        final stageH = isDesktop ? (height - infoH).clamp(m.h + 24, naturalStage) : naturalStage;
         final canScroll = stageH + infoH > height + 1;
         final pc = _controller((m.d * 0.5 / math.max(c.maxWidth, 1.0)).clamp(0.08, 0.85));
         final cur = _cur.clamp(0, books.length - 1);
+        // 历史被清除或进度同步时，只刷新实际续读位置和操作按钮，不重建整排书。
+        final infoChanges = widget.infoChangesOf?.call(books[cur]);
+        Widget info() => _info(books[cur], cur, textScale, c.maxWidth);
         final widthChanged = (_lastCoverWidth - m.d).abs() > 8;
         if (widthChanged) {
           _lastCoverWidth = m.d;
@@ -719,7 +734,11 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     SizedBox(key: const ValueKey('shelf-spine-stage'), height: stageH, child: _stage(pc, c.maxWidth, stageH)),
-                    SizedBox(key: const ValueKey('shelf-spine-info'), height: infoH, child: _info(books[cur], cur, textScale, c.maxWidth)),
+                    SizedBox(
+                      key: const ValueKey('shelf-spine-info'),
+                      height: infoH,
+                      child: infoChanges == null ? info() : ListenableBuilder(listenable: infoChanges, builder: (_, _) => info()),
+                    ),
                   ],
                 ),
               ),
@@ -879,7 +898,6 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     final pose = ShelfSpineLayout.pose(r, _h, _ws, _d, _gap, reveal: _reveal.value, lift: lift, tiltY: _tiltY * _reveal.value, reduceMotion: _reduceMotion);
     final effTiltX = _reduceMotion ? 0.0 : _tiltX * pose.o;
     final front = r.abs() < 0.5;
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final selected = widget.selected.contains(book.aid);
 
     final box = Matrix4.identity()
@@ -931,7 +949,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
             decodeSize: Size(_d, _h),
             shade: pose.coverShade,
             selected: selected,
-            shadowAlpha: (dark ? 0.52 : 0.34) * shadowFactor,
+            shadowOpacity: shadowFactor,
           );
         },
       );
@@ -981,47 +999,88 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     final selecting = widget.selected.isNotEmpty;
     final selected = widget.selected.contains(book.aid);
     final action = widget.actionOf(book);
-    final showArrows = width >= 640 && n > 1;
+    final desktop = isDesktop;
+    final showArrows = n > 1 && width >= (desktop ? 280 : 640);
     final subtitle = widget.subtitleOf(book);
+    final menu = selecting ? null : widget.menuButtonOf?.call(book);
+    final actionHeight = (desktop ? 36.0 : 40.0) * textScale;
+    final icon = action.cid == null ? Icons.auto_stories_outlined : Icons.play_arrow_rounded;
+    void read() => action.cid == null ? widget.onOpen(book) : widget.onRead(book, action.cid!);
+    Widget arrow(bool next) {
+      final target = cur + (next ? 1 : -1);
+      return IconButton(
+        key: ValueKey(next ? 'shelf-spine-next' : 'shelf-spine-prev'),
+        tooltip: hz(context, next ? '下一本' : '上一本'),
+        color: scheme.onSurface.withValues(alpha: 0.56),
+        disabledColor: scheme.onSurface.withValues(alpha: 0.18),
+        onPressed: target >= 0 && target < n ? () => _go(target) : null,
+        style: desktop ? IconButton.styleFrom(fixedSize: const Size.square(32), padding: EdgeInsets.zero) : null,
+        icon: desktop
+            ? Icon(next ? Icons.chevron_right_rounded : Icons.chevron_left_rounded, size: 21)
+            : Icon(next ? Icons.arrow_forward_rounded : Icons.arrow_back_rounded, size: 18),
+      );
+    }
+
+    final indicator = ShelfPageIndicator(
+      keyPrefix: 'shelf-spine',
+      index: cur,
+      count: n,
+      activeColor: desktop ? scheme.primary : null,
+      onPick: (i) => _pc?.jumpToPage(i),
+      onTapDot: _go,
+    );
     // 不对按钮套 AnimatedSwitcher(key: aid)，避免快滑或拖滑块时高频重挂按钮的 Semantics / Focus 节点
-    final Widget button = selecting
-        ? ShelfActionButton(
-            active: selected,
-            onPressed: () => widget.onToggleSelect(book),
-            icon: selected ? Icons.check_circle_outline : Icons.radio_button_unchecked,
-            label: selected ? '已选中' : '选中',
-          )
-        : ShelfActionButton(
-            onPressed: () => action.cid == null ? widget.onOpen(book) : widget.onRead(book, action.cid!),
-            icon: action.cid == null ? Icons.auto_stories_outlined : Icons.play_arrow_rounded,
-            label: action.label,
-          );
+    final Widget button;
+    if (selecting) {
+      button = ShelfActionButton(
+        active: selected,
+        onPressed: () => widget.onToggleSelect(book),
+        icon: selected ? Icons.check_circle_outline : Icons.radio_button_unchecked,
+        label: selected ? '已选中' : '选中',
+      );
+    } else if (desktop) {
+      button = AppPressScale(
+        child: FilledButton.icon(
+          onPressed: read,
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(112, 36),
+            padding: const EdgeInsets.symmetric(horizontal: 20),
+            shape: const StadiumBorder(),
+            visualDensity: VisualDensity.standard,
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          ),
+          icon: Icon(icon, size: 18),
+          label: Text(action.label),
+        ),
+      );
+    } else {
+      button = ShelfActionButton(onPressed: read, icon: icon, label: action.label);
+    }
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 24),
       child: Column(
         children: [
-          SizedBox(
-            height: 24,
-            child: Center(
-              child: n > 1
-                  ? ShelfPageIndicator(keyPrefix: 'shelf-spine', index: cur, count: n, onPick: (i) => _pc?.jumpToPage(i), onTapDot: _go)
-                  : null,
+          if (desktop && n > 1) ...[
+            SizedBox(
+              height: 32,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.center,
+                spacing: 12,
+                children: [
+                  if (showArrows) arrow(false),
+                  Flexible(child: indicator),
+                  if (showArrows) arrow(true),
+                ],
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
+            const SizedBox(height: 4),
+          ] else if (!desktop) ...[
+            SizedBox(height: 24, child: Center(child: n > 1 ? indicator : null)),
+            const SizedBox(height: 12),
+          ],
           Row(
             children: [
-              if (showArrows)
-                IconButton(
-                  key: const ValueKey('shelf-spine-prev'),
-                  tooltip: hz(context, '上一本'),
-                  color: scheme.onSurface.withValues(alpha: 0.56),
-                  disabledColor: scheme.onSurface.withValues(alpha: 0.18),
-                  onPressed: cur > 0 ? () => _go(cur - 1) : null,
-                  icon: const Icon(Icons.arrow_back_rounded, size: 18),
-                )
-              else
-                const SizedBox(width: 12),
+              if (!desktop) showArrows ? arrow(false) : const SizedBox(width: 12),
               Expanded(
                 child: Column(
                   children: [
@@ -1040,7 +1099,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
                         ),
                       ),
                     ),
-                    const SizedBox(height: 4),
+                    SizedBox(height: desktop ? 2 : 4),
                     SizedBox(
                       height: 18 * textScale,
                       child: MaskedRollSwitcher(
@@ -1059,26 +1118,21 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
                   ],
                 ),
               ),
-              if (showArrows)
-                IconButton(
-                  key: const ValueKey('shelf-spine-next'),
-                  tooltip: hz(context, '下一本'),
-                  color: scheme.onSurface.withValues(alpha: 0.56),
-                  disabledColor: scheme.onSurface.withValues(alpha: 0.18),
-                  onPressed: cur < n - 1 ? () => _go(cur + 1) : null,
-                  icon: const Icon(Icons.arrow_forward_rounded, size: 18),
-                )
-              else
-                const SizedBox(width: 12),
+              if (!desktop) showArrows ? arrow(true) : const SizedBox(width: 12),
             ],
           ),
-          const SizedBox(height: 14),
+          SizedBox(height: desktop ? 12 : 14),
           SizedBox(
-            height: 40 * textScale,
-            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-              button,
-              if (!selecting && widget.menuButtonOf != null) ...[const SizedBox(width: 6), widget.menuButtonOf!(book)],
-            ]),
+            height: actionHeight,
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: desktop ? CrossAxisAlignment.stretch : CrossAxisAlignment.center,
+              spacing: desktop ? 10 : 6,
+              children: [
+                button,
+                if (menu != null) desktop ? SizedBox(width: actionHeight, child: menu) : menu,
+              ],
+            ),
           ),
         ],
       ),
@@ -1093,7 +1147,7 @@ class _SpineCoverFace extends StatelessWidget {
     required this.url,
     required this.shade,
     required this.selected,
-    required this.shadowAlpha,
+    required this.shadowOpacity,
     this.decodeSize,
   });
 
@@ -1101,7 +1155,7 @@ class _SpineCoverFace extends StatelessWidget {
   final String url;
   final double shade;
   final bool selected;
-  final double shadowAlpha;
+  final double shadowOpacity;
   final Size? decodeSize;
 
   @override
@@ -1110,19 +1164,17 @@ class _SpineCoverFace extends StatelessWidget {
     final dark = Theme.of(context).brightness == Brightness.dark;
     final primary = Theme.of(context).colorScheme.primary;
     final backing = _spinePalette(aid, url.isEmpty ? null : savedCoverColor(url), dark).bg;
-    final baseShadow = dark ? 0.52 : 0.34;
-    final shadowOpacity = (shadowAlpha / baseShadow).clamp(0.0, 1.0);
+    final desktop = isDesktop;
     final shadowBox = RepaintBoundary(
       child: DecoratedBox(
         decoration: BoxDecoration(
           borderRadius: radius,
           boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: baseShadow),
-              blurRadius: 28,
-              spreadRadius: -6,
-              offset: const Offset(0, 18),
-            ),
+            if (desktop) ...[
+              BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.26 : 0.13), blurRadius: 6, spreadRadius: -1, offset: const Offset(0, 3)),
+              BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.36 : 0.18), blurRadius: 20, spreadRadius: -4, offset: const Offset(0, 10)),
+            ] else
+              BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.52 : 0.34), blurRadius: 28, spreadRadius: -6, offset: const Offset(0, 18)),
           ],
         ),
       ),
@@ -1143,21 +1195,41 @@ class _SpineCoverFace extends StatelessWidget {
                 // 不透明背板放在 ClipRRect 内且 CoverImage 关掉内部圆角与浅白底衬，彻底消除四角漏黑点与裁剪底边漏白
                 ColoredBox(color: backing),
                 CoverImage(url, decodeSize: decodeSize, borderRadius: 0, backgroundColor: backing),
-                // 封面左侧极淡的书脊装订压痕，和转过去的书脊自然衔接
+                // 斜光下的书背圆弧、压槽和纸页边只在静态封面层绘制，跟随书本一起旋转。
                 Positioned(
                   left: 0,
                   top: 0,
                   bottom: 0,
-                  width: 8,
+                  width: desktop ? 13 : 8,
                   child: DecoratedBox(
                     decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [Colors.black.withValues(alpha: 0.22), Colors.white.withValues(alpha: 0.08), Colors.transparent],
-                        stops: const [0.0, 0.35, 1.0],
-                      ),
+                      gradient: desktop
+                          ? const LinearGradient(
+                              colors: [Color(0x53000000), Color(0x24FFFFFF), Colors.transparent, Color(0x2A000000), Color(0x29FFFFFF), Colors.transparent],
+                              stops: [0, 0.19, 0.42, 0.55, 0.65, 1],
+                            )
+                          : LinearGradient(
+                              colors: [Colors.black.withValues(alpha: 0.22), Colors.white.withValues(alpha: 0.08), Colors.transparent],
+                              stops: const [0.0, 0.35, 1.0],
+                            ),
                     ),
                   ),
                 ),
+                if (desktop)
+                  const Positioned(
+                    right: 0,
+                    top: 1,
+                    bottom: 1,
+                    width: 3.5,
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          colors: [Color(0x60000000), Color(0xFFFBF7EE), Color(0xFFD8D1C3), Color(0xFFF4EFE5), Color(0x75000000)],
+                          stops: [0, 0.22, 0.5, 0.74, 1],
+                        ),
+                      ),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -1215,25 +1287,21 @@ const _bunkoRichColors = [
   return (bg: richBg, ink: warmInk, accent: warmInk, isPaper: false);
 }
 
-/// 静态书脊印刷体（独立 RepaintBoundary，不接收每帧变化的 `shade`/`lifted`/`standingFactor`）：
-/// 1. 深彩油墨脊与暖米纸脊交错；
-/// 2. 顶部封面满宽出血插图 + 底部柔化渐变自然融入书脊底色；
-/// 3. 中部单层 CustomPaint 竖排衬线/文楷书名；
-/// 4. 底部 1px 印刷方框标 + 左右立体书盒折痕与纸边厚度感。
+/// 桌面绘制插画书衣，移动端保留原有封面出血、纸色与卷标。
 class _StaticSpineBody extends ConsumerWidget {
   const _StaticSpineBody({
     required this.book,
     required this.coverOf,
     required this.unreadCount,
     required this.volumeCount,
-    this.spineWidth,
+    required this.spineWidth,
   });
 
   final LibBook book;
   final String Function(LibBook) coverOf;
   final int unreadCount;
   final int volumeCount;
-  final double? spineWidth;
+  final double spineWidth;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1242,12 +1310,16 @@ class _StaticSpineBody extends ConsumerWidget {
     final saved = url.isEmpty ? null : savedCoverColor(url);
     final asyncColor = url.isEmpty ? null : ref.watch(coverColorProvider(url)).value;
     final dark = Theme.of(context).brightness == Brightness.dark;
+    if (isDesktop) {
+      return DesktopSpine(book: book, cover: asyncColor ?? saved, volumeCount: volumeCount, unread: unreadCount > 0);
+    }
+
     final pal = _spinePalette(book.aid, asyncColor ?? saved, dark);
     final scheme = Theme.of(context).colorScheme;
     final tag = book.done ? '完' : (volumeCount > 0 ? '$volumeCount卷' : '文库');
     final titleFamily = Theme.of(context).textTheme.titleLarge?.fontFamily;
     final titleFallback = Theme.of(context).textTheme.titleLarge?.fontFamilyFallback;
-    final bleedDecodeSize = spineWidth != null ? Size(spineWidth!, spineWidth! / 0.78) : null;
+    final bleedDecodeSize = Size(spineWidth, spineWidth / 0.78);
     const radius = BorderRadius.all(Radius.circular(2.5));
 
     return RepaintBoundary(
@@ -1470,28 +1542,6 @@ class _BookSpine extends StatelessWidget {
   }
 }
 
-const _verticalPunct = <String, String>{
-  '（': '︵',
-  '）': '︶',
-  '(': '︵',
-  ')': '︶',
-  '「': '﹁',
-  '」': '﹂',
-  '『': '﹃',
-  '』': '﹄',
-  '《': '︽',
-  '》': '︾',
-  '【': '︻',
-  '】': '︼',
-  '—': '︱',
-  '―': '︱',
-  '－': '︱',
-  '-': '︱',
-  '～': '︴',
-  '~': '︴',
-  '…': '⋮',
-};
-
 /// 书脊竖排书名：单层 CustomPaint + 缓存 TextPainter 绘制，CJK 直排、竖排标点映射、连续拉丁/数字横转 90°、超出自动补 `⋮`，并支持界面繁简转换。
 class _VerticalSpineTitle extends StatefulWidget {
   const _VerticalSpineTitle({required this.title, required this.color, this.fontFamily, this.fontFamilyFallback});
@@ -1520,11 +1570,11 @@ class _VerticalSpineTitle extends StatefulWidget {
         flushAscii();
         continue;
       }
-      if (rune < 128 && _asciiRun.hasMatch(ch) && !_verticalPunct.containsKey(ch)) {
+      if (rune < 128 && _asciiRun.hasMatch(ch) && !verticalPunct.containsKey(ch)) {
         buf.write(ch);
       } else {
         flushAscii();
-        tokens.add(_verticalPunct[ch] ?? ch);
+        tokens.add(verticalPunct[ch] ?? ch);
       }
     }
     flushAscii();
