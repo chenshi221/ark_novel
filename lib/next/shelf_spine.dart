@@ -152,6 +152,7 @@ class ShelfSpineView extends StatefulWidget {
     this.preloadEnabled = true,
     required this.coverOf,
     required this.badgeOf,
+    this.infoChangesOf,
     required this.subtitleOf,
     required this.actionOf,
     required this.onOpen,
@@ -172,6 +173,7 @@ class ShelfSpineView extends StatefulWidget {
   final bool preloadEnabled;
   final String Function(LibBook book) coverOf;
   final Widget? Function(LibBook book) badgeOf;
+  final Listenable Function(LibBook book)? infoChangesOf;
   final String Function(LibBook book) subtitleOf;
   final ({String label, String? cid}) Function(LibBook book) actionOf;
   final void Function(LibBook book) onOpen;
@@ -705,6 +707,9 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
         final canScroll = stageH + infoH > height + 1;
         final pc = _controller((m.d * 0.5 / math.max(c.maxWidth, 1.0)).clamp(0.08, 0.85));
         final cur = _cur.clamp(0, books.length - 1);
+        // 历史被清除或进度同步时，只刷新实际续读位置和操作按钮，不重建整排书。
+        final infoChanges = widget.infoChangesOf?.call(books[cur]);
+        Widget info() => _info(books[cur], cur, textScale, c.maxWidth);
         final widthChanged = (_lastCoverWidth - m.d).abs() > 8;
         if (widthChanged) {
           _lastCoverWidth = m.d;
@@ -729,7 +734,11 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     SizedBox(key: const ValueKey('shelf-spine-stage'), height: stageH, child: _stage(pc, c.maxWidth, stageH)),
-                    SizedBox(key: const ValueKey('shelf-spine-info'), height: infoH, child: _info(books[cur], cur, textScale, c.maxWidth)),
+                    SizedBox(
+                      key: const ValueKey('shelf-spine-info'),
+                      height: infoH,
+                      child: infoChanges == null ? info() : ListenableBuilder(listenable: infoChanges, builder: (_, _) => info()),
+                    ),
                   ],
                 ),
               ),

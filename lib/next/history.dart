@@ -40,6 +40,18 @@ class ReadingHistory {
 
   static List<HistoryEntry> all() => ((_box.get('history2') as List?) ?? const []).cast<Map>().map(_parse).toList();
 
+  /// 阅读历史和进度可能分别同步，只取与续读位置匹配的章节名，切书时不解析整份历史。
+  static String? chapterFor(String aid, String cid) {
+    for (final row in (_box.get('history2') as List?) ?? const []) {
+      if (row is! Map || row['aid'] != aid) continue;
+      final chapter = row['chapter'];
+      if (row['cid'] != cid || chapter is! String) return null;
+      final title = chapter.trim();
+      return title.isEmpty ? null : title;
+    }
+    return null;
+  }
+
   static Future<void> record(String aid, String title, String img, String cid, String chapter) {
     if (Incognito.on) return Future.value();
     final rest = ((_box.get('history2') as List?) ?? const []).cast<Map>().where((e) => e['aid'] != aid);
