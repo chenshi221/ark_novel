@@ -26,6 +26,7 @@ import 'package:ark_novel/next/reader/reader_body.dart';
 import 'package:ark_novel/next/reader/reader_gallery.dart';
 import 'package:ark_novel/next/reader/reader_page.dart';
 import 'package:ark_novel/next/reader/reader_sheets.dart';
+import 'package:ark_novel/next/reader/reader_stats_dialog.dart';
 import 'package:ark_novel/next/reader/reader_tts.dart';
 import 'package:ark_novel/next/reader/tts_notice.dart';
 import 'package:ark_novel/next/reader/reader_chrome.dart';
@@ -814,7 +815,7 @@ void main() {
     });
 
     for (final platform in [TargetPlatform.windows, TargetPlatform.macOS]) {
-      testWidgets('Mac 菜单改成悬浮胶囊，设置都在右上角；Windows 仍是上下栏（$platform）', (t) async {
+      testWidgets('Mac 菜单改成悬浮胶囊，设置都在右上角，统计弹窗可打开；Windows 仍是上下栏（$platform）', (t) async {
         t.view.devicePixelRatio = 1;
         t.view.physicalSize = const Size(1100, 760);
         addTearDown(t.view.reset);
@@ -847,8 +848,8 @@ void main() {
         expect(find.text('上一章'), findsOneWidget);
         expect(find.text('读完了'), findsOneWidget); // 测试里没有目录，没有下一章
         expect(find.textContaining('全书 '), findsOneWidget);
-        // 右上角：朗读、夜间、排版、更多
-        for (final key in ['reader_mac_tts', 'reader_mac_settings', 'reader_mac_more']) {
+        // 右上角：朗读、统计、夜间、排版、更多
+        for (final key in ['reader_mac_tts', 'reader_mac_stats', 'reader_mac_settings', 'reader_mac_more']) {
           expect(t.getRect(find.byKey(ValueKey(key))).top, lessThan(60), reason: key);
           expect(t.getRect(find.byKey(ValueKey(key))).left, greaterThan(550), reason: key);
         }
@@ -859,6 +860,15 @@ void main() {
         }
         await t.tap(find.byKey(const ValueKey('reader_mac_more')));
         await t.pumpAndSettle();
+        await t.tap(find.byKey(const ValueKey('reader_mac_stats')));
+        await t.pumpAndSettle();
+        expect(find.byType(ReaderStatsDialog), findsOneWidget);
+        for (final label in ['已读章节', '累计时长', '阅读天数', '单日阅读最久', '笔记数量', '每日阅读']) {
+          expect(find.text(label), findsOneWidget, reason: label);
+        }
+        await t.tap(find.byTooltip('关闭'));
+        await t.pumpAndSettle();
+        expect(find.byType(ReaderStatsDialog), findsNothing);
       }, variant: TargetPlatformVariant.only(platform));
     }
 

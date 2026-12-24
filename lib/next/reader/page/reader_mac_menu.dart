@@ -84,6 +84,25 @@ extension _MacReaderMenu on _ReaderPageState {
     return ((index + inChapter) / chapterCount).clamp(0.0, 1.0);
   }
 
+  void _openReaderStats(ReaderPalette palette, Color accent, NovelPage? novel) {
+    final chapters = _chapters;
+    final index = _chapterIndex[_cid] ?? -1;
+    final length = ref.read(chapterProvider((widget.aid, _cid))).value?.text.length ?? 0;
+    _flushStats(); // 先把这次读的时间记上
+    showReaderStatsDialog(
+      context,
+      aid: widget.aid,
+      title: _bookTitle ?? novel?.detail.title ?? '',
+      author: novel?.detail.author ?? '',
+      cover: novel?.detail.imgUrl ?? '',
+      totalChapters: chapters.length,
+      progress: _bookProgress(index, chapters.length, length),
+      palette: palette,
+      accent: accent,
+    );
+  }
+
+  /// 顶部三块胶囊：左上返回和目录，正中书名和章节名，右上设置。
   Widget _macTopMenu({
     required ReaderPrefs prefs,
     required ReaderPalette palette,
@@ -140,6 +159,13 @@ extension _MacReaderMenu on _ReaderPageState {
               onPressed: () => speaking ? _tts.stop() : content.whenData(_startTts),
             ),
             _MacIconButton(
+              key: const ValueKey('reader_mac_stats'),
+              icon: Icons.data_usage_rounded,
+              tooltip: '阅读统计',
+              color: fg,
+              onPressed: () => _openReaderStats(palette, accent, novel),
+            ),
+            _MacIconButton(
               icon: basePalette.isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
               tooltip: basePalette.isDark ? '日间模式' : '夜间模式',
               color: fg,
@@ -165,7 +191,7 @@ extension _MacReaderMenu on _ReaderPageState {
     return LayoutBuilder(
       builder: (context, c) {
         // 中间的书名框居中于整个窗口，两边各让出左右胶囊里较宽的那个
-        final rightWidth = 4 * _macButton + (incognito ? 28 : 0) + 22;
+        final rightWidth = 5 * _macButton + (incognito ? 28 : 0) + 22;
         const leftWidth = _macLightsWidth + 2 * _macButton + 20;
         final side = math.max(leftWidth, rightWidth) + 12;
         final centerMax = math.min(460.0, c.maxWidth - 2 * side);

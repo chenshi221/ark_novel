@@ -64,6 +64,7 @@ import 'reader_chrome.dart';
 import 'reader_gallery.dart';
 import 'reader_sheets.dart';
 import 'reader_shortcuts.dart';
+import 'reader_stats_dialog.dart';
 import 'reader_tts.dart';
 import 'volume_done.dart';
 
