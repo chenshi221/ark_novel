@@ -3,7 +3,7 @@ set -euo pipefail
 app='build/macos/Build/Products/Release/Ark Novel.app'
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
-lipo -verify_arch arm64 "$app/Contents/MacOS/Ark Novel"
+lipo "$app/Contents/MacOS/Ark Novel" -verify_arch arm64
 ditto "$app" "$stage/Ark Novel.app"
 codesign --verify --deep --strict "$stage/Ark Novel.app"
 ln -s /Applications "$stage/Applications"
