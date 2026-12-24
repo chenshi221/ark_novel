@@ -18,6 +18,11 @@ expect_platforms() {
   git add .
   git commit -qm "$1"
   actual=$(bash "$selector" HEAD^ HEAD)
+  docs_only=$(bash "$selector" HEAD^ HEAD --docs-only)
+  if [[ "$docs_only" != "${3:-false}" ]]; then
+    echo "FAIL $1 — docs-only: $docs_only" >&2
+    exit 1
+  fi
   if [[ "$actual" != "$2" ]]; then
     echo "FAIL $1 — expected [$2], got [$actual]" >&2
     exit 1
@@ -44,7 +49,17 @@ expect_platforms check-workflow "$all"
 touch .github/scripts/pr-platforms.sh
 expect_platforms platform-selector "$all"
 touch README.md
-expect_platforms docs-only ''
+expect_platforms docs-only '' true
+mkdir -p readme tool/release test
+touch readme/phone.png CONTRIBUTING.md
+expect_platforms screenshots '' true
+touch .github/workflows/packages.yml
+expect_platforms packages-workflow "$all"
+touch tool/release/macos.sh
+expect_platforms release-scripts "$all"
+touch test/smoke_test.dart
+echo text >> README.md
+expect_platforms mixed-docs-tests ''
 mkdir -p docs
 git mv lib/next/session.dart docs/session.txt
 expect_platforms moved-adapter "$all"

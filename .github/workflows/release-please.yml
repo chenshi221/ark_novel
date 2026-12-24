@@ -1,15 +1,18 @@
 name: Release Please
 
-# 只发版本号、tag 和更新日志，不上传安装包
+# release-please 管理版本，正式 Release 创建成功后调用三端打包流程。
 on:
   push:
     branches: [main]
 
-# 开 PR、打 tag 都用下面的 RELEASE_PLEASE_TOKEN，默认的 GITHUB_TOKEN 不需要任何权限
+# 开 PR、打 tag 使用 RELEASE_PLEASE_TOKEN。只有下方的发布任务申请写权限。
 permissions: {}
 
 jobs:
   release:
+    outputs:
+      created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -26,3 +29,17 @@ jobs:
           PR_NUMBER: ${{ fromJSON(steps.release.outputs.pr || '{}').number }}
         # 正文留空：仓库默认把 PR 标题写进合并提交正文，release-please 会把它再算一次
         run: gh pr merge "$PR_NUMBER" --auto --merge --body "" --repo "$GITHUB_REPOSITORY"
+
+  packages:
+    needs: release
+    if: needs.release.outputs.created == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/packages.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+    secrets:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}

@@ -1,6 +1,6 @@
 name: Check
 
-# 仓库公开，这里只检查能编译，不上传安装包
+# PR 和定时检查不接触正式签名，不分发产物。
 on:
   pull_request:
     branches: [main]
@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       platforms: ${{ steps.platforms.outputs.platforms }}
-      release_only: ${{ steps.platforms.outputs.release_only }}
+      skip_flutter: ${{ steps.platforms.outputs.skip_flutter }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -53,6 +53,10 @@ jobs:
         run: |
           bash .github/scripts/test-pr-platforms.sh
           bash .github/scripts/test-release-metadata.sh
+          bash .github/scripts/test-branches.sh
+          python3 -B -m unittest discover -s tool/release
+          bash -n tool/release/android.sh
+          bash -n tool/release/macos.sh
 
       - name: Decide which platforms to build
         id: platforms
@@ -62,17 +66,18 @@ jobs:
           RELEASE_BRANCH: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'release-please--branches--main--components--ark_novel' }}
         run: |
           platforms=android,macos,windows
-          release_only=false
+          skip_flutter=false
           if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
             if [ "$RELEASE_BRANCH" = true ]; then
-              release_only=$(python3 .github/scripts/release-metadata.py "$BASE" "$HEAD")
-              if [ "$release_only" = true ]; then platforms=; fi
+              skip_flutter=$(python3 .github/scripts/release-metadata.py "$BASE" "$HEAD")
+              if [ "$skip_flutter" = true ]; then platforms=; fi
             else
               platforms=$(bash .github/scripts/pr-platforms.sh "$BASE" "$HEAD")
+              skip_flutter=$(bash .github/scripts/pr-platforms.sh "$BASE" "$HEAD" --docs-only)
             fi
           fi
           echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
-          echo "release_only=$release_only" >> "$GITHUB_OUTPUT"
+          echo "skip_flutter=$skip_flutter" >> "$GITHUB_OUTPUT"
 
   check:
     needs: preflight
@@ -86,23 +91,23 @@ jobs:
         run: exit 1
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.preflight.outputs.release_only != 'true'
+        if: needs.preflight.outputs.skip_flutter != 'true'
         with:
           persist-credentials: false # 后面的 pub get、Gradle 跑的是第三方代码，不把令牌留在 .git/config 里
 
       - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
-        if: needs.preflight.outputs.release_only != 'true'
+        if: needs.preflight.outputs.skip_flutter != 'true'
         with:
           flutter-version: '3.47.4'
           channel: stable
           cache: true
-      - if: needs.preflight.outputs.release_only != 'true'
+      - if: needs.preflight.outputs.skip_flutter != 'true'
         run: flutter pub get
       - name: Analyze
-        if: needs.preflight.outputs.release_only != 'true'
+        if: needs.preflight.outputs.skip_flutter != 'true'
         run: flutter analyze --no-pub
       - name: Test
-        if: needs.preflight.outputs.release_only != 'true'
+        if: needs.preflight.outputs.skip_flutter != 'true'
         run: flutter test --no-pub
 
   build:

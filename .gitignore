@@ -45,9 +45,20 @@ app.*.map.json
 /android/app/release
 /android/build/reports/problems/problems-report.html
 
-# 打包产物不入库（上游禁止公开分发）
+# 发版产物仅通过 GitHub Releases 分发，不进 Git
 /apk/
 *.apk
+*.aab
+*.dmg
+*.app/
+*.msi
+*.exe
+ArkNovel-*.zip
+*.jks
+*.keystore
+*.p12
+*.pfx
+__pycache__/
 
 # 本机开发信息（路径、设备等），不入库
 AGENTS.local.md

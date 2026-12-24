@@ -1,148 +1,122 @@
-> [!WARNING]
-> 本仓库不提供、也不会发布任何安装包，请自行编译
-
 <div align="center">
-
-<img src="./assets/images/logo.png" alt="Ark Novel" height="140">
+  <img src="./assets/images/logo.png" width="96" alt="Ark Novel 图标">
 
 # Ark Novel
 
-轻小说文库（wenku8）第三方客户端，基于 Flutter，支持 Android 和 macOS。
+轻小说文库（wenku8）第三方阅读客户端，支持 Android、macOS 和 Windows。
 
-<img alt="License" src="https://img.shields.io/badge/License-MIT-2F64A8?style=for-the-badge">
-<img alt="Android" src="https://img.shields.io/badge/Android-arm64%20%7C%20v7a%20%7C%20x86__64-3DDC84?style=for-the-badge&logo=android&logoColor=white">
-<img alt="macOS" src="https://img.shields.io/badge/macOS-Flutter-555555?style=for-the-badge&logo=apple&logoColor=white">
+[下载与版本记录](https://github.com/chenshi221/ark_novel/releases) · [更新日志](./CHANGELOG.md) · [开发指南](./CONTRIBUTING.md) · [反馈问题](https://github.com/chenshi221/ark_novel/issues)
 
 </div>
 
-<div align="center">
-  <img src="./readme/mac_flip.jpg" width="88%" alt="macOS 双页阅读">
-</div>
+![Mac 版书架展开《败犬女主太多了！》第一卷，两侧的插画书脊显示书名、作者和卷数](./readme/mac_shelf.webp)
 
-书架、阅读进度、书签和缓存的正文都保存在本地，没网或未登录时也能继续看；登录后可与网站书架同步，多设备之间可以通过 WebDAV 同步数据。
+从书架抽出一本书，点「继续读」回到上次读到的段落。无需登录也能收藏和阅读。提前缓存好章节，断网后也能继续看。
 
-> 截图中的正文已打码。
+<sub>本文以雨森焚火的《败犬女主太多了！》为例。所有截图均来自 Ark Novel 1.13.0 的 macOS 实际窗口。</sub>
 
-## 截图
+## 下载与安装
 
-<div align="center">
-  <img src="./readme/mac_cover.jpg" width="88%" alt="卷首封面与正文双页">
-</div>
+打开 [GitHub Releases](https://github.com/chenshi221/ark_novel/releases)，在对应版本的 **Assets** 里选择适合设备的文件。只有源码压缩包的版本尚未提供安装包，可以[自行编译](./CONTRIBUTING.md#本地开发)。
 
-<div align="center">
-  <img src="./readme/mac_volumes.jpg" width="49%" alt="macOS 卷册页"> <img src="./readme/mac_discover.jpg" width="49%" alt="macOS 发现页">
-</div>
+| 设备 | 文件名后缀 | 安装方式 |
+| --- | --- | --- |
+| Android 7.0 及以上，arm64 | `android-arm64.apk` | 在手机上打开 APK，按系统提示安装 |
+| macOS 12 及以上，Apple 芯片 | `macos-arm64.dmg` | 打开磁盘映像，将 Ark Novel 拖到「应用程序」 |
+| Windows x64 | `windows-x64.zip` | 解压整个目录，运行 `ark_novel.exe`，保留同目录下的 DLL 和 `data` 文件夹 |
+
+**升级 Android 前请先确认签名。** 以前自行编译的版本可能与公开包签名不同。若系统提示签名冲突，请保留旧应用，先导出备份并确认能恢复，避免卸载导致数据丢失。
+
+macOS 包使用临时签名，未经 Apple 公证。Windows 便携包未做代码签名，日常功能仍需更多实机验证。系统可能提示无法验证开发者。下载时可对照同一版本的 `SHA256SUMS` 核对文件。
+
+## 从书架到正文
+
+选中《败犬女主太多了！》，点封面进入分卷页。点「全部卷」可以按封面找书，也能直接选中短篇集或第 8.5 卷。想从某一章开始读，就打开「详情和目录」。
+
+![Mac 版分卷页，左边展开第一卷，右边按卷排列封面和短篇集](./readme/mac_volumes.webp)
+
+窗口变窄时，书架导航会移到底部，分卷列表会排在当前封面下方。下面三张图分别是 Mac 版的立体书架、分卷列表和书籍详情。
 
 <table>
   <tr>
-    <td width="25%"><img src="./readme/phone_shelf.jpg" alt="书架"></td>
-    <td width="25%"><img src="./readme/phone_volumes.jpg" alt="卷册"></td>
-    <td width="25%"><img src="./readme/phone_reading.jpg" alt="阅读"></td>
-    <td width="25%"><img src="./readme/phone_stats.jpg" alt="统计"></td>
-  </tr>
-  <tr align="center">
-    <td>书架</td>
-    <td>卷册</td>
-    <td>阅读</td>
-    <td>统计</td>
+    <td width="33%"><img src="./readme/mac_compact_shelf.webp" alt="窄窗口的立体书架，选中《败犬女主太多了！》"></td>
+    <td width="34%"><img src="./readme/mac_compact_volumes.webp" alt="窄窗口展开全部卷，显示正篇和短篇集的十二张封面"></td>
+    <td width="33%"><img src="./readme/mac_compact_detail.webp" alt="书籍详情，包含作者雨森焚火、最新章节、简介与 Bangumi 关联条目"></td>
   </tr>
 </table>
 
-## 功能
+- **找书和追更**　从「发现」浏览推荐、排行和分类，或按书名、作者搜索。「更新」按时间列出书架里的新章节。
+- **整理书架**　同一本书可以放进多个分类。点右上角的筛选按钮，在「显示」里切换网格、紧凑、列表、卷册、立体或书脊。36 款插画书脊会按书名、题材和封面配色搭配。
+- **补齐卷封面**　从 Bangumi 查找对应卷的封面，也可以手动选择图片。
+- **在手机上阅读**　轻触正文中央打开菜单，底部可切换目录、书签、夜间模式和设置。点耳机图标开始朗读，支持定时停止和跨章连读。Android 还支持音量键翻页和桌面续读小组件。
 
-**阅读**
-- 翻页模式：上下滚动、左右滑动、仿真翻页、覆盖翻页；宽屏支持双页显示，跨章节连续翻页
-- 操作方式：点击、拖动、鼠标滚轮、键盘方向键 / 空格，Android 支持音量键翻页（长按连续翻页）
-- 启用「宽屏阅读侧栏」后，点击阅读菜单或设置面板左侧的箭头可展开或收回左侧栏，查看目录、书签、摘录、备注和人物卡。在 Mac 上，窗口向左加宽，保留正文的屏幕位置、行宽和分页。
-- 拖动章内进度条可预览目标段落。目录、搜索和主动跳页支持逐步后退、前进，Mac 快捷键为 ⌘[ 和 ⌘]。
-- 排版设置：字号、行距、页边距、字体（内置霞鹜文楷、思源宋体，支持导入本地字体）、背景配色、亮度遮罩
-- 朗读（TTS）：当前句高亮、自动翻页、定时停止、自动连读下一章
-- 正则规则：支持正文替换和高亮（可用于过滤固定文本、标记人名或添加批注）
+## 在大屏上翻书
 
-**书架与记录**
-- 本地书架：支持离线使用；登录后可与网站书架双向同步，离线时的变更会在联网后同步
-- 分类与整理：支持一书多分类、筛选（未读 / 已缓存 / 已完结）、多种排序及视图切换
-- 书架上的「…」或鼠标右键可打开单本菜单，长按可进入批量选择。
-- 卷册显示：按卷展示封面，支持从 [Bangumi](https://bgm.tv) 获取单卷封面或手动选择图片
-- 检查更新：支持逐本检查新章节，按更新时间分组显示
-- 阅读记录：书签、历史记录、书籍墙、阅读时长统计（支持按书清除）和单书阅读报告导出
+![Mac 版阅读器打开《败犬女主太多了！》第一卷，双页模式下的仿真翻页瞬间](./readme/mac_curl.webp)
 
-**离线缓存**
-- 阅读时自动缓存当前章节并预加载后续章节及插图
-- 支持打开书籍后在后台缓存整本正文（可关闭，或仅在 Wi-Fi 下执行），也支持在目录页多选章节手动缓存
-- 书籍详情与目录优先读取本地缓存，联网后静默刷新
-- 封面超分：内置 Real-ESRGAN 模型，可在本地放大模糊封面（仅 Android）
+宽屏可同时显示两页。翻页方式可选滑动、仿真、覆盖或上下滚动。在 Mac 上可以用方向键、滚轮或点按翻页，拖动鼠标就能选中文字。把指针移到窗口上沿或下沿即可唤出菜单。
 
-**同步与备份**
-- WebDAV 同步：支持同步阅读进度、书架、书签、统计、正则规则、人物与高亮备注和设置，可勾选同步项。升级后的设备可同步备注的编辑与删除；旧设备上传的无版本备注只补缺失项
-- 本地备份：导出为 zip 压缩包，包含书架、进度、统计、评分和设置（不含封面、正文缓存及账号密码）
+| 操作 | 快捷键 |
+| --- | --- |
+| 下一页 / 上一页 | `→` / `←`，或 `空格` / `Shift + 空格` |
+| 下一章 / 上一章 | `]` / `[` |
+| 跳转后回到原处 / 再次前进 | `Alt + ←` / `Alt + →`，Mac 也可用 `⌘[` / `⌘]` |
+| 查看快捷键 / 关闭当前菜单 | `?` / `Esc` |
 
-**其他**
-- 发现页：推荐、排行榜、分类检索、完结列表、书名 / 作者搜索、书评查看与回复
-- Android 桌面小组件：显示最近阅读的书籍
-- 应用锁（生物识别 / 锁屏密码）、无痕模式
-- Material Design 3 界面，支持深浅色模式与多套配色，针对 macOS 调整了标题栏与键鼠交互
-- 网络设置：可切换 `wenku8.cc` / `wenku8.net` 线路，支持 HTTP 代理，遇到 Cloudflare 拦截时可通过内置网页验证
+<div align="center">
+  <img src="./readme/mac_contents.webp" width="49%" alt="阅读器左侧的目录，当前章节高亮，可切换书签、划线和笔记">
+  <img src="./readme/mac_settings.webp" width="49%" alt="阅读器右侧的排版面板，可调字号、行距、边距和缩进">
+</div>
 
-## 平台
+- **排版**　内置霞鹜文楷和思源宋体，也可以导入字体。字号、行距、段距、缩进、两端对齐、章节标题样式和页眉页脚都能单独调整。
+- **摘录**　选中文字后可以划线、记笔记或设置字色，摘录支持导出 Markdown。Mac 可以为反复出现的人名统一设色。
+- **统计**　在阅读器里查看这本书的阅读天数、时长和每日记录。「阅读统计」里还可以设目标、回顾一周或一年的阅读情况。
 
-| 平台 | 状态 |
-|---|---|
-| Android | 支持 arm64、armeabi-v7a、x86_64（不加 `--target-platform` 时打通用包） |
-| macOS | 支持，需自行编译 |
-| Windows | CI 持续验证 Release 编译，日常功能兼容性尚未验证 |
-| iOS / Linux | 不支持 |
-| Web | 仅用于开发时通过 `tool/preview_proxy.dart` 预览界面 |
+<sub>截图中《败犬女主太多了！》的第一卷封面为东立版[《敗北女角太多了！》](https://www.bookwalker.com.tw/product/171132)，原作雨森焚火，插画いみぎむる。截图中的封面和正文仅用于展示阅读界面，权利归各自权利人所有。</sub>
 
-## 编译
+## 离线、换机与备份
 
-安装 Flutter stable **3.47.4**。构建 Android 需要 JDK 17 和 Android SDK，构建 macOS 需要 Xcode 和 CocoaPods。
+| 想做什么 | 操作 |
+| --- | --- |
+| 出门前准备离线阅读 | 打开书籍后默认在后台缓存全本正文。也可设置仅在 Wi-Fi 下缓存，或在目录手动选择章节。出发前去「离线缓存」检查进度 |
+| 同步文库网站的书架 | 登录文库账号，书架可与网站双向同步 |
+| 在手机和电脑之间续读 | 在「设置 → 数据与存储 → 同步」配置同一个 WebDAV 目录，同步进度、书签、书架、统计和备注等数据。阅读器设置可单独开启同步 |
+| 换机或保留一份本地副本 | 在「设置 → 数据与存储」导出完整备份，在新设备上选「导入备份」。ZIP 恢复会替换本机阅读数据，导入前请先备份现有内容 |
 
-在仓库根目录运行：
-
-```bash
-flutter pub get
-./tool/build.sh check    # 静态分析和测试
-./tool/build.sh android  # Android arm64，使用内置 Cronet
-./tool/build.sh macos    # 在 Mac 上编译
-```
-
-构建脚本将调试符号写入 `build/app/outputs/symbols`。公开仓库只提供源码。
-
-项目入口为 `lib/next/main.dart`（`lib/main.dart` 仅作转发）。
+完整备份不含文库登录信息、WebDAV 凭据、封面和缓存正文。换机后需在新设备上重新缓存章节。
 
 <details>
-<summary>从旧版（Hikari Novel）迁移数据</summary>
+<summary>从旧版 Hikari Novel 迁移</summary>
 
-改名后 Android 包名变更为 `io.github.chenshi221.ark_novel`，系统会视为独立应用，无法直接覆盖安装。可通过以下任一方式迁移数据：
+Ark Novel 在 Android 上的包名为 `io.github.chenshi221.ark_novel`。它和 Hikari Novel 可以并存。请先保留旧应用，再选择一种迁移方式。
 
-- **本地备份**：在旧版「设置 → 数据与存储 → 导出完整备份」，安装 Ark Novel 后在同一位置导入。旧版备份为 JSON 格式，导入时只合并、不覆盖，且不含更新记录、卷列表和按章统计
-- **WebDAV 同步**：旧版先执行一次同步，随后将网盘中的 `hikari` 文件夹改名为 `ArkNovel`（或在 Ark Novel 的同步设置中将目录改为 `hikari`），再登录同一账号同步
+- **旧版 JSON 备份**　在旧版导出备份，进入 Ark Novel 的「设置 → 数据与存储 → 导入备份」。旧版 JSON 按合并方式导入，部分卷册和按章统计数据可能缺失。
+- **WebDAV**　在旧版完成同步，然后在 Ark Novel 中将同步文件夹设为旧版使用的 `hikari`，连接相同的 WebDAV 账号并同步。
 
-确认数据完整迁移后再卸载旧版。
+核对书架、进度和书签后再决定是否移除旧应用。
 
 </details>
 
-## 声明
+## 编译与反馈
 
-- 本项目出于个人兴趣与客户端开发学习制作，仅限学习交流使用
-- 所有数据均来自轻小说文库公开页面，不提供任何破解或付费内容
-- 本项目为个人项目，与轻小说文库官方无关
+使用 Flutter stable **3.47.4**，入口为 `lib/next/main.dart`。各平台的工具链、构建命令、截图和发版步骤见[开发指南](./CONTRIBUTING.md)。
 
-## 致谢
+遇到问题请在 [Ark Novel Issues](https://github.com/chenshi221/ark_novel/issues) 提交应用版本、操作系统和复现步骤。上传日志或截图前请遮盖账号、同步地址等个人信息。
 
-Ark Novel 衍生自 [15dd/hikari_novel_flutter](https://github.com/15dd/hikari_novel_flutter)。**原项目 Hikari Novel 由 [15dd](https://github.com/15dd) 开发**，同时感谢原项目的其他贡献者（cyh128、HExplorers-Smx、Hexplore 等）。
+## 来源与许可
 
-Ark Novel 在原项目基础上使用 Riverpod + go_router 重写了界面，并增加了本地书架、离线阅读、朗读、同步等功能；网络请求与解析层（`lib/data/wenku8`）仍沿用原项目实现。遇到问题请在本仓库提 issue，请勿打扰原作者。
+Ark Novel 是个人维护的非官方客户端，与轻小说文库无隶属关系。书目和阅读内容来自文库网站，内容权利归各自权利人。项目不随安装包分发小说。
 
-同时感谢以下项目：
+项目衍生自 [15dd](https://github.com/15dd) 开发的 [Hikari Novel](https://github.com/15dd/hikari_novel_flutter)，沿用其部分网络请求和页面解析代码。感谢原作者和 cyh128、HExplorers-Smx、Hexplore 等贡献者。Ark Novel 的构建、发布和问题反馈由本仓库独立维护。
 
-- [mihon](https://github.com/mihonapp/mihon)：本地书架、分类与筛选交互参考
-- [flutter_dmzj](https://github.com/xiaoyaocz/flutter_dmzj)、[venera](https://github.com/venera-app/venera)、[mikan_flutter](https://github.com/iota9star/mikan_flutter)、[pilipala](https://github.com/guozhigq/pilipala)、[PiliPalaX](https://github.com/orz12/PiliPalaX)、[PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus)：原项目参考的开源项目
-- [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN)：封面超分使用的 `realesr-animevideov3` 模型（BSD-3-Clause，© Xintao Wang），转换为 TFLite 格式存放于 `android/app/src/main/assets/sr_x4.tflite`
-- [Bangumi](https://bgm.tv)：单卷封面数据来源
-- [霞鹜文楷](https://github.com/lxgw/LxgwWenKai)、[思源宋体](https://github.com/notofonts/noto-cjk)：内置字体
+<details>
+<summary>开源组件、素材与设计参考</summary>
 
-## 许可证
+- 书架、分类和筛选交互参考 [Mihon](https://github.com/mihonapp/mihon)。
+- [Bangumi](https://bgm.tv) 提供单卷封面信息。Android 封面放大使用 [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) 的 `realesr-animevideov3` 模型（[BSD-3-Clause](./tool/release/Real-ESRGAN-LICENSE.txt)）。
+- 内置字体来自[霞鹜文楷](https://github.com/lxgw/LxgwWenKai)和[思源宋体](https://github.com/notofonts/noto-cjk)，繁简转换使用 [OpenCC](https://github.com/BYVoid/OpenCC) 词表。[随包许可](./assets/licenses/)
+- 原项目还参考了 [flutter_dmzj](https://github.com/xiaoyaocz/flutter_dmzj)、[venera](https://github.com/venera-app/venera)、[mikan_flutter](https://github.com/iota9star/mikan_flutter)、[pilipala](https://github.com/guozhigq/pilipala)、[PiliPalaX](https://github.com/orz12/PiliPalaX) 和 [PiliPlus](https://github.com/bggRGjQaUbCoE/PiliPlus)。
 
-[MIT](./LICENSE)。原始代码 © 2026 [15dd](https://github.com/15dd)，修改部分 © 2026 [chenshi221](https://github.com/chenshi221)，保留原作者版权声明。
+</details>
+
+[MIT License](./LICENSE) · 原始代码 © 2026 15dd · Ark Novel 修改部分 © 2026 chenshi221
