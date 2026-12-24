@@ -95,7 +95,7 @@ jobs:
         with:
           persist-credentials: false # 后面的 pub get、Gradle 跑的是第三方代码，不把令牌留在 .git/config 里
 
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         if: needs.preflight.outputs.skip_flutter != 'true'
         with:
           flutter-version: '3.47.4'
@@ -145,12 +145,13 @@ jobs:
         if: matrix.platform == 'android' && contains(needs.preflight.outputs.platforms, matrix.platform)
         # 默认仅允许默认分支写入 Gradle 缓存，PR 直接复用。
 
-      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
         if: contains(needs.preflight.outputs.platforms, matrix.platform)
         with:
           flutter-version: '3.47.4'
           channel: stable
-          cache: true
+          # 周检让 Windows 和发版一样重新解压 SDK，避免缓存掩盖构建机工具变化。
+          cache: ${{ matrix.platform != 'windows' || github.event_name != 'schedule' }}
 
       - name: Cache CocoaPods
         uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
@@ -193,6 +194,15 @@ jobs:
       - name: Build
         if: matrix.platform != 'android' && contains(needs.preflight.outputs.platforms, matrix.platform)
         run: flutter build ${{ matrix.args }} -t lib/next/main.dart
+
+      # 复用发版脚本检查真实构建，测试包只留在当前构建机。
+      - name: Verify macOS disk image
+        if: matrix.platform == 'macos' && contains(needs.preflight.outputs.platforms, matrix.platform)
+        run: bash tool/release/macos.sh ci
+
+      - name: Check Windows runtime and build portable ZIP
+        if: matrix.platform == 'windows' && contains(needs.preflight.outputs.platforms, matrix.platform)
+        run: python tool/release/windows.py ci
 
       # Gradle 和 Kotlin 编译器从 GitHub releases 下载，常遇到 504/网络抖动；仅命中网络/下载/超时错误时重试，真实编译错误立即失败
       - name: Build (android)
