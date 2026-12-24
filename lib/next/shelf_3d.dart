@@ -696,7 +696,6 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
     final book = widget.books[i];
     final pose = Shelf3DLayout.pose(d, w);
     final front = d.abs() < 0.5;
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final lift = _reduceMotion ? 0.0 : (_lifts[i] ?? 0.0);
     final t = (1 - d.abs()).clamp(0.0, 1.0);
     final frontWeight = t * t * (3 - 2 * t);
@@ -712,7 +711,7 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
           shade: effShade,
           selected: widget.selected.contains(book.aid),
           // 中间那本影子深一点，像被抽出来一点
-          shadow: (dark ? 0.5 : 0.26) * (0.55 + 0.45 * (1 - math.min(d.abs(), 1.0))),
+          shadowOpacity: 0.55 + 0.45 * (1 - math.min(d.abs(), 1.0)),
         );
       },
     );
@@ -830,52 +829,37 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
   }
 }
 
-/// 一本书的封面：圆角、柔和的大阴影，离中间越远越暗；多选选中时描一圈主色。
-/// 阴影、静态封面与动态暗化遮罩分层并用 RepaintBoundary 隔离，避免滑动每帧重绘模糊阴影和离屏光栅化封面。
+/// 立体和书脊模式共用书身。压暗和选中层放在静态封面外面，随旋转独立更新。
 class ShelfCoverCard extends StatelessWidget {
-  const ShelfCoverCard({super.key, required this.url, required this.shade, required this.selected, required this.shadow, this.decodeSize, this.borderRadius = 10});
+  const ShelfCoverCard({
+    super.key,
+    required this.url,
+    required this.shade,
+    required this.selected,
+    required this.shadowOpacity,
+    this.decodeSize,
+    this.join = BookJoin.none,
+  });
 
   final String url;
   final double shade;
   final bool selected;
-  final double shadow;
+  final double shadowOpacity;
   final Size? decodeSize;
-  final double borderRadius;
+  final BookJoin join;
 
   @override
   Widget build(BuildContext context) {
-    final radius = BorderRadius.circular(borderRadius);
+    final radius = join.corners(BookCoverFrame.corner);
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final baseShadow = dark ? 0.5 : 0.26;
-    final shadowOpacity = (shadow / baseShadow).clamp(0.0, 1.0);
     final backing = (url.isEmpty ? null : savedCoverColor(url)) ?? (dark ? const Color(0xFF2A2927) : const Color(0xFFEAE4D8));
-    final primary = Theme.of(context).colorScheme.primary;
-    final shadowBox = RepaintBoundary(
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: radius,
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: baseShadow),
-              blurRadius: 22,
-              offset: const Offset(0, 10),
-            ),
-          ],
-        ),
-      ),
-    );
     return Stack(
       fit: StackFit.expand,
       children: [
-        if (shadowOpacity >= 0.995)
-          shadowBox
-        else if (shadowOpacity > 0.01)
-          Opacity(opacity: shadowOpacity, child: shadowBox),
-        RepaintBoundary(
-          child: ClipRRect(
-            borderRadius: radius,
-            child: CoverImage(url, decodeSize: decodeSize, borderRadius: 0, backgroundColor: backing),
-          ),
+        BookCoverFrame(
+          join: join,
+          shadowOpacity: shadowOpacity,
+          child: CoverImage(url, decodeSize: decodeSize, framed: false, backgroundColor: backing),
         ),
         if (shade > 0.005)
           DecoratedBox(
@@ -884,19 +868,32 @@ class ShelfCoverCard extends StatelessWidget {
               color: Colors.black.withValues(alpha: shade),
             ),
           ),
-        IgnorePointer(
-          child: AnimatedContainer(
-            duration: AppMotion.dur(context, AppMotion.fast),
-            curve: AppMotion.curve,
-            decoration: BoxDecoration(
-              borderRadius: radius,
-              border: Border.all(color: selected ? primary : primary.withValues(alpha: 0), width: 3),
-            ),
-          ),
-        ),
+        ShelfSelectionOutline(selected: selected, radius: radius, join: join),
       ],
     );
   }
+}
+
+/// 选中状态淡入淡出，边框形状跟随当帧的书壳，避免翻动时内边框残留。
+class ShelfSelectionOutline extends StatelessWidget {
+  const ShelfSelectionOutline({super.key, required this.selected, required this.radius, required this.join, this.width = 3});
+
+  final bool selected;
+  final BorderRadius radius;
+  final BookJoin join;
+  final double width;
+
+  @override
+  Widget build(BuildContext context) => IgnorePointer(
+    child: AnimatedOpacity(
+      opacity: selected ? 1 : 0,
+      duration: AppMotion.dur(context, AppMotion.fast),
+      curve: AppMotion.curve,
+      child: DecoratedBox(
+        decoration: BoxDecoration(borderRadius: radius, border: join.outline(Theme.of(context).colorScheme.primary, width)),
+      ),
+    ),
+  );
 }
 
 /// 第几本：书少（≤ 9 本）用一排可点击的小圆点，当前那颗拉长；书多用细滑块，可以拖着快速找书。

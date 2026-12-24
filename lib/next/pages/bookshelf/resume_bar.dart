@@ -83,11 +83,9 @@ class _ResumeBar extends ConsumerWidget {
                 padding: const EdgeInsets.fromLTRB(12, 12, 42, 14),
                 child: Row(
                   children: [
-                    Container(
+                    SizedBox(
                       width: 46,
                       height: 64,
-                      decoration: BoxDecoration(borderRadius: BorderRadius.circular(6), boxShadow: const [BoxShadow(color: Color(0x55000000), blurRadius: 8, offset: Offset(0, 3))]),
-                      clipBehavior: Clip.antiAlias,
                       child: CoverImage(cover, aid: h.aid, thumbnail: true, decodeSize: const Size(46, 64)),
                     ),
                     const SizedBox(width: 14),

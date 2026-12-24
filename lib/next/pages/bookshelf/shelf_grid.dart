@@ -1052,7 +1052,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
               _ShelfBookCover(book: b, coverOf: _cover, decodeSize: coverSize),
               DecoratedBox(
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: BookCoverFrame.radius,
                   gradient: const LinearGradient(begin: Alignment.center, end: Alignment.bottomCenter, colors: [Colors.transparent, Colors.black87]),
                 ),
               ),

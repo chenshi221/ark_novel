@@ -12,6 +12,7 @@ import android.graphics.BitmapFactory
 import android.graphics.BitmapShader
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Shader
@@ -144,8 +145,18 @@ class ReadingWidget : AppWidgetProvider() {
             val src = if (w < raw.width) Bitmap.createBitmap(raw, (raw.width - w) / 2, 0, w, raw.height) else raw
             val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { shader = BitmapShader(src, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
-            val r = src.width * 0.08f
-            Canvas(out).drawRoundRect(RectF(0f, 0f, src.width.toFloat(), src.height.toFloat()), r, r, paint)
+            val rect = RectF(0f, 0f, src.width.toFloat(), src.height.toFloat())
+            val r = rect.width() * 0.045f
+            val canvas = Canvas(out)
+            canvas.drawRoundRect(rect, r, r, paint)
+            // 与 Flutter 小封面一致，最左侧 9% 为装订折痕，右侧留一条暖白纸边。只画到小组件的输出位图上。
+            paint.shader = LinearGradient(
+                0f, 0f, rect.width(), 0f,
+                intArrayOf(0x53000000, 0x24FFFFFF, 0, 0x2A000000, 0x29FFFFFF, 0, 0, 0xBCFFF8E9.toInt(), 0xBCFFF8E9.toInt()),
+                floatArrayOf(0f, 0.017f, 0.038f, 0.050f, 0.059f, 0.09f, 0.97f, 0.973f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRoundRect(rect, r, r, paint)
             // 中间几张已经画进 out 了，马上释放（createBitmap 尺寸不变时会返回同一个对象，别重复释放）
             if (src !== raw) src.recycle()
             if (raw !== full) raw.recycle()

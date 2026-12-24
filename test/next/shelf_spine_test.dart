@@ -546,11 +546,11 @@ void main() {
       await tester.pumpWidget(shelf(many, width: 1080, height: 720));
       await tester.pumpAndSettle();
 
-      // 封面与书脊内层 CoverImage 均关闭自身 10px 圆角，避免外层小圆角露四角黑点
+      // 封面由外层统一装帧，避免内层再次裁切造成露边
       final covers = tester.widgetList<CoverImage>(find.byType(CoverImage));
       expect(covers, isNotEmpty);
       for (final c in covers) {
-        expect(c.borderRadius, 0);
+        expect(c.framed, isFalse);
       }
 
       // 连续高频点击与滑块拖动下无障碍语义树不异常、当前书语义标签同步更新
@@ -574,7 +574,7 @@ void main() {
     }
   });
 
-  testWidgets('ShelfSpineView：仅 3 本书宽屏停在中间时点击左右两侧书脊均可准确切换，出血封面无浅白底衬', (tester) async {
+  testWidgets('ShelfSpineView：仅 3 本书宽屏停在中间时点击左右两侧书脊均可准确切换，封面无浅白底衬', (tester) async {
     tester.view.physicalSize = const Size(1080, 720);
     tester.view.devicePixelRatio = 1.0;
     addTearDown(() {
@@ -612,7 +612,7 @@ void main() {
     );
     await tester.pump();
 
-    // 封面与书脊出血图的 CoverImage 均显式指定书脊底色，不再落回浅白 surfaceContainer
+    // 封面显式指定底色，不再落回浅白 surfaceContainer
     for (final c in tester.widgetList<CoverImage>(find.byType(CoverImage))) {
       expect(c.backgroundColor, isNotNull);
     }

@@ -15,6 +15,7 @@ import '../data/wenku8/wenku8_exceptions.dart';
 import '../data/wenku8/wenku8_parser.dart';
 import 'package:flutter/services.dart';
 
+import 'book_cover.dart';
 import 'data.dart' show PageResult;
 import 'image_cache.dart';
 import 'env.dart';
@@ -24,6 +25,8 @@ import 'session.dart';
 import 'theme_doodle.dart';
 import 'text.dart';
 import 'volume_covers.dart';
+
+export 'book_cover.dart';
 
 /// 宽屏（平板、电脑）上把内容限制在 760 宽并居中。
 Widget contentWidth(Widget child) => Center(child: ConstrainedBox(constraints: const BoxConstraints(maxWidth: 760), child: child));
@@ -765,7 +768,7 @@ class CoverImage extends ConsumerWidget {
     this.thumbnail = false,
     this.lowPriority = false,
     this.decodeSize,
-    this.borderRadius = 10,
+    this.framed = true,
     this.backgroundColor,
   });
 
@@ -776,8 +779,10 @@ class CoverImage extends ConsumerWidget {
   final bool thumbnail;
   final bool lowPriority;
   final Size? decodeSize;
-  final double borderRadius;
   final Color? backgroundColor;
+
+  /// 轮播自行控制投影，叠在后面只露一条边的卷册保留原图。
+  final bool framed;
 
   /// 封面加载失败的短 TTL 记录（30s）：首次偶发失败先轻量重试，避免瞬态抖动直接整轮拉黑。
   static const failedUrlTtl = Duration(seconds: 30);
@@ -849,8 +854,7 @@ class CoverImage extends ConsumerWidget {
             )
           : const SizedBox.expand(),
     );
-    if (borderRadius <= 0) return content;
-    return ClipRRect(borderRadius: BorderRadius.circular(borderRadius), child: content);
+    return framed ? BookCoverFrame(child: content) : content;
   }
 }
 
@@ -885,7 +889,7 @@ class NovelCard extends StatelessWidget {
         scale: 0.968,
         hoverScale: isDesktop ? 1.014 : 1.0,
         child: InkWell(
-          borderRadius: BorderRadius.circular(10),
+          borderRadius: BookCoverFrame.radius,
           onTap: onTap ?? () => context.push(Routes.novel(aid)),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,

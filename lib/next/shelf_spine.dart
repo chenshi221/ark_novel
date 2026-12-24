@@ -943,8 +943,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
       Widget cover = Consumer(
         builder: (context, ref, _) {
           ref.watch(volumeChangeForProvider(book.aid));
-          return _SpineCoverFace(
-            aid: book.aid,
+          return ShelfCoverCard(
             url: widget.coverOf(book),
             decodeSize: Size(_d, _h),
             shade: pose.coverShade,
@@ -1140,119 +1139,6 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
   }
 }
 
-/// 书脊模式专用的正面封面：不透明暖纸背板 + 独立 RepaintBoundary 模糊阴影与静态封面 + 外层动态压暗遮罩，杜绝 3D 翻转途中每帧重绘模糊与闪黑影。
-class _SpineCoverFace extends StatelessWidget {
-  const _SpineCoverFace({
-    required this.aid,
-    required this.url,
-    required this.shade,
-    required this.selected,
-    required this.shadowOpacity,
-    this.decodeSize,
-  });
-
-  final String aid;
-  final String url;
-  final double shade;
-  final bool selected;
-  final double shadowOpacity;
-  final Size? decodeSize;
-
-  @override
-  Widget build(BuildContext context) {
-    const radius = BorderRadius.all(Radius.circular(3));
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final primary = Theme.of(context).colorScheme.primary;
-    final backing = _spinePalette(aid, url.isEmpty ? null : savedCoverColor(url), dark).bg;
-    final desktop = isDesktop;
-    final shadowBox = RepaintBoundary(
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          borderRadius: radius,
-          boxShadow: [
-            if (desktop) ...[
-              BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.26 : 0.13), blurRadius: 6, spreadRadius: -1, offset: const Offset(0, 3)),
-              BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.36 : 0.18), blurRadius: 20, spreadRadius: -4, offset: const Offset(0, 10)),
-            ] else
-              BoxShadow(color: Colors.black.withValues(alpha: dark ? 0.52 : 0.34), blurRadius: 28, spreadRadius: -6, offset: const Offset(0, 18)),
-          ],
-        ),
-      ),
-    );
-    return Stack(
-      fit: StackFit.expand,
-      children: [
-        if (shadowOpacity >= 0.995)
-          shadowBox
-        else if (shadowOpacity > 0.01)
-          Opacity(opacity: shadowOpacity, child: shadowBox),
-        RepaintBoundary(
-          child: ClipRRect(
-            borderRadius: radius,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                // 不透明背板放在 ClipRRect 内且 CoverImage 关掉内部圆角与浅白底衬，彻底消除四角漏黑点与裁剪底边漏白
-                ColoredBox(color: backing),
-                CoverImage(url, decodeSize: decodeSize, borderRadius: 0, backgroundColor: backing),
-                // 斜光下的书背圆弧、压槽和纸页边只在静态封面层绘制，跟随书本一起旋转。
-                Positioned(
-                  left: 0,
-                  top: 0,
-                  bottom: 0,
-                  width: desktop ? 13 : 8,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: desktop
-                          ? const LinearGradient(
-                              colors: [Color(0x53000000), Color(0x24FFFFFF), Colors.transparent, Color(0x2A000000), Color(0x29FFFFFF), Colors.transparent],
-                              stops: [0, 0.19, 0.42, 0.55, 0.65, 1],
-                            )
-                          : LinearGradient(
-                              colors: [Colors.black.withValues(alpha: 0.22), Colors.white.withValues(alpha: 0.08), Colors.transparent],
-                              stops: const [0.0, 0.35, 1.0],
-                            ),
-                    ),
-                  ),
-                ),
-                if (desktop)
-                  const Positioned(
-                    right: 0,
-                    top: 1,
-                    bottom: 1,
-                    width: 3.5,
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: LinearGradient(
-                          colors: [Color(0x60000000), Color(0xFFFBF7EE), Color(0xFFD8D1C3), Color(0xFFF4EFE5), Color(0x75000000)],
-                          stops: [0, 0.22, 0.5, 0.74, 1],
-                        ),
-                      ),
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ),
-        if (shade > 0.005)
-          DecoratedBox(
-            decoration: BoxDecoration(borderRadius: radius, color: Colors.black.withValues(alpha: shade)),
-          ),
-        IgnorePointer(
-          child: AnimatedContainer(
-            duration: AppMotion.dur(context, AppMotion.fast),
-            curve: AppMotion.curve,
-            decoration: BoxDecoration(
-              borderRadius: radius,
-              border: Border.all(color: selected ? primary : primary.withValues(alpha: 0), width: 3),
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 /// 实体印刷文库书脊色板：深邃浓郁的复古油墨色系（钴蓝、朱红、松绿、炭墨、酒红、赭褐、普鲁士蓝、墨青）。
 const _bunkoRichColors = [
   Color(0xFF1D438A), // 钴蓝
@@ -1352,7 +1238,7 @@ class _StaticSpineBody extends ConsumerWidget {
                           lowPriority: true,
                           maxDecodeWidth: 160,
                           decodeSize: bleedDecodeSize,
-                          borderRadius: 0,
+                          framed: false,
                           backgroundColor: pal.bg,
                         ),
                       )

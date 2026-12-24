@@ -246,6 +246,12 @@ void main() {
     expect(ongoingStack, isNotNull);
     expect(ongoingStack!.cover, 'https://img.example/b2_v1.jpg');
     expect(ongoingStack.behind, ['https://img.example/b2_v2.jpg', 'https://img.example/b2_v3.jpg']);
+    // 只有最前面一卷需要装帧，后面的窄边保留各卷原色。
+    final stack = find.byWidget(ongoingStack);
+    expect(find.descendant(of: stack, matching: find.byType(BookCoverFrame)), findsOneWidget);
+    final sheets = tester.widgetList<CoverImage>(find.descendant(of: stack, matching: find.byType(CoverImage)));
+    expect(sheets.where((sheet) => sheet.framed).single.url, ongoingStack.cover);
+    expect(sheets.where((sheet) => !sheet.framed).map((sheet) => sheet.url), unorderedEquals(ongoingStack.behind));
 
     await gesture.up();
     await tester.pumpAndSettle();

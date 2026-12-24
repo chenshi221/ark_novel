@@ -151,7 +151,7 @@ class _VolumeCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final h = width / kCoverAspect;
-    final radius = BorderRadius.circular(8);
+    const radius = BookCoverFrame.radius;
     final effShade = (shade + (untouched ? 0.2 : 0)).clamp(0.0, 0.75);
     return SizedBox(
       width: width,
@@ -159,25 +159,13 @@ class _VolumeCard extends StatelessWidget {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          RepaintBoundary(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                borderRadius: radius,
-                boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.4), blurRadius: 24, offset: const Offset(0, 12))],
-              ),
-            ),
-          ),
-          RepaintBoundary(
-            child: ClipRRect(
-              borderRadius: radius,
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  ColoredBox(color: Colors.white.withValues(alpha: 0.15)),
-                  if (TickerMode.valuesOf(context).enabled)
-                    NetImage(url, decodeSize: Size(width, h), error: const Icon(Icons.menu_book_outlined, color: Colors.white54)),
-                ],
-              ),
+          BookCoverFrame(
+            shadowOpacity: 1,
+            child: ColoredBox(
+              color: Colors.white.withValues(alpha: 0.15),
+              child: TickerMode.valuesOf(context).enabled
+                  ? NetImage(url, decodeSize: Size(width, h), error: const Icon(Icons.menu_book_outlined, color: Colors.white54))
+                  : const SizedBox.expand(),
             ),
           ),
           if (effShade > 0.005)
@@ -659,11 +647,10 @@ class _VolList extends StatelessWidget {
                             duration: AppMotion.dur(context, AppMotion.fast),
                             curve: AppMotion.curve,
                             foregroundDecoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(6),
+                              borderRadius: BookCoverFrame.radius,
                               border: i == cur ? Border.all(color: Colors.white, width: 2) : null,
                             ),
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(6),
+                            child: BookCoverFrame(
                               child: Stack(
                                 fit: StackFit.expand,
                                 children: [
@@ -806,7 +793,7 @@ class _OpeningBookState extends State<_OpeningBook> with SingleTickerProviderSta
           final fade = 1 - AppMotion.exit.transform(((_c.value - 0.72) / 0.28).clamp(0.0, 1.0));
           final coverRect = Rect.lerp(widget.from, coverTarget, grow)!;
           final pageRect = wide ? Rect.lerp(coverRect, screen, spread)! : coverRect;
-          final radius = BorderRadius.circular(8 * (1 - grow));
+          final radius = BorderRadius.circular(BookCoverFrame.corner * (1 - grow));
           final persp = (0.25 / math.max(coverRect.width, 1.0)).clamp(0.0002, 0.0009);
           return Opacity(
             opacity: fade,
@@ -845,7 +832,10 @@ class _OpeningBookState extends State<_OpeningBook> with SingleTickerProviderSta
                               fit: BoxFit.fill,
                               child: SizedBox.fromSize(
                                 size: widget.from.size,
-                                child: NetImage(widget.url, decodeSize: widget.from.size),
+                                child: CustomPaint(
+                                  foregroundPainter: BookCoverFrame.binding,
+                                  child: NetImage(widget.url, decodeSize: widget.from.size),
+                                ),
                               ),
                             ),
                             // 翻得越开越暗，像封面背光
