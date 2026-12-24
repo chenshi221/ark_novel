@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.13.0](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.12.1...ark_novel-v1.13.0) (2026-12-24)
+
+
+### Features
+
+* Mac 可在选字菜单中启停全局变色，切换前提示影响范围 ([72142f7](https://github.com/chenshi221/ark_novel/commit/72142f705d1d1b10c61d665dccf8625fba871c85))
+* Mac 选字菜单可一键变色和高亮，划线摘录精准保留选段 ([2b81d2e](https://github.com/chenshi221/ark_novel/commit/2b81d2ed8789f302e54f1266a531f183574239d1))
+* Mac 阅读时靠近窗口边缘可唤出菜单，目录和排版面板悬浮显示 ([dbe1c1a](https://github.com/chenshi221/ark_novel/commit/dbe1c1aafd9d1002ef2cb1a56e9f3abd47d6f808))
+* 仿真翻页随手指卷起纸角，回翻时上一页从左侧展开 ([8e09619](https://github.com/chenshi221/ark_novel/commit/8e09619a5ac3919f30ff96a7b249edae95c01c4f))
+* 在阅读器里查看本书的阅读天数、累计时长和每日记录 ([12d5b84](https://github.com/chenshi221/ark_novel/commit/12d5b84cd35e8aef82f5029082800511c1d76c35))
+* 手机书架也使用插画书脊，翻书键和续读按钮适配窄屏与大字号 ([a579c56](https://github.com/chenshi221/ark_novel/commit/a579c56f72945c802361a72a42132c6de84d4e95))
+* 手机阅读菜单集中显示进度、目录、书签、夜间模式和排版设置 ([b5a0c2a](https://github.com/chenshi221/ark_novel/commit/b5a0c2ab3ec04ab7f979200f3338659b86f89a40))
+* 统一书架、分卷和阅读记录的封面装帧，补上装订折痕和纸页边 ([af2122f](https://github.com/chenshi221/ark_novel/commit/af2122ffd86af68561b419d8db81926430525991))
+* 阅读页可单独显示时间和页码，调整默认字号、段距和双页留白 ([a552fa3](https://github.com/chenshi221/ark_novel/commit/a552fa3ade58c85d219fb9b9ca804c052d73d22a))
+* 默认开启全本缓存正文，保留手动关闭和仅限 Wi-Fi 的选择 ([1c9344d](https://github.com/chenshi221/ark_novel/commit/1c9344dded4697a77cfc0b24df6fbb905eec0fc0))
+
+
+### Bug Fixes
+
+* 书架正确显示已读完和新增章节，重新阅读从第一章开始 ([c170ffa](https://github.com/chenshi221/ark_novel/commit/c170ffa392dc7a18c335cd04be4b4258232bb378))
+* 修复左右抽书时封面突然出现、书脊接缝透底和阴影闪黑 ([af55306](https://github.com/chenshi221/ark_novel/commit/af5530669536dafcd8a452898da81bd1f79f8a7b))
+* 提前排好下一章，长时间停留后从目录、按钮或章末翻页都能复用预加载 ([10f1999](https://github.com/chenshi221/ark_novel/commit/10f199931ea32be7e2966b1097d0f48923dac443))
+* 文字变色与高亮可以叠加，取消本书字色时保留其他书的规则 ([23a0da8](https://github.com/chenshi221/ark_novel/commit/23a0da80141fe5a4af8d7b3fbbc425463726ae8c))
+* 连续翻页和反向拖动不再漏翻，Mac 触控板一次手势只翻一屏 ([05e2789](https://github.com/chenshi221/ark_novel/commit/05e2789abd98e7b24cad2fb8e3ea578dfcce91cd))
+
 ## [1.12.1](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.12.0...ark_novel-v1.12.1) (2026-12-23)
 
 
