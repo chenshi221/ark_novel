@@ -91,7 +91,9 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
 
   // 拖动状态
   Offset _start = Offset.zero;
-  double _dragBase = 0, _startTilt = 0, _tilt = 0;
+  double _dragBase = 0, _dragDistance = 0, _furthest = 0, _anchor = 0.84;
+  _Bend _bend = _Bend.flat, _startBend = _Bend.flat;
+  bool _caught = false;
   bool _dragging = false;
   int _edgeDirection = 0; // 没有相邻页时，松手仍拖向章外才换章
 
@@ -169,6 +171,9 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
       _settle(_to == 1);
     } else {
       _t = _from + (_to - _from) * _curve.transform(_anim.value);
+      if (!widget.cover) {
+        _bend = _from == 0 ? _automaticBend(_anchor) : _startBend.release(_t, _anim.value);
+      }
       _frameTick.value++;
     }
   }
@@ -185,7 +190,7 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
     final nextDirection = turned ? dir : -dir;
     if (_queued > 0 && _canTurn(nextDirection)) {
       _queued--;
-      _auto(nextDirection, (_tilt + 1) / 2);
+      _auto(nextDirection, _anchor);
     } else {
       _queued = 0;
     }
@@ -194,6 +199,7 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
   void _animateTo(double target, {double? speed}) {
     _anim.stop();
     _from = _t;
+    _startBend = _bend;
     _to = target;
     final delta = target - _t;
     if (AppMotion.reduce(context) || delta.abs() < 0.0001) {
@@ -203,7 +209,7 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
     final duration = _queued == 0
         ? PageMotion.duration(delta.abs(), curl: !widget.cover, speed: speed ?? 0)
         : Duration(milliseconds: (90 + delta.abs() * 85).round());
-    _curve = speed == null ? (widget.cover ? PageMotion.glide : PageMotion.turn) : PageMotion.release(delta, speed, duration);
+    _curve = speed == null ? (widget.cover ? PageMotion.glide : PageMotion.turn) : PageMotion.release(delta, speed, duration, curl: !widget.cover);
     _anim.duration = duration;
     _anim.forward(from: 0);
   }
@@ -232,7 +238,9 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
       return widget.onReachStart?.call();
     }
     _dir = dir;
-    _tilt = (anchor * 2 - 1).clamp(-1.0, 1.0);
+    // 点击、键盘翻页没有拖动轨迹。中部点击也保留少量起角，避免整条外沿齐动。
+    _anchor = anchor < 0.5 ? math.min(anchor, 0.34) : math.max(anchor, 0.66);
+    _bend = _Bend.flat;
     _t = 0;
     setState(() {});
     _animateTo(1);
@@ -256,16 +264,27 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
     widget.onIndexChanged?.call(_index);
   }
 
-  // 单页卷起后，外沿相对折弯处要多走一倍路程。双页从一侧翻到另一侧正好走一屏。
-  double get _travel => _size.width * (widget.dual || widget.cover ? 1 : 2);
+  // 正翻拖的是页角（两页宽）。单页回翻抓住的是从左边进来的卷边（一屏宽）。
+  double get _travel => _size.width * (widget.dual || widget.cover || _dir < 0 ? 1 : 2);
+
+  double get _sheetWidth => widget.dual ? _size.width / 2 : _size.width;
+
+  _Bend _automaticBend(double anchor) {
+    // 窄长屏上的同一斜率会让另一端扫过更远的距离，按纸张宽高比收住起角。
+    final reach = math.min(0.48, 0.56 * _sheetWidth / _size.height);
+    return _Bend.automatic(_t, anchor, reach);
+  }
 
   void _onDragStart(DragStartDetails d) {
     widget.onUserDragStart?.call();
     _anim.stop();
     _queued = 0;
     _start = d.localPosition;
-    _dragBase = _dir == 0 ? 0 : _t;
-    _startTilt = _dir == 0 ? (_start.dy / _size.height * 2 - 1).clamp(-1.0, 1.0) : _tilt;
+    _caught = _dir != 0;
+    _dragBase = _caught ? _t : 0;
+    _dragDistance = _furthest = 0;
+    if (!_caught) _anchor = (_start.dy / _size.height).clamp(0.0, 1.0);
+    _startBend = _caught ? _bend : _Bend(0, 0, _anchor);
     _dragging = true;
     _edgeDirection = 0;
   }
@@ -284,8 +303,30 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
       }
       _dir = dir;
     }
-    _t = (_dragBase - _dir * delta.dx / _travel).clamp(0.0, 1.0);
-    _tilt = (_startTilt - 2.4 * delta.dy / _size.height).clamp(-1.0, 1.0);
+    _dragDistance = -_dir * delta.dx;
+    if (widget.cover) {
+      _t = (_dragBase + _dragDistance / _travel).clamp(0.0, 1.0);
+    } else {
+      _furthest = math.max(_furthest, _dragDistance);
+      final width = _sheetWidth;
+      final height = _size.height;
+      // 从正文起手时平滑接近纸边，避免识别手势的第一帧就把整段空白折起来。
+      // 再次接住时保留原抓点，只累加这次位移。
+      final inset = (_dir > 0 ? _size.width - _start.dx : _start.dx).clamp(0.0, width * 0.22);
+      final catchUp = _caught ? 0.0 : Curves.easeOut.transform((_dragDistance / (width * 0.12 + 2 * inset)).clamp(0.0, 1.0));
+      final gap = math.min(_anchor, 1 - _anchor) * height;
+      final corner = 1 - Curves.easeInOut.transform(((gap / math.min(width, height) - 0.08) / 0.28).clamp(0.0, 1.0));
+      final offsetY = (_anchor < 0.5 ? -gap : gap) * corner * catchUp;
+      _t = (_dragBase + (_dragDistance + inset * catchUp) / _travel).clamp(0.0, 1.0);
+      // 在长边中部抓纸时，小幅纵向移动不应把卷边推到屏幕另一端。
+      // 抓住页角时则从一开始就完整响应两个方向的位移。
+      final side = (2 * _t * width / height).clamp(0.0, 1.0);
+      final follow = _caught || (!widget.dual && _dir < 0) ? 1.0 : ui.lerpDouble(side, 1.0, corner)!;
+      final rise = _startBend.rise + (offsetY - delta.dy * follow) / width;
+      final blend = _caught ? (delta.distance / (width * 0.35)).clamp(0.0, 1.0) : 1.0;
+      final contact = (_startBend.contact + delta.dy / height).clamp(0.0, 1.0);
+      _bend = _Bend(rise, ui.lerpDouble(_startBend.roundness, _Bend.roll(_t), blend)!, contact);
+    }
     if (starting) {
       setState(() {});
     } else {
@@ -302,10 +343,17 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
       return;
     }
     final speed = -_dir * d.velocity.pixelsPerSecond.dx;
-    final moved = (_t - _dragBase) * _travel;
-    final complete = speed.abs() >= SwipePagePhysics.flingVelocity
-        ? speed > 0
-        : moved.abs() >= SwipePagePhysics.commitDistance(_size.width) ? moved > 0 : _t >= 0.5;
+    final moved = widget.cover ? (_t - _dragBase) * _travel : _dragDistance;
+    final threshold = SwipePagePhysics.commitDistance(_size.width);
+    final pulledBack = !widget.cover && _furthest - moved > threshold && moved < _furthest * 0.5;
+    final bool complete;
+    if (speed.abs() >= SwipePagePhysics.flingVelocity) {
+      complete = speed > 0;
+    } else if (pulledBack) {
+      complete = false;
+    } else {
+      complete = moved.abs() >= threshold ? moved > 0 : _t >= 0.5;
+    }
     _animateTo(complete ? 1 : 0, speed: speed / _travel);
   }
 
@@ -346,7 +394,7 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
         if (widget.debugT != null) {
           _dir = widget.debugDir;
           _t = widget.debugT!.clamp(0.0, 1.0);
-          _tilt = widget.debugCorner * 2 - 1;
+          _bend = _automaticBend(widget.debugCorner);
         }
         final bg = widget.background;
         final bgLayer = widget.pageBackground;
@@ -375,14 +423,17 @@ class _PageCurlState extends State<PageCurl> with SingleTickerProviderStateMixin
               final current = cachedPage(_index);
               final next = cachedPage(_index + _dir);
               if (widget.cover) return _cover(current, next, dark);
-              final sheet = _Sheet(_size, _t, _tilt, widget.dual, _dir, bg, dark);
+              // 单页回翻时，当前页静止在下层，上一张纸从左侧展开。
+              final returning = !widget.dual && _dir < 0;
+              final sheet = _Sheet(_size, _t, _bend, widget.dual, _dir, bg, dark);
+              final front = returning ? next : current;
               Widget side(bool back) => SnapshotWidget(
-                key: ValueKey((sig, back ? _index + _dir : _index, back)),
+                key: ValueKey((sig, back || returning ? _index + _dir : _index, back)),
                 controller: _snapshots,
                 painter: _SheetPainter(sheet, back),
-                child: back ? next : current,
+                child: back ? next : front,
               );
-              return Stack(fit: StackFit.expand, children: [next, side(false), if (widget.dual) side(true)]);
+              return Stack(fit: StackFit.expand, children: [returning ? current : next, side(false), if (widget.dual) side(true)]);
             },
           );
         }

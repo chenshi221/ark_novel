@@ -5,7 +5,7 @@ import '../motion.dart';
 /// 点击/按键翻动有起步和减速，拖动松手则从已有速度接着走。
 abstract final class PageMotion {
   static const glide = Cubic(0.24, 0.08, 0.24, 1);
-  static const turn = Cubic(0.34, 0.08, 0.34, 1);
+  static const turn = Cubic(0.29, 0.06, 0.55, 1);
 
   static Duration duration(double distance, {bool curl = false, double speed = 0}) {
     final base = curl ? 410 : 275;
@@ -14,8 +14,9 @@ abstract final class PageMotion {
   }
 
   // 三次曲线在起点的斜率为 y1 / x1。限制首段斜率，快速甩动也不会越过终点。
-  static Curve release(double distance, double speed, Duration duration) {
+  static Curve release(double distance, double speed, Duration duration, {bool curl = false}) {
     final slope = speed * duration.inMilliseconds / 1000 / distance;
+    if (curl) return Cubic(0.3, (0.3 * slope).clamp(0.0, 0.94), 0.54, 1);
     return Cubic(0.28, (0.28 * slope).clamp(0.06, 0.88), 0.32, 1);
   }
 }
