@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart' show Clipboard, ClipboardData, HapticFeedback, MethodChannel;
@@ -267,9 +269,19 @@ class ReaderCataloguePanel extends StatefulWidget {
     this.onOpenCharacters,
     this.onBookmarksChanged,
     this.onHighlightsChanged,
+    this.floatingHeader,
+    this.onClose,
+    this.initialTab = 0,
   });
 
   final bool docked;
+
+  /// Mac 悬浮侧栏：顶上一排图标切换分页加关闭按钮，下面放这里给的书本卡片，不用文字标签页。
+  final Widget? floatingHeader;
+  final VoidCallback? onClose;
+
+  /// 打开时停在哪一页：0 目录、1 书签、2 摘录、3 备注
+  final int initialTab;
   final String aid;
   final String bookTitle;
   final List<CatVolume> volumes;
@@ -290,10 +302,10 @@ class ReaderCataloguePanel extends StatefulWidget {
 }
 
 class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with SingleTickerProviderStateMixin {
-  late final TabController _tabs = TabController(length: 4, vsync: this)..addListener(_onTabChanged);
+  late final TabController _tabs = TabController(length: 4, vsync: this, initialIndex: widget.initialTab)..addListener(_onTabChanged);
   final _currentKey = GlobalKey();
   late final Set<int> _expanded;
-  int _tab = 0;
+  late int _tab = widget.initialTab;
 
   @override
   void initState() {
@@ -370,6 +382,7 @@ class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with Single
     final scheme = theme.colorScheme;
     final read = ReadState.readView(widget.aid);
     final marked = Bookmarks.bookmarkedCids(widget.aid);
+    final floating = widget.floatingHeader != null;
 
     Widget body;
     switch (_tab) {
@@ -406,12 +419,12 @@ class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with Single
             final c = (row as _ChapterRow).chapter;
             final isCurrent = c.cid == widget.currentCid;
             final isRead = read.contains(c.cid);
-            return ListTile(
+            final tile = ListTile(
               key: isCurrent ? _currentKey : null,
               dense: true,
               contentPadding: const EdgeInsets.only(left: 32, right: 16),
               selected: isCurrent,
-              selectedColor: scheme.primary,
+              selectedColor: floating ? scheme.onSurface : scheme.primary,
               leading: isRead ? Icon(Icons.check, size: 16, color: isCurrent ? scheme.primary : scheme.onSurfaceVariant) : null,
               title: Text(c.title, style: isRead && !isCurrent ? TextStyle(color: scheme.onSurfaceVariant) : null),
               trailing: Row(
@@ -425,6 +438,15 @@ class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with Single
                 if (!widget.docked) Navigator.pop(context);
                 widget.onSelectChapter(c.cid);
               },
+            );
+            if (!floating || !isCurrent) return tile;
+            // 悬浮侧栏里当前章整行垫底色，左边一条竖线
+            return Ink(
+              decoration: BoxDecoration(
+                color: scheme.onSurface.withValues(alpha: 0.07),
+                border: Border(left: BorderSide(color: scheme.onSurface.withValues(alpha: 0.55), width: 3)),
+              ),
+              child: tile,
             );
           },
         );
@@ -632,12 +654,96 @@ class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with Single
               );
     }
 
+    if (floating) return _floatingLayout(context, body, read);
     return Column(
       children: [
         TabBar(
           controller: _tabs,
           tabs: const [Tab(child: Text('目录')), Tab(child: Text('书签')), Tab(child: Text('摘录')), Tab(child: Text('备注'))],
         ),
+        Expanded(child: AppCrossfade(fill: true, duration: AppMotion.fast, child: body)),
+      ],
+    );
+  }
+
+  Widget _floatingLayout(BuildContext context, Widget body, Set<String> read) {
+    final scheme = Theme.of(context).colorScheme;
+    final fg = scheme.onSurface;
+    const tabs = [
+      (Icons.format_list_bulleted_rounded, '目录'),
+      (Icons.bookmark_border_rounded, '书签'),
+      (Icons.format_quote_rounded, '摘录'),
+      (Icons.sticky_note_2_outlined, '备注'),
+    ];
+    final all = [for (final v in widget.volumes) ...v.chapters];
+    final readCount = all.where((c) => read.contains(c.cid)).length;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 12, 8, 8),
+          child: Row(
+            children: [
+              DecoratedBox(
+                decoration: BoxDecoration(color: fg.withValues(alpha: 0.06), borderRadius: BorderRadius.circular(10)),
+                child: Padding(
+                  padding: const EdgeInsets.all(3),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final (i, (icon, label)) in tabs.indexed)
+                        Tooltip(
+                          message: hz(context, label),
+                          child: InkWell(
+                            key: ValueKey('reader_sidebar_tab_$i'),
+                            borderRadius: BorderRadius.circular(8),
+                            onTap: () => _tabs.animateTo(i),
+                            child: AnimatedContainer(
+                              duration: AppMotion.dur(context, AppMotion.fast),
+                              width: 36,
+                              height: 30,
+                              decoration: BoxDecoration(
+                                color: _tab == i ? scheme.surface : Colors.transparent,
+                                borderRadius: BorderRadius.circular(8),
+                                boxShadow: _tab == i ? const [BoxShadow(color: Colors.black12, blurRadius: 3, offset: Offset(0, 1))] : null,
+                              ),
+                              child: Icon(icon, size: 18, color: fg.withValues(alpha: _tab == i ? 0.9 : 0.55)),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              const Spacer(),
+              if (widget.onClose != null)
+                IconButton(
+                  tooltip: hz(context, '收起侧栏'),
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(Icons.close_rounded, size: 20, color: fg.withValues(alpha: 0.7)),
+                  onPressed: widget.onClose,
+                ),
+            ],
+          ),
+        ),
+        widget.floatingHeader!,
+        if (_tab == 0 && all.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 6, 2),
+            child: Row(
+              children: [
+                Text('已读 $readCount / ${all.length} 章', style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant, fontFeatures: const [FontFeature.tabularFigures()])),
+                const Spacer(),
+                IconButton(
+                  tooltip: hz(context, '定位到当前章'),
+                  visualDensity: VisualDensity.compact,
+                  icon: Icon(Icons.my_location_rounded, size: 17, color: scheme.onSurfaceVariant),
+                  onPressed: _scrollToCurrent,
+                ),
+              ],
+            ),
+          ),
+        Divider(height: 1, color: fg.withValues(alpha: 0.08)),
         Expanded(child: AppCrossfade(fill: true, duration: AppMotion.fast, child: body)),
       ],
     );
@@ -761,6 +867,7 @@ Future<void> showReaderSettingsSheet(
   BuildContext hostContext, {
   required int initialTab,
   Widget Function(ReaderPrefs, Widget)? filterPreview,
+  bool popover = false,
   bool sidebarOpen = false,
   VoidCallback? onToggleSidebar,
   required ValueChanged<int> onTabChanged,
@@ -769,15 +876,12 @@ Future<void> showReaderSettingsSheet(
 }) {
   var currentTab = initialTab;
   var showTitlePresets = false;
+  var panelSize = const Size(460, 620); // Mac 悬浮面板的大小，可拖右下角调整
   ProviderContainer? hostContainer;
   try {
     hostContainer = ProviderScope.containerOf(hostContext, listen: false);
   } catch (_) {}
-  return showModalBottomSheet<void>(
-    context: hostContext,
-    isScrollControlled: true,
-    barrierColor: Colors.transparent, // 不压暗正文：改字号、配色时要看得到效果
-    builder: (context) => StatefulBuilder(
+  Widget content(BuildContext context) => StatefulBuilder(
       builder: (context, setSheet) => Consumer(
         builder: (context, ref, _) {
           final prefs = ref.watch(readerPrefsProvider);
@@ -790,23 +894,57 @@ Future<void> showReaderSettingsSheet(
           final accent = readerHeadingAccent(hostContext, prefs, pal)?.$1;
           final themed = readerThemeData(app, pal, accent);
           final scheme = themed.colorScheme;
-          return Theme(
-            data: themed,
-            child: AnimatedContainer(
+          final screen = MediaQuery.sizeOf(context);
+          final size = Size(panelSize.width.clamp(360.0, math.max(360.0, screen.width - 24)), panelSize.height.clamp(420.0, math.max(420.0, screen.height - 72)));
+          final tabs = Padding(
+            padding: popover ? const EdgeInsets.fromLTRB(16, 16, 16, 4) : EdgeInsets.zero,
+            child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+              if (!popover && prefs.wideSidebar && MediaQuery.sizeOf(hostContext).width >= 900 && onToggleSidebar != null)
+                IconButton(
+                  tooltip: hz(context, sidebarOpen ? '收起侧栏' : '展开侧栏'),
+                  icon: Icon(sidebarOpen ? Icons.chevron_right : Icons.chevron_left),
+                  onPressed: () {
+                    Navigator.pop(context);
+                    onToggleSidebar();
+                  },
+                ),
+              Flexible(child: XSegments<int>(
+                value: currentTab,
+                options: const {0: '显示', 1: '排版', 2: '翻页'},
+                onChanged: (v) {
+                  setSheet(() => currentTab = v);
+                  onTabChanged(v);
+                },
+              )),
+            ]),
+          );
+          final panel = AnimatedContainer(
               duration: AppMotion.dur(context, AppMotion.standard),
               curve: AppMotion.curve,
-              decoration: BoxDecoration(
-                color: pal.bg,
-                border: Border(top: BorderSide(color: scheme.outline)),
-              ),
+              decoration: popover
+                  ? BoxDecoration(
+                      color: pal.bg,
+                      borderRadius: BorderRadius.circular(16),
+                      border: Border.all(color: scheme.outline),
+                      boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: pal.isDark ? 0.45 : 0.14), blurRadius: 28, offset: const Offset(0, 10))],
+                    )
+                  : BoxDecoration(
+                      color: pal.bg,
+                      border: Border(top: BorderSide(color: scheme.outline)),
+                    ),
+              clipBehavior: popover ? Clip.antiAlias : Clip.none,
               child: Material(
                 type: MaterialType.transparency,
                 child: SafeArea(
+                  top: !popover,
+                  bottom: !popover,
                   // 略高于半屏：三个分页都不用滑，上面留一些正文
                   child: SizedBox(
-                    height: MediaQuery.sizeOf(context).height * 0.56,
+                    width: popover ? size.width : null,
+                    height: popover ? size.height : MediaQuery.sizeOf(context).height * 0.56,
                     child: Column(
                       children: [
+                        if (popover) tabs,
                         Padding(
                           padding: const EdgeInsets.symmetric(horizontal: 16),
                           child: Row(children: [
@@ -836,25 +974,7 @@ Future<void> showReaderSettingsSheet(
                             ),
                           ]),
                         ),
-                        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                          if (prefs.wideSidebar && MediaQuery.sizeOf(hostContext).width >= 900 && onToggleSidebar != null)
-                            IconButton(
-                              tooltip: hz(context, sidebarOpen ? '收起侧栏' : '展开侧栏'),
-                              icon: Icon(sidebarOpen ? Icons.chevron_right : Icons.chevron_left),
-                              onPressed: () {
-                                Navigator.pop(context);
-                                onToggleSidebar();
-                              },
-                            ),
-                          Flexible(child: XSegments<int>(
-                            value: currentTab,
-                            options: const {0: '显示', 1: '排版', 2: '翻页'},
-                            onChanged: (v) {
-                              setSheet(() => currentTab = v);
-                              onTabChanged(v);
-                            },
-                          )),
-                        ]),
+                        if (!popover) tabs,
                         Expanded(
                           child: _ScrollFade(
                             color: pal.bg,
@@ -869,6 +989,9 @@ Future<void> showReaderSettingsSheet(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     if (currentTab == 0) ...[
+                                      if (popover)
+                                        _ThemeCards(prefs: prefs, appScheme: app.colorScheme, onSelect: (i) => set(prefs.copyWith(theme: i)))
+                                      else
                                       // 一排背景色样：色块里写个"文"字，选中的外面一圈
                                       Padding(
                                         padding: const EdgeInsets.fromLTRB(20, 6, 20, 12),
@@ -1160,16 +1283,142 @@ Future<void> showReaderSettingsSheet(
                   ),
                 ),
               ),
+            );
+          if (!popover) return Theme(data: themed, child: panel);
+          // Mac：贴在右上角设置按钮下方，右下角可以拖动改大小
+          return Theme(
+            data: themed,
+            child: Align(
+              alignment: Alignment.topRight,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 56, right: 12),
+                child: Stack(
+                  children: [
+                    panel,
+                    Positioned(
+                      right: 0,
+                      bottom: 0,
+                      child: MouseRegion(
+                        cursor: SystemMouseCursors.resizeUpLeftDownRight,
+                        child: GestureDetector(
+                          key: const ValueKey('reader_settings_resize'),
+                          onPanUpdate: (d) => setSheet(() => panelSize = Size(size.width + d.delta.dx, size.height + d.delta.dy)),
+                          child: SizedBox(
+                            width: 22,
+                            height: 22,
+                            child: Icon(Icons.drag_handle_rounded, size: 14, color: scheme.onSurfaceVariant.withValues(alpha: 0.5)),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
             ),
           );
         },
       ),
-    ),
-  ).whenComplete(() {
+    );
+  final Future<void> shown = popover
+      ? showGeneralDialog<void>(
+          context: hostContext,
+          barrierDismissible: true,
+          barrierLabel: '关闭设置',
+          barrierColor: Colors.transparent, // 不压暗正文：改字号、配色时要看得到效果
+          transitionDuration: AppMotion.fast,
+          pageBuilder: (context, _, _) => content(context),
+          transitionBuilder: (context, animation, _, child) {
+            final curved = CurvedAnimation(parent: animation, curve: AppMotion.decelerate);
+            return FadeTransition(
+              opacity: curved,
+              child: ScaleTransition(alignment: Alignment.topRight, scale: Tween(begin: 0.96, end: 1.0).animate(curved), child: child),
+            );
+          },
+        )
+      : showModalBottomSheet<void>(
+          context: hostContext,
+          isScrollControlled: true,
+          barrierColor: Colors.transparent, // 不压暗正文：改字号、配色时要看得到效果
+          builder: content,
+        );
+  return shown.whenComplete(() {
     try {
       hostContainer?.read(readerPrefsProvider.notifier).flush();
     } catch (_) {}
   });
+}
+
+/// Mac 排版面板里的背景卡片：一格一个背景，卡片上写名字，选中的加粗框和对勾。
+class _ThemeCards extends StatelessWidget {
+  const _ThemeCards({required this.prefs, required this.appScheme, required this.onSelect});
+
+  final ReaderPrefs prefs;
+  final ColorScheme appScheme;
+  final ValueChanged<int> onSelect;
+
+  static const names = ['纸张', '护眼', '夜间', '跟随应用', '纯黑', '晴空'];
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+      child: GridView.count(
+        crossAxisCount: 3,
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        mainAxisSpacing: 10,
+        crossAxisSpacing: 10,
+        childAspectRatio: 1.45,
+        children: [
+          for (final (i, name) in names.indexed)
+            Builder(builder: (context) {
+              final p = readerPaletteOf(prefs.copyWith(theme: i), appScheme);
+              final selected = prefs.theme == i;
+              return Semantics(
+                selected: selected,
+                button: true,
+                label: name,
+                child: GestureDetector(
+                  key: ValueKey('reader_theme_card_$i'),
+                  onTap: () => onSelect(i),
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: AnimatedContainer(
+                      duration: AppMotion.dur(context, AppMotion.fast),
+                      decoration: BoxDecoration(
+                        color: p.bg,
+                        borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: selected ? scheme.onSurface : scheme.outline, width: selected ? 2 : 1),
+                      ),
+                      child: Stack(
+                        children: [
+                          Center(
+                            child: Text(
+                              name,
+                              style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: i == 5 ? readerSkyAccent.$1 : p.fg),
+                            ),
+                          ),
+                          if (selected)
+                            Positioned(
+                              right: 4,
+                              bottom: 4,
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(color: scheme.onSurface, shape: BoxShape.circle),
+                                child: Padding(padding: const EdgeInsets.all(1), child: Icon(Icons.check, size: 13, color: scheme.surface)),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            }),
+        ],
+      ),
+    );
+  }
 }
 
 /// 页眉 / 页脚字段配置弹窗（沿用当前阅读器主题，一键挑选各位置显示项）。

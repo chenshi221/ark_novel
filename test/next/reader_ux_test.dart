@@ -813,6 +813,216 @@ void main() {
       expect(box.get('r.fontSize'), 31.0);
     });
 
+    for (final platform in [TargetPlatform.windows, TargetPlatform.macOS]) {
+      testWidgets('Mac 菜单改成悬浮胶囊，设置都在右上角；Windows 仍是上下栏（$platform）', (t) async {
+        t.view.devicePixelRatio = 1;
+        t.view.physicalSize = const Size(1100, 760);
+        addTearDown(t.view.reset);
+        await t.runAsync(() => Hive.box('session').putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0, 'r.wideSidebar': false}));
+        final chapter = Chapter(text: List.generate(80, (i) => '第$i段的旅行日记。').join('\n'), images: const [], marks: const []);
+        await t.pumpWidget(ProviderScope(
+          overrides: [
+            chapterProvider(('1', '402')).overrideWith((_) async => chapter),
+            novelProvider('1').overrideWith((_) => const Stream.empty()),
+            imageStoreProvider.overrideWithValue(_StubImageStore()),
+            sessionProvider.overrideWith(_StubSession.new),
+            nodeProvider.overrideWith(_StubNode.new),
+          ],
+          child: const MaterialApp(home: ReaderPage(aid: '1', cid: '402')),
+        ));
+        await t.pumpAndSettle();
+        await t.tapAt(t.getCenter(find.byType(PagedBody)));
+        await t.pumpAndSettle();
+        final mac = platform == TargetPlatform.macOS;
+        expect(find.byKey(const ValueKey('reader_mac_top')), mac ? findsOneWidget : findsNothing);
+        expect(find.byKey(const ValueKey('reader_mac_bottom')), mac ? findsOneWidget : findsNothing);
+        expect(find.byKey(const ValueKey('reader_top_bar')), mac ? findsNothing : findsOneWidget);
+        expect(find.byKey(const ValueKey('reader_bottom_bar')), mac ? findsNothing : findsOneWidget);
+        if (!mac) return;
+
+        // 进度框居中、不占满整行，下面一行是本章页码和全书进度
+        final progress = t.getRect(find.byKey(const ValueKey('reader_mac_progress')));
+        expect(progress.width, lessThan(1100 - 40));
+        expect((progress.center.dx - 550).abs(), lessThan(1));
+        expect(find.text('上一章'), findsOneWidget);
+        expect(find.text('读完了'), findsOneWidget); // 测试里没有目录，没有下一章
+        expect(find.textContaining('全书 '), findsOneWidget);
+        // 右上角：朗读、夜间、排版、更多
+        for (final key in ['reader_mac_tts', 'reader_mac_settings', 'reader_mac_more']) {
+          expect(t.getRect(find.byKey(ValueKey(key))).top, lessThan(60), reason: key);
+          expect(t.getRect(find.byKey(ValueKey(key))).left, greaterThan(550), reason: key);
+        }
+        await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+        await t.pumpAndSettle();
+        for (final label in ['添加书签', '书内搜索', '全书插图', '人物词典', '自动阅读', '更多设置']) {
+          expect(find.text(label), findsOneWidget, reason: label);
+        }
+        await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+        await t.pumpAndSettle();
+      }, variant: TargetPlatformVariant.only(platform));
+    }
+
+    Future<List<bool>> pumpMacReader(WidgetTester t, {String cid = '403'}) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(1100, 760);
+      addTearDown(t.view.reset);
+      await t.runAsync(() => Hive.box('session').putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0, 'r.theme': 0}));
+      final lights = <bool>[];
+      const channel = MethodChannel('ark/reader_window');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'trafficLights') lights.add(call.arguments['visible'] as bool);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final chapter = Chapter(text: List.generate(80, (i) => '第$i段的旅行日记。').join('\n'), images: const [], marks: const []);
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          chapterProvider(('1', cid)).overrideWith((_) async => chapter),
+          novelProvider('1').overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: MaterialApp(home: ReaderPage(aid: '1', cid: cid)),
+      ));
+      await t.pumpAndSettle();
+      return lights;
+    }
+
+    testWidgets('Mac 阅读时收起红绿灯，鼠标移到上下边缘唤出菜单，移开后自动收起', (t) async {
+      final lights = await pumpMacReader(t);
+      expect(lights.last, isFalse, reason: '进阅读页先收起红绿灯');
+      final top = find.byKey(const ValueKey('reader_mac_title'));
+      expect(top, findsNothing);
+      final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
+      addTearDown(mouse.removePointer);
+      await mouse.addPointer(location: const Offset(550, 380));
+      await t.pump();
+      expect(top, findsNothing, reason: '鼠标在正文中间不唤出菜单');
+      for (final edge in [const Offset(550, 8), const Offset(300, 752)]) {
+        await mouse.moveTo(edge);
+        await t.pumpAndSettle();
+        expect(top, findsOneWidget, reason: '$edge');
+        expect(find.byKey(const ValueKey('reader_mac_progress')), findsOneWidget);
+        expect(lights.last, isTrue, reason: '菜单出来时红绿灯也出来');
+        // 停在菜单上不收起
+        await mouse.moveTo(t.getCenter(find.byKey(const ValueKey('reader_mac_settings'))));
+        await t.pump(const Duration(seconds: 2));
+        await t.pumpAndSettle();
+        expect(top, findsOneWidget);
+        await mouse.moveTo(const Offset(550, 380));
+        await t.pump(const Duration(seconds: 1));
+        await t.pumpAndSettle();
+        expect(top, findsNothing, reason: '移回正文后自动收起');
+        expect(lights.last, isFalse);
+      }
+      // 点出来的菜单不会因为鼠标移开就收起
+      await t.tapAt(const Offset(550, 380));
+      await t.pumpAndSettle();
+      expect(top, findsOneWidget);
+      await mouse.moveTo(const Offset(560, 400));
+      await t.pump(const Duration(seconds: 2));
+      await t.pumpAndSettle();
+      expect(top, findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 排版设置从右上角弹出悬浮面板，背景用大卡片选，右下角能拖大', (t) async {
+      await pumpMacReader(t, cid: '404');
+      await t.tapAt(const Offset(550, 380));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const ValueKey('reader_mac_settings')));
+      await t.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
+      final cards = find.byKey(const ValueKey('reader_theme_card_2'));
+      expect(cards, findsOneWidget);
+      final panel = t.getRect(find.ancestor(of: cards, matching: find.byType(AnimatedContainer)).last);
+      expect(panel.right, closeTo(1100 - 12, 1), reason: '贴着右上角');
+      expect(panel.top, closeTo(56, 1));
+      for (final tab in ['显示', '排版', '翻页']) {
+        expect(find.text(tab), findsOneWidget);
+      }
+      await t.runAsync(() async {
+        await t.tap(cards);
+        await Hive.box('session').flush();
+      });
+      await t.pumpAndSettle();
+      expect(Hive.box('session').get('r.theme'), 2);
+      await t.drag(find.byKey(const ValueKey('reader_settings_resize')), const Offset(0, 60));
+      await t.pumpAndSettle();
+      final bigger = t.getRect(find.ancestor(of: cards, matching: find.byType(AnimatedContainer)).last);
+      expect(bigger.height, greaterThan(panel.height + 30));
+      expect(bigger.width, panel.width);
+      // 点面板外面关闭
+      await t.tapAt(const Offset(100, 400));
+      await t.pumpAndSettle();
+      expect(cards, findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 右上角切夜间再切回日间，回到原来选的背景（跟随应用也不丢）', (t) async {
+      await pumpMacReader(t, cid: '406');
+      final box = Hive.box('session');
+      for (final day in [3, 1]) {
+        if (find.byKey(const ValueKey('reader_mac_title')).evaluate().isEmpty) {
+          await t.tapAt(const Offset(550, 380));
+          await t.pumpAndSettle();
+        }
+        // 在排版面板里选一个日间背景
+        await t.tap(find.byKey(const ValueKey('reader_mac_settings')));
+        await t.pumpAndSettle();
+        await t.runAsync(() async {
+          await t.tap(find.byKey(ValueKey('reader_theme_card_$day')));
+          await box.flush();
+        });
+        await t.pumpAndSettle();
+        await t.tapAt(const Offset(100, 400)); // 关掉面板
+        await t.pumpAndSettle();
+        expect(box.get('r.theme'), day);
+        for (final expected in [2, day]) {
+          await t.runAsync(() async {
+            await t.tap(find.byTooltip(expected == 2 ? '夜间模式' : '日间模式'));
+            await box.flush();
+          });
+          await t.pumpAndSettle();
+          expect(box.get('r.theme'), expected, reason: '从 $day 切换');
+        }
+      }
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 目录侧栏浮在左边，图标切换分页，点外面收起', (t) async {
+      final lights = await pumpMacReader(t, cid: '405');
+      final body = t.getRect(find.byType(PagedBody));
+      await t.tapAt(const Offset(550, 380));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const ValueKey('reader_sidebar_toggle')));
+      await t.pumpAndSettle();
+      final sidebar = find.byKey(const ValueKey('reader_floating_sidebar'));
+      expect(sidebar, findsOneWidget);
+      expect(find.byKey(const ValueKey('reader_mac_title')), findsNothing, reason: '打开侧栏时收起菜单');
+      expect(lights.last, isTrue, reason: '侧栏打开时显示红绿灯');
+      final rect = t.getRect(sidebar);
+      expect(rect.left, 10);
+      expect(rect.top, 40);
+      expect(t.getRect(find.byType(PagedBody)), body, reason: '不挤压正文');
+      expect(t.widget<ReaderCataloguePanel>(find.byType(ReaderCataloguePanel)).floatingHeader, isNotNull);
+      expect(find.byType(TabBar), findsNothing);
+      await t.tap(find.byKey(const ValueKey('reader_sidebar_tab_1')));
+      await t.pumpAndSettle();
+      expect(find.text('还没有书签'), findsOneWidget);
+      await t.tapAt(const Offset(900, 400));
+      await t.pumpAndSettle();
+      expect(sidebar, findsNothing);
+      expect(lights.last, isFalse);
+      // Esc 也能收起
+      await t.tapAt(const Offset(550, 380));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const ValueKey('reader_sidebar_toggle')));
+      await t.pumpAndSettle();
+      await t.sendKeyEvent(LogicalKeyboardKey.escape);
+      await t.pumpAndSettle();
+      expect(sidebar, findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
     testWidgets('两次主动跳页后可以逐次后退和前进，普通翻页不占历史', (t) async {
       await t.runAsync(() => Hive.box('session').putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0}));
       final chapter = Chapter(text: List.generate(600, (i) => '旅行日记第$i段。').join('\n'), images: const [], marks: const []);
@@ -983,20 +1193,14 @@ void main() {
       });
     }
 
-    testWidgets('宽屏人物侧栏显示当前记录，删除后返回目录，正文持续挂载', (t) async {
+    testWidgets('Mac 人物侧栏浮在正文上，显示当前记录，删除后返回目录，正文位置不变', (t) async {
       t.view.devicePixelRatio = 1;
       t.view.physicalSize = const Size(1080, 760);
       addTearDown(t.view.reset);
       await t.runAsync(() async {
-        await Hive.box('session').putAll({'r.wideSidebar': true, 'r.mode': 1, 'r.font': 0});
+        await Hive.box('session').putAll({'r.wideSidebar': false, 'r.mode': 1, 'r.font': 0});
         await BookCharacters.upsert(const BookCharacter(id: 'hero', aid: '1', name: '测试人物', ruleId: 'hero-rule'), note: '旧笔记');
       });
-      const channel = MethodChannel('ark/reader_sidebar');
-      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        return call.arguments['open'] == true ? 240.0 : 0.0;
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final record = BookCharacters.byId('1', 'hero')!;
       final rule = ReplaceRules.all().firstWhere((r) => r.id == record.ruleId);
       final chapter = Chapter(text: '测试人物出场。' * 300, images: const [], marks: [Mark(0, 4, rule)]);
@@ -1016,19 +1220,11 @@ void main() {
       nav.next?.call();
       await t.pumpAndSettle();
       final position = nav.page.value;
-      final initialBody = t.getRect(find.byType(PagedBody));
+      final body = t.getRect(find.byType(PagedBody));
       page.onMark(Mark(0, 4, rule));
-      await t.pump();
-      expect(t.getRect(find.byType(PagedBody)), initialBody, reason: '原生回调先到时，正文不能提前右移');
-      t.view.physicalSize = const Size(1320, 760);
-      await t.pump();
-      await t.pump(const Duration(milliseconds: 70));
-      final midBody = t.getRect(find.byType(PagedBody));
-      expect(midBody.shift(const Offset(-240, 0)), initialBody, reason: '动画中正文的屏幕坐标和宽度都保持不变');
       await t.pumpAndSettle();
-      final expandedBody = t.getRect(find.byType(PagedBody));
-      expect(expandedBody.width, initialBody.width);
-      expect(expandedBody.left - initialBody.left, 240);
+      expect(find.byKey(const ValueKey('reader_floating_sidebar')), findsOneWidget);
+      expect(t.getRect(find.byType(PagedBody)), body, reason: '悬浮侧栏不挤压正文');
       expect(find.text('测试人物'), findsOneWidget);
       expect(find.text('旧笔记'), findsOneWidget);
       await t.runAsync(() => BookCharacters.setNote(record, '新笔记'));
@@ -1041,10 +1237,8 @@ void main() {
       expect(nav.page.value, position);
       await t.tap(find.byTooltip('收起侧栏'));
       await t.pumpAndSettle();
-      expect(t.getRect(find.byType(PagedBody)), expandedBody, reason: '收起时也要等待原生窗口实际变窄');
-      t.view.physicalSize = const Size(1080, 760);
-      await t.pumpAndSettle();
-      expect(t.getRect(find.byType(PagedBody)), initialBody);
+      expect(find.byKey(const ValueKey('reader_floating_sidebar')), findsNothing);
+      expect(t.getRect(find.byType(PagedBody)), body);
       expect(nav.page.value, position);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 

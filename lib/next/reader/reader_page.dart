@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:battery_plus/battery_plus.dart';
 import 'package:dio/dio.dart';
@@ -67,6 +68,7 @@ import 'reader_tts.dart';
 import 'volume_done.dart';
 
 part 'page/reader_data.dart';
+part 'page/reader_mac_menu.dart';
 part 'page/reader_overlays.dart';
 
 /// 仅记录当前窗口的需求。真正的活跃请求由 ImageStore 持有，在预取完成时自动摘除。
@@ -170,88 +172,92 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   int _bookmarkPanel = 0;
   final _sidebarScroll = ScrollController();
   bool _sidebarOpen = false;
-  double? _windowBodyWidth;
-  double _reservedWidth = 0;
-  bool _awaitingResize = false;
+  /// Mac 侧栏浮在正文上，淡入并从左边滑进来。
   late final _sidebarSlide = AnimationController(vsync: this, duration: AppMotion.standard);
-  late final _sidebarPosition = Tween(begin: const Offset(1, 0), end: Offset.zero)
-      .chain(CurveTween(curve: AppMotion.decelerate)).animate(_sidebarSlide);
-  int _sidebarRequest = 0;
-  static const _sidebarChannel = MethodChannel('ark/reader_sidebar');
+  static const _windowChannel = MethodChannel('ark/reader_window');
   bool get _macSidebar => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
   String? _sidebarCharacterId;
 
-  bool _allowsSidebar(ReaderPrefs prefs) =>
-      prefs.wideSidebar && (MediaQuery.sizeOf(context).width >= 900 || (_macSidebar && _sidebarOpen));
+  /// Mac 的侧栏是悬浮的，不占正文宽度，窗口多窄都能开。
+  bool _allowsSidebar(ReaderPrefs prefs) => _macSidebar || (prefs.wideSidebar && MediaQuery.sizeOf(context).width >= 900);
   static const double _sidebarWidth = 340;
 
-  double _sidebarExtent(ReaderPrefs prefs) {
-    final width = MediaQuery.sizeOf(context).width;
-    if (!_macSidebar) return _allowsSidebar(prefs) && _sidebarOpen ? _sidebarWidth : 0;
-    if (_windowBodyWidth case final base?) {
-      // AppKit's method reply and Flutter's resize frame can arrive in either order.
-      // Use only the window area already delivered to this frame.
-      final growth = (width - base).clamp(0.0, _sidebarWidth);
-      if (!_awaitingResize && (growth - _reservedWidth).abs() < 0.01) {
-        _windowBodyWidth = null;
-      }
-      return growth;
-    }
-    return _reservedWidth;
-  }
+  double _sidebarExtent(ReaderPrefs prefs) => !_macSidebar && _allowsSidebar(prefs) && _sidebarOpen ? _sidebarWidth : 0;
 
   Future<bool> _setSidebar(bool open) async {
     if (open == _sidebarOpen) return true;
-    final generation = ++_sidebarRequest;
-    final currentWidth = MediaQuery.sizeOf(context).width;
-    final reduce = AppMotion.reduce(context);
-    setState(() {
-      if (_macSidebar) _windowBodyWidth ??= currentWidth - _reservedWidth;
-      _awaitingResize = _macSidebar;
-      _sidebarOpen = open;
-    });
-    if (!_macSidebar) return true;
-    if (!open && !reduce) {
-      try {
-        await _sidebarSlide.reverse().orCancel;
-      } on TickerCanceled {
-        return true;
-      }
-      if (!mounted || generation != _sidebarRequest) return true;
-    }
-    final double width;
-    try {
-      width = await _sidebarChannel.invokeMethod<double>('resize', {'open': open}) ?? 0;
-    } on PlatformException {
-      if (mounted && generation == _sidebarRequest) {
-        setState(() {
-          _awaitingResize = false;
-          _sidebarOpen = _reservedWidth > 0;
-          _sidebarSlide.value = _sidebarOpen ? 1 : 0;
-        });
-      }
-      return false;
-    }
-    if (!mounted || generation != _sidebarRequest) return true;
-    setState(() {
-      _awaitingResize = false;
-      _reservedWidth = width;
-      _sidebarOpen = width > 0;
-      if (!reduce && _sidebarOpen) {
-        _sidebarSlide.forward();
+    setState(() => _sidebarOpen = open);
+    if (_macSidebar) {
+      if (open && _bar) _hideMacMenu();
+      if (AppMotion.reduce(context)) {
+        _sidebarSlide.value = open ? 1 : 0;
       } else {
-        _sidebarSlide.value = _sidebarOpen ? 1 : 0;
+        unawaited(open ? _sidebarSlide.forward() : _sidebarSlide.reverse());
       }
-    });
-    return !open || width > 0;
+    }
+    return true;
   }
 
-  Future<void> _toggleSidebar() async {
-    final open = !_sidebarOpen;
-    final ok = await _setSidebar(open);
-    if (mounted && open && !ok && !_sidebarOpen) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请将窗口向右移，为左侧栏留出空间；全屏时请先退出全屏')));
+  Future<void> _toggleSidebar() => _setSidebar(!_sidebarOpen);
+
+  /// Mac：红绿灯只在菜单、侧栏打开，或阅读页上面盖着别的页面时显示。
+  bool? _lightsShown;
+
+  void _syncTrafficLights(bool visible) {
+    if (!_macSidebar || _lightsShown == visible) return;
+    _lightsShown = visible;
+    _windowChannel.invokeMethod<void>('trafficLights', {'visible': visible}).catchError((_) {});
+  }
+
+  /// Mac：鼠标移到窗口上下边缘时唤出菜单，移开后自动收起（只收起这样唤出来的）。
+  bool _hoverBar = false;
+  Timer? _hoverHideTimer;
+  final _macBottomKey = GlobalKey();
+  final _macMoreController = MenuController();
+
+  void _clearSidebarCharacter() => setState(() => _sidebarCharacterId = null);
+  static const double _hoverEdge = 36;
+  static const double _macTopMenuHeight = 64;
+
+  void _onMacHover(Offset pos, Size size) {
+    if (!_bar) {
+      _hoverHideTimer?.cancel();
+      if (_sidebarOpen || (pos.dy > _hoverEdge && pos.dy < size.height - _hoverEdge)) return;
+      _autoScroll.pauseByUser();
+      setState(() {
+        _bar = true;
+        _hoverBar = true;
+      });
+      _setUi();
+      return;
     }
+    if (!_hoverBar) return;
+    final box = _macBottomKey.currentContext?.findRenderObject() as RenderBox?;
+    final bottomTop = box != null && box.hasSize ? box.localToGlobal(Offset.zero).dy - 12 : size.height - 120;
+    if (pos.dy <= _macTopMenuHeight || pos.dy >= bottomTop) {
+      _hoverHideTimer?.cancel();
+    } else {
+      _scheduleHoverHide();
+    }
+  }
+
+  void _scheduleHoverHide() {
+    if (!_hoverBar || (_hoverHideTimer?.isActive ?? false)) return;
+    _hoverHideTimer = Timer(const Duration(milliseconds: 900), () {
+      if (!mounted || !_hoverBar || !_bar) return;
+      // 菜单弹出了下拉、对话框或设置面板时先不收
+      if (_macMoreController.isOpen || ModalRoute.of(context)?.isCurrent != true) return;
+      _hideMacMenu();
+    });
+  }
+
+  void _hideMacMenu() {
+    _hoverHideTimer?.cancel();
+    setState(() {
+      _bar = false;
+      _hoverBar = false;
+    });
+    _setUi();
   }
 
   List<CatVolume>? _catalogue;
@@ -381,20 +387,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   @override
   void initState() {
     super.initState();
-    if (_macSidebar) {
-      _sidebarChannel.setMethodCallHandler((call) async {
-        if (mounted && call.method == 'closed') {
-          setState(() {
-            _sidebarRequest++;
-            _sidebarOpen = false;
-            _windowBodyWidth = null;
-            _reservedWidth = 0;
-            _awaitingResize = false;
-            _sidebarSlide.value = 0;
-          });
-        }
-      });
-    }
     NextApp.markReaderActive(true);
     final initPrefs = ref.read(readerPrefsProvider);
     if (initPrefs.font == 2) FontStore.ensureLoaded().ignore();
@@ -576,10 +568,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   @override
   void dispose() {
-    if (_macSidebar) {
-      _sidebarChannel.setMethodCallHandler(null);
-      if (_sidebarOpen || _windowBodyWidth != null || _reservedWidth > 0) _sidebarChannel.invokeMethod<double>('resize', {'open': false}).ignore();
-    }
+    _hoverHideTimer?.cancel();
+    _syncTrafficLights(true);
     NextApp.markReaderActive(false);
     _routeAnim?.removeStatusListener(_onRouteStatus);
     _routeAnim = null;
@@ -691,7 +681,11 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _jump(prev.cid);
     } else if (key == LogicalKeyboardKey.escape) {
       if (e is KeyDownEvent && !_dismissSelection()) {
-        _bar ? _toggleBar() : _leaveReader();
+        if (_macSidebar && _sidebarOpen) {
+          _setSidebar(false);
+        } else {
+          _bar ? _toggleBar() : _leaveReader();
+        }
       }
     } else {
       return KeyEventResult.ignored;
@@ -730,7 +724,11 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   void _toggleBar() {
     final nextBar = !_bar;
     if (nextBar) _autoScroll.pauseByUser();
-    setState(() => _bar = nextBar);
+    _hoverHideTimer?.cancel();
+    setState(() {
+      _bar = nextBar;
+      _hoverBar = false;
+    });
     _setUi();
   }
 
@@ -1298,7 +1296,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     );
 
     ref.listen(readerPrefsProvider.select((p) => p.wideSidebar), (_, enabled) {
-      if (!enabled && _sidebarOpen) unawaited(_setSidebar(false));
+      if (!enabled && _sidebarOpen && !_macSidebar) unawaited(_setSidebar(false));
     });
     final readingSurface = Focus(
           autofocus: true,
@@ -1600,7 +1598,59 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                         ),
                       ),
                     ),
+                    // Mac：浮在正文上的圆角胶囊菜单，代替下面的上下实心栏
+                    if (_macSidebar) ...[
+                      Positioned(
+                        key: const ValueKey('reader_mac_top'),
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        child: _ReaderSlideBar(
+                          visible: _bar,
+                          hiddenOffset: const Offset(0, -0.6),
+                          builder: (context) => Theme(
+                            data: readerTheme,
+                            child: _macTopMenu(
+                              prefs: prefs,
+                              palette: palette,
+                              basePalette: basePalette,
+                              accent: accent,
+                              novel: novel,
+                              content: content,
+                              title: title,
+                              incognito: incognito,
+                            ),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        key: const ValueKey('reader_mac_bottom'),
+                        bottom: 0,
+                        left: 0,
+                        right: 0,
+                        child: _ReaderSlideBar(
+                          visible: _bar,
+                          hiddenOffset: const Offset(0, 0.4),
+                          builder: (context) => Theme(
+                            data: readerTheme,
+                            child: _macBottomMenu(
+                              prefs: prefs,
+                              palette: palette,
+                              accent: accent,
+                              content: content,
+                              prev: prev,
+                              next: next,
+                              title: title,
+                              bottomPad: bottomPad,
+                              basePalette: basePalette,
+                              novel: novel,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                     // 顶部菜单栏：滑动 + 渐隐过渡，退场完成后彻底卸载子节点
+                    if (!_macSidebar)
                     Positioned(
                       key: const ValueKey('reader_top_bar'),
                       top: 0,
@@ -1676,6 +1726,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                       ),
                     ),
                     // 底部菜单栏：滑动 + 渐隐过渡，退场完成后彻底卸载（避免日常翻页时屏幕外 Slider 重建）
+                    if (!_macSidebar)
                     Positioned(
                       key: const ValueKey('reader_bottom_bar'),
                       bottom: 0,
@@ -1930,9 +1981,54 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     final extent = _sidebarExtent(prefs);
     final sidebar = extent > 0;
     final characterId = _sidebarCharacterId;
-    final character = sidebar && characterId != null ? BookCharacters.byId(widget.aid, characterId) : null;
+    final character = (sidebar || (_macSidebar && _sidebarOpen)) && characterId != null ? BookCharacters.byId(widget.aid, characterId) : null;
     final media = MediaQuery.of(context);
     final readerMedia = sidebar ? media.copyWith(size: Size(media.size.width - extent, media.size.height)) : media;
+    final Widget layout;
+    if (_macSidebar) {
+      // 红绿灯跟着菜单和侧栏走；阅读页上面盖着别的页面（设置、对话框）时也显示
+      final lights = _bar || _sidebarOpen || ModalRoute.of(context)?.isCurrent == false;
+      if (lights != _lightsShown) WidgetsBinding.instance.addPostFrameCallback((_) => mounted ? _syncTrafficLights(lights) : null);
+      layout = MouseRegion(
+        opaque: false,
+        onHover: (e) => _onMacHover(e.localPosition, media.size),
+        onExit: (_) => _scheduleHoverHide(),
+        child: Stack(children: [
+          Positioned.fill(child: readingSurface),
+          _macFloatingSidebar(
+            palette: palette,
+            accent: accent,
+            readerTheme: readerTheme,
+            novel: novel,
+            character: character,
+          ),
+        ]),
+      );
+    } else {
+      layout = Row(children: [
+        SizedBox(
+          width: extent,
+          child: !sidebar ? null : ClipRect(child: Theme(
+            data: readerTheme,
+            child: Material(
+              color: palette.bg,
+              child: SafeArea(child: Column(children: [
+                Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                  if (character != null)
+                    IconButton(tooltip: hz(context, '返回目录'), icon: const Icon(Icons.arrow_back), onPressed: () => setState(() => _sidebarCharacterId = null)),
+                  const Spacer(),
+                  IconButton(tooltip: hz(context, '收起侧栏'), icon: const Icon(Icons.chevron_right), onPressed: () => _setSidebar(false)),
+                ]),
+                Expanded(child: character == null
+                    ? _cataloguePanel(novel?.catalogue ?? const [], _sidebarScroll, _bookmarkPanel, docked: true)
+                    : _characterPanel(character, palette, accent, docked: true)),
+              ])),
+            ),
+          )),
+        ),
+        Expanded(child: MediaQuery(data: readerMedia, child: readingSurface)),
+      ]);
+    }
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: overlayStyle,
       child: PopScope(
@@ -1941,32 +2037,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
           if (didPop) _autoScroll.stop();
           if (!didPop && !_dismissSelection() && _bar) _toggleBar();
         },
-        child: Row(children: [
-          SizedBox(
-            width: extent,
-            child: !sidebar ? null : ClipRect(child: SlideTransition(
-              position: _macSidebar ? _sidebarPosition : const AlwaysStoppedAnimation(Offset.zero),
-              child: Theme(
-                data: readerTheme,
-                child: Material(
-                  color: palette.bg,
-                  child: SafeArea(child: Column(children: [
-                    Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-                      if (character != null)
-                        IconButton(tooltip: hz(context, '返回目录'), icon: const Icon(Icons.arrow_back), onPressed: () => setState(() => _sidebarCharacterId = null)),
-                      const Spacer(),
-                      IconButton(tooltip: hz(context, '收起侧栏'), icon: const Icon(Icons.chevron_right), onPressed: () => _setSidebar(false)),
-                    ]),
-                    Expanded(child: character == null
-                        ? _cataloguePanel(novel?.catalogue ?? const [], _sidebarScroll, _bookmarkPanel, docked: true)
-                        : _characterPanel(character, palette, accent, docked: true)),
-                  ])),
-                ),
-              ),
-            )),
-          ),
-          Expanded(child: MediaQuery(data: readerMedia, child: readingSurface)),
-        ]),
+        child: layout,
       ),
     );
   }
@@ -2086,20 +2157,32 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   /// 正文里的章节标题跟阅读设置的「繁体」走（不跟界面繁体）
   String _bodyTitle(String t) => ref.read(readerPrefsProvider).hant ? Hant.loaded?.convert(t) ?? t : t;
 
-  void _openCatalogueSheet(List<CatVolume> volumes, ReaderPalette palette, Color accent) async {
+  void _openCatalogueSheet(List<CatVolume> volumes, ReaderPalette palette, Color accent, {int tab = 0}) async {
     if (_allowsSidebar(ref.read(readerPrefsProvider))) {
       setState(() => _sidebarCharacterId = null);
       if (await _setSidebar(true) || !mounted) return;
     }
     final panel = ++_bookmarkPanel;
-    await showReaderCatalogueSheet(context, palette, accent, (scroll) => _cataloguePanel(volumes, scroll, panel)).whenComplete(() {
+    await showReaderCatalogueSheet(
+      context,
+      palette,
+      accent,
+      (scroll) => _cataloguePanel(volumes, scroll, panel, initialTab: tab),
+    ).whenComplete(() {
       if (panel == _bookmarkPanel) _bookmarkPanel++;
     });
   }
 
-  Widget _cataloguePanel(List<CatVolume> volumes, ScrollController scroll, int panel, {bool docked = false}) {
+  Widget _cataloguePanel(List<CatVolume> volumes, ScrollController scroll, int panel, {bool docked = false, Widget? floatingHeader, int initialTab = 0}) {
+    // Mac 悬浮侧栏点了条目就收起，回到正文
+    void closeFloating() {
+      if (floatingHeader != null && docked) _setSidebar(false);
+    }
     return ReaderCataloguePanel(
+      initialTab: initialTab,
       docked: docked,
+      floatingHeader: floatingHeader,
+      onClose: floatingHeader == null || !docked ? null : () => _setSidebar(false),
       scrollController: scroll,
       aid: widget.aid,
       bookTitle: _bookTitle ?? '',
@@ -2107,13 +2190,16 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       currentCid: _cid,
       resolveBookmarkPage: (ctx, b) => bookmarkPage(ref, ctx, b.aid, b.cid, b.chapter, b.offset, panel: panel, panelActive: () => mounted && panel == _bookmarkPanel),
       onSelectChapter: (cid) {
+        closeFloating();
         if (cid == _cid) return;
         _jump(cid);
       },
       onSelectBookmark: (b) {
+        closeFloating();
         _jump(b.cid, offset: b.offset);
       },
       onSelectHighlight: (h) {
+        closeFloating();
         _jump(h.cid, offset: h.start);
       },
       onEditHighlight: _editHighlight,
@@ -2243,8 +2329,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       context,
       initialTab: _settingsTab,
       filterPreview: _filtered,
+      popover: _macSidebar, // Mac：从右上角弹出的悬浮面板
       sidebarOpen: _sidebarOpen,
-      onToggleSidebar: _toggleSidebar,
+      onToggleSidebar: _macSidebar ? null : _toggleSidebar,
       onTabChanged: (tab) => _settingsTab = tab,
       onOpenTtsSettings: () {
         final prefs = ref.read(readerPrefsProvider);
@@ -2253,15 +2340,17 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
         final acc = readerHeadingAccent(context, prefs, pal)?.$1 ?? app.colorScheme.primary;
         _openTtsSheet(pal, acc);
       },
-      onOpenMoreSettings: () async {
-        _flushStats();
-        if (!_tts.isSpeaking) _watch.stop();
-        _syncVolumeKeys(false);
-        await context.push(Routes.settingsSection('reading'));
-        if (!mounted) return;
-        if (!_background) _watch.start();
-        _syncVolumeKeys(ref.read(readerPrefsProvider).volumeKeys);
-      },
+      onOpenMoreSettings: _openMoreSettings,
     );
+  }
+
+  Future<void> _openMoreSettings() async {
+    _flushStats();
+    if (!_tts.isSpeaking) _watch.stop();
+    _syncVolumeKeys(false);
+    await context.push(Routes.settingsSection('reading'));
+    if (!mounted) return;
+    if (!_background) _watch.start();
+    _syncVolumeKeys(ref.read(readerPrefsProvider).volumeKeys);
   }
 }
