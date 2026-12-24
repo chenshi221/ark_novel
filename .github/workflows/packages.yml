@@ -1,0 +1,154 @@
+name: Release packages
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      ANDROID_KEYSTORE_BASE64:
+        required: true
+      ANDROID_KEYSTORE_PASSWORD:
+        required: true
+      ANDROID_KEY_ALIAS:
+        required: true
+      ANDROID_KEY_PASSWORD:
+        required: true
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已发布的正式版本，例如 ark_novel-v1.13.0'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'chenshi221/ark_novel' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.target.outputs.commit }}
+      version: ${{ steps.target.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the published tag and signing configuration
+        id: target
+        env:
+          TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_READY: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' && secrets.ANDROID_KEYSTORE_PASSWORD != '' && secrets.ANDROID_KEY_ALIAS != '' && secrets.ANDROID_KEY_PASSWORD != '' && vars.ANDROID_CERT_SHA256 != '' }}
+        run: |
+          if [[ "$SIGNING_READY" != true ]]; then
+            echo "::error::请先按 CONTRIBUTING.md 配置 Android 正式签名及证书指纹"
+            exit 1
+          fi
+          python3 tool/release/target.py "$TAG" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            os: ubuntu-latest
+            args: apk --target-platform android-arm64 --dart-define=cronetHttpNoPlay=true
+          - platform: macos
+            os: macos-latest
+            args: macos
+          - platform: windows
+            os: windows-2022
+            args: windows
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      # 补发旧版本时也使用本次 main 上的打包脚本，应用源码只从已验证的提交读取。
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: tool/release
+          path: automation
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          flutter-version: '3.47.4'
+          channel: stable
+      - name: Include model license
+        if: matrix.platform == 'android'
+        run: cp automation/tool/release/Real-ESRGAN-LICENSE.txt source/android/app/src/main/assets/
+      - name: Restore locked dependencies
+        working-directory: source
+        run: flutter pub get --enforce-lockfile
+      - name: Build release from the tag
+        working-directory: source
+        run: flutter build ${{ matrix.args }} --release --no-pub --split-debug-info=build/app/outputs/symbols -t lib/next/main.dart
+      - name: Sign and verify Android APK
+        if: matrix.platform == 'android'
+        working-directory: source
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: bash ../automation/tool/release/android.sh "$VERSION"
+      - name: Create macOS disk image
+        if: matrix.platform == 'macos'
+        working-directory: source
+        run: bash ../automation/tool/release/macos.sh "$VERSION"
+      - name: Bundle Windows runner and libraries
+        if: matrix.platform == 'windows'
+        working-directory: source
+        run: python ../automation/tool/release/windows.py "$env:VERSION"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: package-${{ matrix.platform }}
+          path: source/build/packages/ArkNovel-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: package-*
+          merge-multiple: true
+          path: build/packages
+      - name: Recheck tag, hash and publish the three packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: python3 tool/release/target.py "$TAG" --publish "$EXPECTED_COMMIT"
