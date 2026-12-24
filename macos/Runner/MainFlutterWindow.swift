@@ -2,45 +2,17 @@ import Cocoa
 import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
-  private var sidebarChannel: FlutterMethodChannel?
-  private var readingMinWidth: CGFloat?
-  private var addedWidth: CGFloat = 0
-
-  private func resizeSidebar(_ open: Bool) -> CGFloat {
-    if open {
-      if addedWidth > 0 { return addedWidth }
-      guard !styleMask.contains(.fullScreen), let area = screen?.visibleFrame else { return 0 }
-      // Only use space to the left. The right edge anchors the text on screen.
-      let width = min(340, floor(frame.minX - area.minX))
-      guard width >= 220 else { return 0 }
-      let previous = frame
-      var next = previous
-      next.origin.x -= width
-      next.size.width += width
-      setFrame(next, display: true)
-      guard abs(frame.maxX - previous.maxX) < 0.5 else {
-        setFrame(previous, display: true)
-        return 0
-      }
-      addedWidth = frame.width - previous.width
-      readingMinWidth = contentMinSize.width
-      contentMinSize.width += addedWidth
-    } else if addedWidth > 0 {
-      var next = frame
-      next.origin.x += addedWidth
-      next.size.width -= addedWidth
-      if let minimum = readingMinWidth { contentMinSize.width = minimum }
-      addedWidth = 0
-      readingMinWidth = nil
-      setFrame(next, display: true)
-    }
-    return addedWidth
-  }
-
-  @objc private func restoreReadingWindow(_ notification: Notification) {
-    guard addedWidth > 0 else { return }
-    _ = resizeSidebar(false)
-    sidebarChannel?.invokeMethod("closed", arguments: nil)
+  /// 阅读时收起红绿灯，鼠标移到窗口上下边缘唤出菜单时再淡入。
+  private func setTrafficLights(_ visible: Bool) {
+    let buttons = [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton].compactMap { standardWindowButton($0) }
+    if visible { buttons.forEach { $0.isHidden = false } }
+    NSAnimationContext.runAnimationGroup({ context in
+      context.duration = 0.18
+      buttons.forEach { $0.animator().alphaValue = visible ? 1 : 0 }
+    }, completionHandler: {
+      // 动画途中又被要求显示时不再隐藏
+      if !visible { buttons.filter { $0.alphaValue == 0 }.forEach { $0.isHidden = true } }
+    })
   }
 
   override func awakeFromNib() {
@@ -55,19 +27,15 @@ class MainFlutterWindow: NSWindow {
     self.contentMinSize = NSSize(width: 480, height: 600)
     self.setFrameAutosaveName("Main") // 记住窗口大小和位置
 
-    let channel = FlutterMethodChannel(name: "ark/reader_sidebar", binaryMessenger: flutterViewController.engine.binaryMessenger)
-    sidebarChannel = channel
+    let channel = FlutterMethodChannel(name: "ark/reader_window", binaryMessenger: flutterViewController.engine.binaryMessenger)
     channel.setMethodCallHandler { [weak self] call, result in
-      guard call.method == "resize", let args = call.arguments as? [String: Bool], let open = args["open"], let self = self else {
+      guard call.method == "trafficLights", let args = call.arguments as? [String: Bool], let visible = args["visible"], let self = self else {
         result(FlutterMethodNotImplemented)
         return
       }
-      result(Double(self.resizeSidebar(open)))
+      self.setTrafficLights(visible)
+      result(nil)
     }
-    for event in [NSWindow.willEnterFullScreenNotification, NSWindow.willCloseNotification] {
-      NotificationCenter.default.addObserver(self, selector: #selector(restoreReadingWindow(_:)), name: event, object: self)
-    }
-    NotificationCenter.default.addObserver(self, selector: #selector(restoreReadingWindow(_:)), name: NSApplication.willTerminateNotification, object: nil)
 
     RegisterGeneratedPlugins(registry: flutterViewController)
 

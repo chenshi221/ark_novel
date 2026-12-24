@@ -1,10 +1,11 @@
 import 'dart:async';
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:battery_plus/battery_plus.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show ValueListenable, compute, defaultTargetPlatform, kIsWeb;
-import 'package:flutter/gestures.dart' show PointerDeviceKind, PointerPanZoomUpdateEvent, PointerScrollEvent, PointerScrollInertiaCancelEvent, PointerSignalEvent;
+import 'package:flutter/foundation.dart' show ValueListenable, compute, defaultTargetPlatform, kIsWeb, listEquals;
+import 'package:flutter/gestures.dart' show DragStartBehavior, PointerDeviceKind, PointerScrollEvent, PointerScrollInertiaCancelEvent, PointerSignalEvent;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -12,6 +13,7 @@ import 'package:go_router/go_router.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../data/wenku8/wenku8_client.dart' show Wenku8Client, runInBackground;
+import '../../data/wenku8/wenku8_exceptions.dart' show Wenku8Exception, Wenku8HttpException;
 import '../../data/wenku8/wenku8_parser.dart';
 import '../../data/wenku8/wenku8_urls.dart';
 import '../../models/cat_chapter.dart';
@@ -55,6 +57,7 @@ import '../volume_covers.dart';
 import '../volumes.dart';
 import '../widgets.dart';
 import 'auto_scroll.dart';
+import 'page_physics.dart';
 import 'paginator.dart';
 import 'reader_bg.dart';
 import 'jump_history.dart';
@@ -63,11 +66,15 @@ import 'reader_chrome.dart';
 import 'reader_gallery.dart';
 import 'reader_sheets.dart';
 import 'reader_shortcuts.dart';
+import 'reader_stats_dialog.dart';
 import 'reader_tts.dart';
 import 'volume_done.dart';
 
 part 'page/reader_data.dart';
+part 'page/reader_mac_menu.dart';
+part 'page/reader_mac_selection.dart';
 part 'page/reader_overlays.dart';
+part 'page/reader_phone_menu.dart';
 
 /// 仅记录当前窗口的需求。真正的活跃请求由 ImageStore 持有，在预取完成时自动摘除。
 class ReaderImageWindow {
@@ -170,88 +177,94 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   int _bookmarkPanel = 0;
   final _sidebarScroll = ScrollController();
   bool _sidebarOpen = false;
-  double? _windowBodyWidth;
-  double _reservedWidth = 0;
-  bool _awaitingResize = false;
+  /// Mac 侧栏浮在正文上，淡入并从左边滑进来。
   late final _sidebarSlide = AnimationController(vsync: this, duration: AppMotion.standard);
-  late final _sidebarPosition = Tween(begin: const Offset(1, 0), end: Offset.zero)
-      .chain(CurveTween(curve: AppMotion.decelerate)).animate(_sidebarSlide);
-  int _sidebarRequest = 0;
-  static const _sidebarChannel = MethodChannel('ark/reader_sidebar');
+  static const _windowChannel = MethodChannel('ark/reader_window');
   bool get _macSidebar => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+  /// 手机（含平板）：菜单也是浮在正文上的圆角块，常用按钮在底部卡片里。
+  bool get _phoneMenu => !kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
   String? _sidebarCharacterId;
 
-  bool _allowsSidebar(ReaderPrefs prefs) =>
-      prefs.wideSidebar && (MediaQuery.sizeOf(context).width >= 900 || (_macSidebar && _sidebarOpen));
+  /// Mac 的侧栏是悬浮的，不占正文宽度，窗口多窄都能开。
+  bool _allowsSidebar(ReaderPrefs prefs) => _macSidebar || (prefs.wideSidebar && MediaQuery.sizeOf(context).width >= 900);
   static const double _sidebarWidth = 340;
 
-  double _sidebarExtent(ReaderPrefs prefs) {
-    final width = MediaQuery.sizeOf(context).width;
-    if (!_macSidebar) return _allowsSidebar(prefs) && _sidebarOpen ? _sidebarWidth : 0;
-    if (_windowBodyWidth case final base?) {
-      // AppKit's method reply and Flutter's resize frame can arrive in either order.
-      // Use only the window area already delivered to this frame.
-      final growth = (width - base).clamp(0.0, _sidebarWidth);
-      if (!_awaitingResize && (growth - _reservedWidth).abs() < 0.01) {
-        _windowBodyWidth = null;
-      }
-      return growth;
-    }
-    return _reservedWidth;
-  }
+  double _sidebarExtent(ReaderPrefs prefs) => !_macSidebar && _allowsSidebar(prefs) && _sidebarOpen ? _sidebarWidth : 0;
 
   Future<bool> _setSidebar(bool open) async {
     if (open == _sidebarOpen) return true;
-    final generation = ++_sidebarRequest;
-    final currentWidth = MediaQuery.sizeOf(context).width;
-    final reduce = AppMotion.reduce(context);
-    setState(() {
-      if (_macSidebar) _windowBodyWidth ??= currentWidth - _reservedWidth;
-      _awaitingResize = _macSidebar;
-      _sidebarOpen = open;
-    });
-    if (!_macSidebar) return true;
-    if (!open && !reduce) {
-      try {
-        await _sidebarSlide.reverse().orCancel;
-      } on TickerCanceled {
-        return true;
-      }
-      if (!mounted || generation != _sidebarRequest) return true;
-    }
-    final double width;
-    try {
-      width = await _sidebarChannel.invokeMethod<double>('resize', {'open': open}) ?? 0;
-    } on PlatformException {
-      if (mounted && generation == _sidebarRequest) {
-        setState(() {
-          _awaitingResize = false;
-          _sidebarOpen = _reservedWidth > 0;
-          _sidebarSlide.value = _sidebarOpen ? 1 : 0;
-        });
-      }
-      return false;
-    }
-    if (!mounted || generation != _sidebarRequest) return true;
-    setState(() {
-      _awaitingResize = false;
-      _reservedWidth = width;
-      _sidebarOpen = width > 0;
-      if (!reduce && _sidebarOpen) {
-        _sidebarSlide.forward();
+    setState(() => _sidebarOpen = open);
+    if (_macSidebar) {
+      if (open && _bar) _hideMacMenu();
+      if (AppMotion.reduce(context)) {
+        _sidebarSlide.value = open ? 1 : 0;
       } else {
-        _sidebarSlide.value = _sidebarOpen ? 1 : 0;
+        unawaited(open ? _sidebarSlide.forward() : _sidebarSlide.reverse());
       }
-    });
-    return !open || width > 0;
+    }
+    return true;
   }
 
-  Future<void> _toggleSidebar() async {
-    final open = !_sidebarOpen;
-    final ok = await _setSidebar(open);
-    if (mounted && open && !ok && !_sidebarOpen) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('请将窗口向右移，为左侧栏留出空间；全屏时请先退出全屏')));
+  Future<void> _toggleSidebar() => _setSidebar(!_sidebarOpen);
+
+  /// Mac：红绿灯只在菜单、侧栏打开，或阅读页上面盖着别的页面时显示。
+  bool? _lightsShown;
+
+  void _syncTrafficLights(bool visible) {
+    if (!_macSidebar || _lightsShown == visible) return;
+    _lightsShown = visible;
+    _windowChannel.invokeMethod<void>('trafficLights', {'visible': visible}).catchError((_) {});
+  }
+
+  /// Mac：鼠标移到窗口上下边缘时唤出菜单，移开后自动收起（只收起这样唤出来的）。
+  bool _hoverBar = false;
+  Timer? _hoverHideTimer;
+  final _macBottomKey = GlobalKey();
+  final _macMoreController = MenuController();
+
+  void _clearSidebarCharacter() => setState(() => _sidebarCharacterId = null);
+  static const double _hoverEdge = 36;
+  static const double _macTopMenuHeight = 64;
+
+  void _onMacHover(Offset pos, Size size) {
+    if (!_bar) {
+      _hoverHideTimer?.cancel();
+      if (_sidebarOpen || (pos.dy > _hoverEdge && pos.dy < size.height - _hoverEdge)) return;
+      _autoScroll.pauseByUser();
+      setState(() {
+        _bar = true;
+        _hoverBar = true;
+      });
+      _setUi();
+      return;
     }
+    if (!_hoverBar) return;
+    final box = _macBottomKey.currentContext?.findRenderObject() as RenderBox?;
+    final bottomTop = box != null && box.hasSize ? box.localToGlobal(Offset.zero).dy - 12 : size.height - 120;
+    if (pos.dy <= _macTopMenuHeight || pos.dy >= bottomTop) {
+      _hoverHideTimer?.cancel();
+    } else {
+      _scheduleHoverHide();
+    }
+  }
+
+  void _scheduleHoverHide() {
+    if (!_hoverBar || (_hoverHideTimer?.isActive ?? false)) return;
+    _hoverHideTimer = Timer(const Duration(milliseconds: 900), () {
+      if (!mounted || !_hoverBar || !_bar) return;
+      // 菜单弹出了下拉、对话框或设置面板时先不收
+      if (_macMoreController.isOpen || ModalRoute.of(context)?.isCurrent != true) return;
+      _hideMacMenu();
+    });
+  }
+
+  void _hideMacMenu() {
+    _hoverHideTimer?.cancel();
+    setState(() {
+      _bar = false;
+      _hoverBar = false;
+    });
+    _setUi();
   }
 
   List<CatVolume>? _catalogue;
@@ -278,8 +291,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   // ---- 网络预取与取消 ----
   final _preloadCancel = CancelToken();
-  final _preloaded = <String>{};
-  final _inFlightPrefetch = <String>{};
+  List<String> _ahead = const [];
+  bool _wifiOnly = false;
+  bool _privatePrefetch = false;
+  Timer? _prefetchRetry;
   final _imageWindow = ReaderImageWindow();
   ImageStore? _imageStore;
   VolumeCoverQueue? _coverQueue;
@@ -381,20 +396,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   @override
   void initState() {
     super.initState();
-    if (_macSidebar) {
-      _sidebarChannel.setMethodCallHandler((call) async {
-        if (mounted && call.method == 'closed') {
-          setState(() {
-            _sidebarRequest++;
-            _sidebarOpen = false;
-            _windowBodyWidth = null;
-            _reservedWidth = 0;
-            _awaitingResize = false;
-            _sidebarSlide.value = 0;
-          });
-        }
-      });
-    }
     NextApp.markReaderActive(true);
     final initPrefs = ref.read(readerPrefsProvider);
     if (initPrefs.font == 2) FontStore.ensureLoaded().ignore();
@@ -534,7 +535,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     final prefs = ref.read(readerPrefsProvider);
     _useCatalogue(ref.read(readerNovelProvider(widget.aid)).value?.catalogue);
     final chapters = _chapters;
-    final next = _nextIn(chapters, _chapterIndex[_cid] ?? -1, prefs);
+    final next = _following(chapters, _chapterIndex[_cid] ?? -1, prefs).firstOrNull;
     if (next == null) return null;
     _nextChapter = next;
     _go(next.cid, keepTts: true);
@@ -576,13 +577,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   @override
   void dispose() {
-    if (_macSidebar) {
-      _sidebarChannel.setMethodCallHandler(null);
-      if (_sidebarOpen || _windowBodyWidth != null || _reservedWidth > 0) _sidebarChannel.invokeMethod<double>('resize', {'open': false}).ignore();
-    }
+    _hoverHideTimer?.cancel();
+    _syncTrafficLights(true);
     NextApp.markReaderActive(false);
     _routeAnim?.removeStatusListener(_onRouteStatus);
     _routeAnim = null;
+    _prefetchRetry?.cancel();
     if (!_preloadCancel.isCancelled) _preloadCancel.cancel('reader disposed');
     if (_imageStore case final store?) _imageWindow.update(store, const [], null, null);
     if (_compactCacheEntered) {
@@ -634,11 +634,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   /// 下一章；开了"跳过已读章节"时是后面第一个没读过的（全读过就没有下一章）
-  CatChapter? _nextIn(List<CatChapter> chapters, int index, ReaderPrefs prefs) {
-    if (index < 0) return null;
-    if (!prefs.skipRead) return index < chapters.length - 1 ? chapters[index + 1] : null;
+  Iterable<CatChapter> _following(List<CatChapter> chapters, int index, ReaderPrefs prefs) {
+    if (index < 0) return const [];
+    final rest = chapters.skip(index + 1);
+    if (!prefs.skipRead) return rest;
     final readSet = ReadState.readView(widget.aid);
-    return chapters.skip(index + 1).where((c) => !readSet.contains(c.cid)).firstOrNull;
+    return rest.where((c) => !readSet.contains(c.cid));
   }
 
   /// 记下读到了这一章：阅读历史、章节统计（每章只记一次，正文显示时也走这里）。
@@ -691,7 +692,11 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _jump(prev.cid);
     } else if (key == LogicalKeyboardKey.escape) {
       if (e is KeyDownEvent && !_dismissSelection()) {
-        _bar ? _toggleBar() : _leaveReader();
+        if (_macSidebar && _sidebarOpen) {
+          _setSidebar(false);
+        } else {
+          _bar ? _toggleBar() : _leaveReader();
+        }
       }
     } else {
       return KeyEventResult.ignored;
@@ -700,7 +705,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   final _wheelFilter = ScrollWheelTurnFilter();
-  Offset _panDelta = Offset.zero;
+  double _panDelta = 0;
   bool _panTurned = false;
 
   /// 分页模式下滚轮 / macOS 触控板双指翻页：经 [ScrollWheelTurnFilter] 去重，单次轻滑最多翻 1 页。
@@ -717,20 +722,23 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (turn < 0) _nav.prev?.call();
   }
 
-  void _onPanZoomUpdate(PointerPanZoomUpdateEvent e) {
+  void _onTrackpadVerticalDrag(DragUpdateDetails details) {
     if (_bar || _panTurned) return;
-    _panDelta += e.panDelta;
-    if (_panDelta.dx.abs() < 48 && _panDelta.dy.abs() < 56) return;
+    _panDelta += details.delta.dy;
+    if (_panDelta.abs() < 56) return;
     _panTurned = true;
     _autoScroll.pauseByUser();
-    final forward = _panDelta.dx.abs() >= _panDelta.dy.abs() ? _panDelta.dx < 0 : _panDelta.dy < 0;
-    forward ? _nav.next?.call() : _nav.prev?.call();
+    _panDelta < 0 ? _nav.next?.call() : _nav.prev?.call();
   }
 
   void _toggleBar() {
     final nextBar = !_bar;
     if (nextBar) _autoScroll.pauseByUser();
-    setState(() => _bar = nextBar);
+    _hoverHideTimer?.cancel();
+    setState(() {
+      _bar = nextBar;
+      _hoverBar = false;
+    });
     _setUi();
   }
 
@@ -800,12 +808,14 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   /// [child] 按章节 id 做 key，所以同一章里改字号、跳书签不会触发。
   Widget _chapterSwitch(ReaderPrefs prefs, Widget child) {
     if (!prefs.pageAnim || AppMotion.reduce(context)) return child;
+    final duration = prefs.mode == 0 ? AppMotion.fast : PageMotion.duration(1);
     return ClipRect(
       child: AnimatedSwitcher(
-        duration: _seamless ? Duration.zero : (prefs.mode == 0 ? AppMotion.fast : AppMotion.standard),
-        switchInCurve: AppMotion.decelerate,
-        switchOutCurve: AppMotion.exit,
-        layoutBuilder: (current, previous) => Stack(fit: StackFit.expand, children: [?previous.lastOrNull, ?current]),
+        duration: _seamless ? Duration.zero : duration,
+        reverseDuration: duration,
+        switchInCurve: PageMotion.glide,
+        switchOutCurve: const FlippedCurve(PageMotion.glide),
+        layoutBuilder: (current, previous) => Stack(fit: StackFit.expand, children: [if (!_seamless) ?previous.lastOrNull, ?current]),
         transitionBuilder: (c, a) {
           if (prefs.mode == 0) return FadeTransition(opacity: a, child: c);
           final incoming = c.key == ValueKey(_cid);
@@ -917,6 +927,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   // ---- 选字菜单与高亮备注 ----
+  void _refreshAnnotations() {
+    if (mounted) setState(() {});
+  }
+
   bool get _hasSelection => (_selected ?? '').isNotEmpty;
 
   bool _dismissSelection() {
@@ -933,15 +947,15 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   /// 选中的文字变成正则：空白（含缩进、换行）都换成 `\s*`，这样跨段选中也能匹配原文。
-  static String _patternOf(String selected) => selected.split(_wsRe).where((e) => e.isNotEmpty).map(RegExp.escape).join(r'\s*');
+  static String _patternOf(String selected) => ReplaceRule.selectionPattern(selected);
 
   /// 只保留我们需要的几项，不带系统自带的全选、分享、搜索、翻译。
-  Widget _selectionMenu(BuildContext context, SelectableRegionState state) => _ReaderSelectionMenu(
+  Widget _selectionMenu(BuildContext context, SelectableRegionState state, ReaderPalette palette, TextStyle style) => _ReaderSelectionMenu(
     onVisibility: (visible) {
       if (!mounted || (!visible && !identical(_menuRegion, state))) return;
       setState(() => _menuRegion = visible ? state : null);
     },
-    child: AdaptiveTextSelectionToolbar.buttonItems(
+    child: _macSidebar ? _macSelectionMenu(state, palette, style) : AdaptiveTextSelectionToolbar.buttonItems(
       anchors: state.contextMenuAnchors,
       buttonItems: [
         ContextMenuButtonItem(
@@ -990,6 +1004,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (text.isEmpty) return;
     final matchRange = _locateSelectionRange(text, selected, _offset);
     if (matchRange == null) return;
+    await _saveExcerpt(text, matchRange);
+  }
+
+  Future<void> _saveExcerpt(String text, (int, int) matchRange, {bool quick = false}) async {
     final entry = await HighlightStore.add(
       aid: widget.aid,
       cid: _cid,
@@ -998,7 +1016,16 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       end: matchRange.$2,
       quote: text.substring(matchRange.$1, matchRange.$2).trim(),
     );
-    if (mounted) await _editHighlight(entry);
+    if (!mounted) return;
+    if (!quick) return _editHighlight(entry);
+    _refreshAnnotations();
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: const Text('已保存划线摘录'),
+        duration: const Duration(seconds: 2),
+        action: SnackBarAction(label: '编辑', onPressed: () { if (mounted) _editHighlight(entry); }),
+      ));
   }
 
   /// 在章节正文里定位选中文本对应的 `[start, end)`，优先就近匹配当前偏移附近，支持跨段空白归一化。
@@ -1036,7 +1063,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
         ),
       );
     }
-    if (mounted) setState(() {});
+    _refreshAnnotations();
   }
 
   /// 高亮选中的文字：同一本书里相同的文字只有一条高亮规则，所有出现的地方共用一份备注。随后直接打开备注框。
@@ -1095,7 +1122,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   // 正文里鼠标拖动是选字，不滚动不翻页（翻页用滚轮、键盘、点两侧）
-  Widget _selectable(Widget child) => ScrollConfiguration(
+  Widget _selectable(Widget child, ReaderPalette palette, TextStyle style) => ScrollConfiguration(
     behavior: ScrollConfiguration.of(context).copyWith(dragDevices: ScrollConfiguration.of(context).dragDevices.difference({PointerDeviceKind.mouse})),
     child: Builder(builder: (context) {
       final key = GlobalObjectKey<SelectionAreaState>(context);
@@ -1111,7 +1138,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
           _selectedRegion = _hasSelection ? region : null;
           if (wasSelected != _hasSelection) setState(() {});
         },
-        contextMenuBuilder: _selectionMenu,
+        contextMenuBuilder: (context, state) => _selectionMenu(context, state, palette, style),
         child: child,
       );
     }),
@@ -1191,7 +1218,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     final chapters = _chapters;
     final index = _chapterIndex[_cid] ?? -1;
     final prev = index > 0 ? chapters[index - 1] : null;
-    final next = _nextIn(chapters, index, prefs);
+    final following = _following(chapters, index, prefs);
+    final next = following.firstOrNull;
     _nextChapter = next;
     final content = ref.watch(chapterProvider((widget.aid, _cid)));
     // 插图章：一加载好就把整章的图排进下载队列，翻页时不用一张一张现取（网页预览不走图片缓存）
@@ -1239,17 +1267,30 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       systemNavigationBarIconBrightness: isDarkBg ? Brightness.light : Brightness.dark,
     );
 
-    // 章节一加载好就预加载后面几章（后台低优队列，跳过已在途/已缓存网络拉取）
-    if (index >= 0 && content.hasValue) {
-      for (final ahead in chapters.skip(index + 1).take(prefs.prefetch)) {
-        if (_preloaded.add(ahead.cid)) {
-          Future.microtask(() => _prefetchAhead(ahead.cid, prefs.prefetchWifi));
-        }
+    // 只保留当前阅读位置的预取窗口。原来排在第二位的章成为下一章时，也要准备好正文。
+    final count = incognito ? math.min(1, prefs.prefetch) : prefs.prefetch;
+    final ahead = content.hasValue ? following.take(count).map((c) => c.cid).toList() : const <String>[];
+    if (!listEquals(_ahead, ahead) || _wifiOnly != prefs.prefetchWifi || _privatePrefetch != incognito) {
+      _prefetchRetry?.cancel();
+      _ahead = ahead;
+      _wifiOnly = prefs.prefetchWifi;
+      _privatePrefetch = incognito;
+      for (final cid in ahead) {
+        Future.microtask(() => _prefetchAhead(cid, ahead));
       }
-      if (prefs.prefetch > 0 && prefs.prefetchBook && !_bookQueued && !isWebPreview) {
-        _bookQueued = true;
-        Future.microtask(() => _cacheBook(chapters, index));
-      }
+    }
+    // 在阅读页持有已准备好的下一章，和分页组件、侧栏与菜单的生命周期解耦。
+    // 切章时直接复用这一份数据，即使已经超过普通章节的 90 秒保活期。
+    Chapter? preparedNext;
+    if (next != null) {
+      final provider = chapterProvider((widget.aid, next.cid));
+      if (ChapterCache.has(widget.aid, next.cid) || ref.exists(provider)) preparedNext = ref.watch(provider).value;
+    }
+    // 可直接翻入下一章后再让全本任务排队，避免慢请求挡住眼前的阅读。
+    final ready = next == null || preparedNext != null;
+    if (ready && index >= 0 && content.hasValue && prefs.prefetch > 0 && prefs.prefetchBook && !_bookQueued && !incognito && !isWebPreview) {
+      _bookQueued = true;
+      Future.microtask(() => _cacheBook(chapters, index));
     }
 
     final title = index >= 0 ? chapters[index].title : '';
@@ -1298,20 +1339,23 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     );
 
     ref.listen(readerPrefsProvider.select((p) => p.wideSidebar), (_, enabled) {
-      if (!enabled && _sidebarOpen) unawaited(_setSidebar(false));
+      if (!enabled && _sidebarOpen && !_macSidebar) unawaited(_setSidebar(false));
     });
-    final readingSurface = Focus(
+    // 与正文的横向手势竞争，由 Flutter 锁定主方向。同一次双指滑动不能既拖动纸面又触发按键式翻页。
+    final readingSurface = GestureDetector(
+      supportedDevices: const {PointerDeviceKind.trackpad},
+      excludeFromSemantics: true,
+      dragStartBehavior: DragStartBehavior.down,
+      onVerticalDragStart: prefs.mode == 0 ? null : (_) {
+        _panDelta = 0;
+        _panTurned = false;
+      },
+      onVerticalDragUpdate: prefs.mode == 0 ? null : _onTrackpadVerticalDrag,
+      child: Focus(
           autofocus: true,
           onKeyEvent: (_, e) => _onKey(e, prev, next, prefs.mode),
           child: Listener(
             onPointerSignal: prefs.mode == 0 ? null : _onWheel,
-            onPointerPanZoomStart: prefs.mode == 0
-                ? null
-                : (_) {
-                    _panDelta = Offset.zero;
-                    _panTurned = false;
-                  },
-            onPointerPanZoomUpdate: prefs.mode == 0 ? null : _onPanZoomUpdate,
             child: Scaffold(
               resizeToAvoidBottomInset: false, // 键盘盖在上面，不把正文压矮（压矮会重新分页、跳页）
               backgroundColor: palette.bg,
@@ -1328,6 +1372,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                       KeyedSubtree(
                         key: ValueKey(_cid),
                         child: content.when(
+                          skipLoadingOnReload: true,
                           loading: () => _loadingState(palette, title),
                           error: (e, _) => Theme(
                             data: readerTheme,
@@ -1363,13 +1408,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                             }
                             InlineSpan spanOf(int from, int to) => spanOfHighlight(from, to, _tts.highlight.value);
                             final key = ValueKey((_cid, _epoch, prefs.mode));
-                            void onMark(Mark m) => _onMarkTap(m, palette, accent);
+                            void onMark(Mark m) => _onMarkTap(m, palette, accent, c, style);
                             // 相邻章节：有缓存、或者预加载已经取了才接上，不为这个多联网（预加载关了、不在 Wi-Fi 时就还是原来的换章动画）
                             ChapterPeek? peek(CatChapter? ch) {
                               if (ch == null) return null;
                               final p = chapterProvider((widget.aid, ch.cid));
                               if (!ChapterCache.has(widget.aid, ch.cid) && !ref.exists(p)) return null;
-                              final v = ref.watch(p).value;
+                              final v = ch == next ? preparedNext : ref.watch(p).value;
                               if (v == null) return null;
                               final peekHighlights = placeHighlights(v.text, HighlightStore.forChapter(widget.aid, ch.cid));
                               return ChapterPeek(
@@ -1407,7 +1452,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                     // 全书最后一章滑到底再往后：这卷刚读完就庆祝一下
                                     onNext: next == null ? (_justFinished() == null ? null : () => _celebrate(_justFinished()!, hasNext: false)) : () => _go(next.cid),
                                     nextLabel: next == null ? '读完了' : '下一章',
-                                    wrap: _selectable,
+                                    wrap: (child) => _selectable(child, palette, style),
                                     onTapZone: _toggleBar,
                                     menuOpen: () => _bar,
                                     tapZone: prefs.tapZone,
@@ -1472,7 +1517,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                     onPrev: prev == null ? null : () => _go(prev.cid, offset: kToEnd),
                                     // 全书最后一章再往后翻：这卷刚读完就庆祝一下
                                     onNext: next == null ? (_justFinished() == null ? null : () => _celebrate(_justFinished()!, hasNext: false)) : () => _go(next.cid),
-                                    wrap: _selectable,
+                                    wrap: (child) => _selectable(child, palette, style),
                                     onTapZone: _toggleBar,
                                     menuOpen: () => _bar,
                                     tapZone: prefs.tapZone,
@@ -1600,7 +1645,62 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                         ),
                       ),
                     ),
+                    // Mac 和手机：浮在正文上的圆角胶囊菜单，代替下面的上下实心栏
+                    if (_macSidebar || _phoneMenu) ...[
+                      Positioned(
+                        key: const ValueKey('reader_mac_top'),
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        child: _ReaderSlideBar(
+                          visible: _bar,
+                          hiddenOffset: const Offset(0, -0.6),
+                          builder: (context) => Theme(
+                            data: readerTheme,
+                            child: _phoneMenu
+                                ? _phoneTopMenu(prefs: prefs, palette: palette, accent: accent, novel: novel, content: content, title: title, incognito: incognito)
+                                : _macTopMenu(
+                              prefs: prefs,
+                              palette: palette,
+                              basePalette: basePalette,
+                              accent: accent,
+                              novel: novel,
+                              content: content,
+                              title: title,
+                              incognito: incognito,
+                            ),
+                          ),
+                        ),
+                      ),
+                      Positioned(
+                        key: const ValueKey('reader_mac_bottom'),
+                        bottom: 0,
+                        left: 0,
+                        right: 0,
+                        child: _ReaderSlideBar(
+                          visible: _bar,
+                          hiddenOffset: const Offset(0, 0.4),
+                          builder: (context) => Theme(
+                            data: readerTheme,
+                            child: _macBottomMenu(
+                              prefs: prefs,
+                              palette: palette,
+                              accent: accent,
+                              content: content,
+                              prev: prev,
+                              next: next,
+                              title: title,
+                              bottomPad: bottomPad,
+                              phone: _phoneMenu,
+                              basePalette: basePalette,
+                              novel: novel,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                     // 顶部菜单栏：滑动 + 渐隐过渡，退场完成后彻底卸载子节点
+                    if (!_macSidebar && !_phoneMenu)
                     Positioned(
                       key: const ValueKey('reader_top_bar'),
                       top: 0,
@@ -1676,6 +1776,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                       ),
                     ),
                     // 底部菜单栏：滑动 + 渐隐过渡，退场完成后彻底卸载（避免日常翻页时屏幕外 Slider 重建）
+                    if (!_macSidebar && !_phoneMenu)
                     Positioned(
                       key: const ValueKey('reader_bottom_bar'),
                       bottom: 0,
@@ -1926,13 +2027,59 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
               ),
             ),
           ),
-        );
+        ),
+    );
     final extent = _sidebarExtent(prefs);
     final sidebar = extent > 0;
     final characterId = _sidebarCharacterId;
-    final character = sidebar && characterId != null ? BookCharacters.byId(widget.aid, characterId) : null;
+    final character = (sidebar || (_macSidebar && _sidebarOpen)) && characterId != null ? BookCharacters.byId(widget.aid, characterId) : null;
     final media = MediaQuery.of(context);
     final readerMedia = sidebar ? media.copyWith(size: Size(media.size.width - extent, media.size.height)) : media;
+    final Widget layout;
+    if (_macSidebar) {
+      // 红绿灯跟着菜单和侧栏走；阅读页上面盖着别的页面（设置、对话框）时也显示
+      final lights = _bar || _sidebarOpen || ModalRoute.of(context)?.isCurrent == false;
+      if (lights != _lightsShown) WidgetsBinding.instance.addPostFrameCallback((_) => mounted ? _syncTrafficLights(lights) : null);
+      layout = MouseRegion(
+        opaque: false,
+        onHover: (e) => _onMacHover(e.localPosition, media.size),
+        onExit: (_) => _scheduleHoverHide(),
+        child: Stack(children: [
+          Positioned.fill(child: readingSurface),
+          _macFloatingSidebar(
+            palette: palette,
+            accent: accent,
+            readerTheme: readerTheme,
+            novel: novel,
+            character: character,
+          ),
+        ]),
+      );
+    } else {
+      layout = Row(children: [
+        SizedBox(
+          width: extent,
+          child: !sidebar ? null : ClipRect(child: Theme(
+            data: readerTheme,
+            child: Material(
+              color: palette.bg,
+              child: SafeArea(child: Column(children: [
+                Row(mainAxisAlignment: MainAxisAlignment.end, children: [
+                  if (character != null)
+                    IconButton(tooltip: hz(context, '返回目录'), icon: const Icon(Icons.arrow_back), onPressed: () => setState(() => _sidebarCharacterId = null)),
+                  const Spacer(),
+                  IconButton(tooltip: hz(context, '收起侧栏'), icon: const Icon(Icons.chevron_right), onPressed: () => _setSidebar(false)),
+                ]),
+                Expanded(child: character == null
+                    ? _cataloguePanel(novel?.catalogue ?? const [], _sidebarScroll, _bookmarkPanel, docked: true)
+                    : _characterPanel(character, palette, accent, docked: true)),
+              ])),
+            ),
+          )),
+        ),
+        Expanded(child: MediaQuery(data: readerMedia, child: readingSurface)),
+      ]);
+    }
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: overlayStyle,
       child: PopScope(
@@ -1941,32 +2088,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
           if (didPop) _autoScroll.stop();
           if (!didPop && !_dismissSelection() && _bar) _toggleBar();
         },
-        child: Row(children: [
-          SizedBox(
-            width: extent,
-            child: !sidebar ? null : ClipRect(child: SlideTransition(
-              position: _macSidebar ? _sidebarPosition : const AlwaysStoppedAnimation(Offset.zero),
-              child: Theme(
-                data: readerTheme,
-                child: Material(
-                  color: palette.bg,
-                  child: SafeArea(child: Column(children: [
-                    Row(mainAxisAlignment: MainAxisAlignment.end, children: [
-                      if (character != null)
-                        IconButton(tooltip: hz(context, '返回目录'), icon: const Icon(Icons.arrow_back), onPressed: () => setState(() => _sidebarCharacterId = null)),
-                      const Spacer(),
-                      IconButton(tooltip: hz(context, '收起侧栏'), icon: const Icon(Icons.chevron_right), onPressed: () => _setSidebar(false)),
-                    ]),
-                    Expanded(child: character == null
-                        ? _cataloguePanel(novel?.catalogue ?? const [], _sidebarScroll, _bookmarkPanel, docked: true)
-                        : _characterPanel(character, palette, accent, docked: true)),
-                  ])),
-                ),
-              ),
-            )),
-          ),
-          Expanded(child: MediaQuery(data: readerMedia, child: readingSurface)),
-        ]),
+        child: layout,
       ),
     );
   }
@@ -1990,55 +2112,69 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     return ColorFiltered(colorFilter: ColorFilter.matrix(matrix), child: child);
   }
 
-  /// 预加载后续单章：走后台低优队列，跳过已在途请求，退出阅读器自动取消。
-  /// 全程关闭 Cloudflare 过盾弹窗（含无痕模式预热下一章），避免后台预取突然弹盾。
-  Future<void> _prefetchAhead(String cid, bool wifiOnly) async {
-    if (!mounted || _preloadCancel.isCancelled) return;
-    if (wifiOnly && !await onWifi()) {
-      _preloaded.remove(cid);
-      return;
-    }
-    if (!mounted || _preloadCancel.isCancelled) return;
-    if (!_inFlightPrefetch.add(cid)) return;
+  /// 只有当前窗口中紧邻的下一章会在短暂失败后重试一次。切章、改设置或退出使旧任务失效。
+  Future<void> _prefetchAhead(String cid, List<String> window, {bool retry = true}) async {
+    if (!mounted || window != _ahead || ChapterCache.has(widget.aid, cid)) return;
+    if (_wifiOnly && !await onWifi()) return;
+    if (!mounted || window != _ahead) return;
     try {
-      if (Incognito.on) {
-        if (cid == _nextChapter?.cid) {
-          await runInBackground(() => prefetchChapterSilent(ref, widget.aid, cid));
-          if (mounted && !_preloadCancel.isCancelled) setState(() {});
+      await _downloadChapter(cid);
+    } catch (e) {
+      if (!retry || !mounted || _ahead.firstOrNull != cid || needsHumanVerification(e) || accessDenied(e)) return;
+      if (e is Wenku8Exception && (e is! Wenku8HttpException || e.status < 500)) return;
+      if (e is DioException && CancelToken.isCancel(e)) return;
+      _prefetchRetry?.cancel();
+      final current = _ahead;
+      _prefetchRetry = Timer(const Duration(seconds: 2), () => _prefetchAhead(cid, current, retry: false));
+    }
+  }
+
+  /// 下载原文时不弹验证框。只在拿到有效正文后才预热下一章，避免后台失败污染前台的加载状态。
+  Future<void> _downloadChapter(String cid) async {
+    final key = (widget.aid, cid);
+    final downloads = ref.read(_chapterDownloads);
+    final provider = chapterProvider(key);
+    if (ChapterCache.has(widget.aid, cid) || (ref.exists(provider) && !ref.read(provider).hasError)) return;
+    // 原文可能已经下载、正在写盘。这时第二顺位变成了下一章，直接用在途结果排版。
+    final pending = downloads[key];
+    if (pending != null && cid != _nextChapter?.cid) return;
+    final private = Incognito.on;
+    final ticket = ChapterCache.ticket(widget.aid, cid);
+    final download = downloads[key] ??= runInBackground(
+      () => _fetchChapterRaw(
+        ref.read(wenku8ClientProvider),
+        ref.read(wenku8UrlsProvider),
+        ref.read(unlockServiceProvider),
+        (cancel) => ref.read(apiProvider).catalogue(widget.aid, cancelToken: cancel),
+        widget.aid,
+        cid,
+        cancelToken: _preloadCancel,
+        // 即将翻入的正文沿用正常阅读的取页方式，但不触发前台验证提示。
+        // 无痕、远处的预取和批量缓存只走静默请求。
+        allowChallengeFallback: !private && cid == _nextChapter?.cid,
+      ),
+    );
+    try {
+      final raw = await download;
+      if (!mounted || _preloadCancel.isCancelled || isLockedContent(raw) || (Wenku8Parser.isCopyrightLockedText(raw.text) && raw.images.isEmpty)) return;
+      if (cid == _nextChapter?.cid && downloads[key] == download && (!ref.exists(provider) || ref.read(provider).hasError)) {
+        if (ref.exists(provider)) ref.invalidate(provider);
+        // 订阅到转换、替换规则和高亮处理完成，避免 autoDispose 在异步处理中释放章节。
+        final sub = ref.listenManual(provider.future, (_, _) {});
+        try {
+          await sub.read();
+        } finally {
+          sub.close();
         }
-        return;
+        if (mounted) setState(() {});
       }
-      if (!ChapterCache.has(widget.aid, cid)) {
-        final ticket = ChapterCache.ticket(widget.aid, cid);
-        final raw = await runInBackground(
-          () => _fetchChapterRaw(
-            ref.read(wenku8ClientProvider),
-            ref.read(wenku8UrlsProvider),
-            ref.read(unlockServiceProvider),
-            (c) => ref.read(apiProvider).catalogue(widget.aid, cancelToken: c),
-            widget.aid,
-            cid,
-            cancelToken: _preloadCancel,
-            allowChallengeFallback: false,
-          ),
-        );
-        if (!mounted || _preloadCancel.isCancelled || Incognito.on) return;
-        if (!Wenku8Parser.isCopyrightLockedText(raw.text) || raw.images.isNotEmpty) {
-          try {
-            await ChapterCache.put(widget.aid, cid, raw, ticket: ticket);
-          } catch (_) {}
-        }
+      if (pending == null && mounted && !private && !Incognito.on) {
+        await ChapterCache.put(widget.aid, cid, raw, ticket: ticket);
       }
-      if (!mounted || _preloadCancel.isCancelled) return;
-      // 仅紧邻的下一章需要预热进内存 chapterProvider 以便无缝翻章秒接；更远章节落盘即可，且不提前下载未来章插图集
-      if (cid == _nextChapter?.cid) {
-        await runInBackground(() => prefetchChapterSilent(ref, widget.aid, cid));
-        if (mounted && !_preloadCancel.isCancelled) setState(() {});
-      }
-    } catch (_) {
-      // 真翻到这章时会再报错
+    } on ChapterLockedException {
+      // 取不到的受限章节留到前台打开时处理。
     } finally {
-      _inFlightPrefetch.remove(cid);
+      if (pending == null) unawaited(downloads.remove(key));
     }
   }
 
@@ -2047,7 +2183,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   Future<void> _cacheBook(List<CatChapter> chapters, int index) async {
     for (final c in [...chapters.skip(index + 1), ...chapters.take(index)]) {
       if (!mounted || _preloadCancel.isCancelled || Incognito.on) return;
-      if (ChapterCache.has(widget.aid, c.cid) || _inFlightPrefetch.contains(c.cid)) continue;
+      if (ChapterCache.has(widget.aid, c.cid) || _ahead.contains(c.cid)) continue;
       final prefs = ref.read(readerPrefsProvider);
       if (prefs.prefetch <= 0 || !prefs.prefetchBook) {
         _bookQueued = false; // 开关关掉了：重新打开时 build 会再排一次（已缓存的章直接跳过）
@@ -2055,30 +2191,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       }
       if (prefs.prefetchWifi && !await onWifi()) return; // 不在 Wi-Fi：下次打开阅读器再说
       if (!mounted || _preloadCancel.isCancelled) return;
-      if (!_inFlightPrefetch.add(c.cid)) continue;
-      final ticket = ChapterCache.ticket(widget.aid, c.cid);
       try {
-        final raw = await runInBackground(
-          () => _fetchChapterRaw(
-            ref.read(wenku8ClientProvider),
-            ref.read(wenku8UrlsProvider),
-            ref.read(unlockServiceProvider),
-            (cancel) => ref.read(apiProvider).catalogue(widget.aid, cancelToken: cancel),
-            widget.aid,
-            c.cid,
-            cancelToken: _preloadCancel,
-            allowChallengeFallback: false,
-          ),
-        );
-        if (!mounted || _preloadCancel.isCancelled || Incognito.on) return;
-        if (Wenku8Parser.isCopyrightLockedText(raw.text) && raw.images.isEmpty) continue;
-        await ChapterCache.put(widget.aid, c.cid, raw, ticket: ticket);
-      } on ChapterLockedException {
-        continue; // 受限书取不到的章（插图），跳过
+        await _downloadChapter(c.cid);
       } catch (_) {
         return; // 断网、取消或被限流：不重试，下次打开再说
-      } finally {
-        _inFlightPrefetch.remove(c.cid);
       }
     }
   }
@@ -2086,20 +2202,33 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   /// 正文里的章节标题跟阅读设置的「繁体」走（不跟界面繁体）
   String _bodyTitle(String t) => ref.read(readerPrefsProvider).hant ? Hant.loaded?.convert(t) ?? t : t;
 
-  void _openCatalogueSheet(List<CatVolume> volumes, ReaderPalette palette, Color accent) async {
+  void _openCatalogueSheet(List<CatVolume> volumes, ReaderPalette palette, Color accent, {int tab = 0}) async {
     if (_allowsSidebar(ref.read(readerPrefsProvider))) {
       setState(() => _sidebarCharacterId = null);
       if (await _setSidebar(true) || !mounted) return;
     }
     final panel = ++_bookmarkPanel;
-    await showReaderCatalogueSheet(context, palette, accent, (scroll) => _cataloguePanel(volumes, scroll, panel)).whenComplete(() {
+    final novel = ref.read(readerNovelProvider(widget.aid)).value;
+    await showReaderCatalogueSheet(
+      context,
+      palette,
+      accent,
+      (scroll) => _cataloguePanel(volumes, scroll, panel, floatingHeader: _phoneMenu ? _macBookCard(palette, novel) : null, initialTab: tab),
+    ).whenComplete(() {
       if (panel == _bookmarkPanel) _bookmarkPanel++;
     });
   }
 
-  Widget _cataloguePanel(List<CatVolume> volumes, ScrollController scroll, int panel, {bool docked = false}) {
+  Widget _cataloguePanel(List<CatVolume> volumes, ScrollController scroll, int panel, {bool docked = false, Widget? floatingHeader, int initialTab = 0}) {
+    // Mac 悬浮侧栏点了条目就收起，回到正文
+    void closeFloating() {
+      if (floatingHeader != null && docked) _setSidebar(false);
+    }
     return ReaderCataloguePanel(
+      initialTab: initialTab,
       docked: docked,
+      floatingHeader: floatingHeader,
+      onClose: floatingHeader == null || !docked ? null : () => _setSidebar(false),
       scrollController: scroll,
       aid: widget.aid,
       bookTitle: _bookTitle ?? '',
@@ -2107,13 +2236,16 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       currentCid: _cid,
       resolveBookmarkPage: (ctx, b) => bookmarkPage(ref, ctx, b.aid, b.cid, b.chapter, b.offset, panel: panel, panelActive: () => mounted && panel == _bookmarkPanel),
       onSelectChapter: (cid) {
+        closeFloating();
         if (cid == _cid) return;
         _jump(cid);
       },
       onSelectBookmark: (b) {
+        closeFloating();
         _jump(b.cid, offset: b.offset);
       },
       onSelectHighlight: (h) {
+        closeFloating();
         _jump(h.cid, offset: h.start);
       },
       onEditHighlight: _editHighlight,
@@ -2129,9 +2261,14 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   /// 点击正文高亮词：若绑定了人物词典词条优先弹出「角色浮窗底栏」，否则走原备注编辑逻辑。
-  void _onMarkTap(Mark m, ReaderPalette palette, Color accent) async {
+  void _onMarkTap(Mark m, ReaderPalette palette, Color accent, Chapter chapter, TextStyle style) async {
     final char = BookCharacters.byRuleId(widget.aid, m.rule.id);
     if (char == null) {
+      if (_macSidebar && m.rule.aid == widget.aid) {
+        final ink = chapter.ink.where((r) => r.start <= m.start && r.end >= m.end).firstOrNull;
+        await _customMark(m.rule, chapter.text.substring(m.start, m.end), palette, style, ink == null ? null : Color(ink.rule.color));
+        return;
+      }
       await _editNote(m.rule);
       return;
     }
@@ -2243,8 +2380,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       context,
       initialTab: _settingsTab,
       filterPreview: _filtered,
+      popover: _macSidebar, // Mac：从右上角弹出的悬浮面板
       sidebarOpen: _sidebarOpen,
-      onToggleSidebar: _toggleSidebar,
+      onToggleSidebar: _macSidebar ? null : _toggleSidebar,
       onTabChanged: (tab) => _settingsTab = tab,
       onOpenTtsSettings: () {
         final prefs = ref.read(readerPrefsProvider);
@@ -2253,15 +2391,17 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
         final acc = readerHeadingAccent(context, prefs, pal)?.$1 ?? app.colorScheme.primary;
         _openTtsSheet(pal, acc);
       },
-      onOpenMoreSettings: () async {
-        _flushStats();
-        if (!_tts.isSpeaking) _watch.stop();
-        _syncVolumeKeys(false);
-        await context.push(Routes.settingsSection('reading'));
-        if (!mounted) return;
-        if (!_background) _watch.start();
-        _syncVolumeKeys(ref.read(readerPrefsProvider).volumeKeys);
-      },
+      onOpenMoreSettings: _openMoreSettings,
     );
+  }
+
+  Future<void> _openMoreSettings() async {
+    _flushStats();
+    if (!_tts.isSpeaking) _watch.stop();
+    _syncVolumeKeys(false);
+    await context.push(Routes.settingsSection('reading'));
+    if (!mounted) return;
+    if (!_background) _watch.start();
+    _syncVolumeKeys(ref.read(readerPrefsProvider).volumeKeys);
   }
 }

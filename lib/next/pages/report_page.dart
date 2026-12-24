@@ -351,7 +351,6 @@ class _Tile extends StatelessWidget {
   );
 }
 
-/// 实体书样式的封面：左边书脊高光、表面光泽、底下深一点的投影。
 class _Book extends StatelessWidget {
   const _Book({required this.url, required this.width});
 
@@ -359,34 +358,13 @@ class _Book extends StatelessWidget {
   final double width;
 
   @override
-  Widget build(BuildContext context) => Container(
+  Widget build(BuildContext context) => SizedBox(
     width: width,
     height: width * 4 / 3,
-    decoration: BoxDecoration(
-      borderRadius: BorderRadius.circular(6),
-      boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.45), blurRadius: 30, offset: const Offset(0, 16))],
-    ),
-    child: ClipRRect(
-      borderRadius: BorderRadius.circular(6),
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          ColoredBox(color: Colors.white.withValues(alpha: 0.15)),
-          NetImage(url, error: const Icon(Icons.menu_book_outlined, color: Colors.white54)),
-          Positioned(
-            left: 0,
-            top: 0,
-            bottom: 0,
-            width: width * 0.07,
-            child: DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(colors: [Colors.white.withValues(alpha: 0.30), Colors.white.withValues(alpha: 0)]))),
-          ),
-          Positioned(left: width * 0.04, top: 0, bottom: 0, width: 1.2, child: ColoredBox(color: Colors.black.withValues(alpha: 0.18))),
-          DecoratedBox(
-            decoration: BoxDecoration(
-              gradient: LinearGradient(begin: Alignment.topLeft, end: Alignment.bottomRight, colors: [Colors.white.withValues(alpha: 0.14), Colors.transparent, Colors.black.withValues(alpha: 0.10)]),
-            ),
-          ),
-        ],
+    child: BookCoverFrame(
+      child: ColoredBox(
+        color: Colors.white.withValues(alpha: 0.15),
+        child: NetImage(url, error: const Icon(Icons.menu_book_outlined, color: Colors.white54)),
       ),
     ),
   );

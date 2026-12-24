@@ -1,5 +1,26 @@
 import 'package:flutter/widgets.dart';
 
+import '../motion.dart';
+
+/// 点击/按键翻动有起步和减速，拖动松手则从已有速度接着走。
+abstract final class PageMotion {
+  static const glide = Cubic(0.24, 0.08, 0.24, 1);
+  static const turn = Cubic(0.29, 0.06, 0.55, 1);
+
+  static Duration duration(double distance, {bool curl = false, double speed = 0}) {
+    final base = curl ? 410 : 275;
+    final ms = base * (0.3 + 0.7 * distance.clamp(0.0, 1.0)) / (1 + speed.abs() * 0.14);
+    return Duration(milliseconds: ms.round().clamp(90, base));
+  }
+
+  // 三次曲线在起点的斜率为 y1 / x1。限制首段斜率，快速甩动也不会越过终点。
+  static Curve release(double distance, double speed, Duration duration, {bool curl = false}) {
+    final slope = speed * duration.inMilliseconds / 1000 / distance;
+    if (curl) return Cubic(0.3, (0.3 * slope).clamp(0.0, 0.94), 0.54, 1);
+    return Cubic(0.28, (0.28 * slope).clamp(0.06, 0.88), 0.32, 1);
+  }
+}
+
 /// 左右滑动翻页的手感：手指拖过一小段（[commitDistance]）松手就翻到下一页，只碰了一下就弹回原页；
 /// 甩一下（速度够快）按甩的方向翻。
 ///
@@ -49,6 +70,9 @@ class SwipePagePhysics extends ScrollPhysics {
     final target = (page * viewport).clamp(position.minScrollExtent, position.maxScrollExtent);
     final tolerance = toleranceFor(position);
     if ((target - position.pixels).abs() < tolerance.distance) return null;
-    return ScrollSpringSimulation(spring, position.pixels, target, velocity, tolerance: tolerance);
+    // 临界阻尼。限制靠近落点时的初速，避免快甩越过目标又弹回。
+    final spring = AppMotion.smoothSpring;
+    final maxSpeed = (target - position.pixels).abs() * spring.damping / (2 * spring.mass);
+    return ScrollSpringSimulation(spring, position.pixels, target, velocity.clamp(-maxSpeed, maxSpeed), tolerance: tolerance);
   }
 }

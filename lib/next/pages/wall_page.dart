@@ -226,7 +226,7 @@ class _VolumeTile extends ConsumerWidget {
       scale: 0.968,
       hoverScale: isDesktop ? 1.015 : 1.0,
       child: InkWell(
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BookCoverFrame.radius,
         onTap: () => context.push(Routes.report(aid, vol: index)),
         child: Stack(
           fit: StackFit.expand,
@@ -234,7 +234,7 @@ class _VolumeTile extends ConsumerWidget {
             CoverImage(cover, thumbnail: true, decodeSize: decodeSize),
             DecoratedBox(
               decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(10),
+                borderRadius: BookCoverFrame.radius,
                 gradient: const LinearGradient(begin: Alignment(0, 0.1), end: Alignment.bottomCenter, colors: [Colors.transparent, Colors.black87]),
               ),
             ),

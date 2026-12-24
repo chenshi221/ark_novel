@@ -331,6 +331,29 @@ void main() {
     expect(splitParagraphRanges(text, 0, text.length), [(0, 3), (4, 7), (8, 11)]);
   });
 
+  test('人物高亮和局部变色独立匹配，保留原始字色、底色和备注，顺序不影响结果', () {
+    const ink = ReplaceRule(pattern: '八奈见', replacement: '', kind: RuleKind.color, color: 0xFF59ADFA, id: 'ink', aid: 'book');
+    const person = ReplaceRule(pattern: '八奈见杏菜|杏菜', replacement: '', kind: RuleKind.highlight, color: 0xFFF9A825, id: 'person');
+    for (final rules in [[person, ink], [ink, person]]) {
+      final c = Chapter.marked('八奈见杏菜', const [], 'book', rules: rules);
+      expect(c.marks.single.rule.id, 'person');
+      expect(c.ink.single.rule.id, 'ink');
+      for (final dark in [false, true]) {
+        final style = TextStyle(color: dark ? Colors.white : Colors.black);
+        final span = buildSpan(c, 1, c.text.length, style, {'person'}) as TextSpan;
+        expect(span.toPlainText(), '奈见杏菜');
+        final first = span.children!.first.style!;
+        final last = span.children!.last.style!;
+        expect(first.color, Color(ink.color));
+        expect(first.backgroundColor, Color(person.color).withValues(alpha: dark ? 0.18 : 0.11));
+        expect(first.decoration, TextDecoration.underline);
+        expect(last.color, readableHighlightColor(Color(person.color), darkSurface: dark));
+        expect(last.backgroundColor, first.backgroundColor);
+      }
+      expect(Chapter.marked(c.text, const [], 'other', rules: rules).ink, isEmpty);
+    }
+  });
+
   test('buildSpan uses binary search for marks and merges user highlights without changing text', () {
     const text = '　　爱丽丝走在阳光明媚的街道上，看到了白兔先生。';
     const rule = ReplaceRule(pattern: '爱丽丝', replacement: '', kind: RuleKind.highlight, color: 0xFF2E7D32, id: 'r1');

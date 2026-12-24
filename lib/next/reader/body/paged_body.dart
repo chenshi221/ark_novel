@@ -171,6 +171,7 @@ class _PagedBodyState extends State<PagedBody> {
   Object? _sig;
   int _page = 0;
   int _settledPage = 0;
+  int? _slideTarget;
   int _cur = 0; // 当前页开头的字符偏移
   // 重新分页时按它定位：打开时的位置，之后是用户翻到的页的开头。重新分页只会落到包含它的那页，
   // 不改它，所以来回改字号、转屏不会每次往前吸附一点、越漂越远
@@ -194,10 +195,10 @@ class _PagedBodyState extends State<PagedBody> {
     if (p == _page) return;
     if (widget.curl) {
       _curl.goTo(p);
-    } else if (AppMotion.reduce(context)) {
+    } else if (!widget.animate || AppMotion.reduce(context)) {
       _controller?.jumpToPage(p + _base);
     } else {
-      _controller?.animateToPage(p + _base, duration: AppMotion.fast, curve: AppMotion.decelerate);
+      _controller?.animateToPage(p + _base, duration: PageMotion.duration(1), curve: PageMotion.glide);
     }
   }
 
@@ -294,7 +295,7 @@ class _PagedBodyState extends State<PagedBody> {
   (String?, String?)? _covers; // 上次提前解码过的相邻章节卷封面
 
   bool get _wantPrev => widget.prevChapter != null && (_page <= 1 || (_cols == 2 && _lead > 0 && _page == 0));
-  bool get _wantNext => widget.nextChapter != null && (_page >= _units - 2 || (_cols == 2 && _trailing && _page >= _units - 1));
+  bool get _wantNext => widget.nextChapter != null;
   bool get _needPrevSync => _cols == 2 && _lead > 0 && _page == 0;
   bool get _needNextSync => _cols == 2 && _trailing && _page >= _units - 1;
 
@@ -320,7 +321,7 @@ class _PagedBodyState extends State<PagedBody> {
     return FlowPages(chapter: p.chapter, title: p.title, spanOf: p.spanOf, starts: starts, head: head, cover: _cols == 2 ? p.cover : null, volumeProgress: p.volumeProgress);
   }
 
-  /// 将相邻章节分页推迟到帧后且仅在翻近章首/章末时执行，避免切章/改字号/转屏时同帧 3 倍排版峰值。
+  /// 本帧先显示当前章。空闲时提前排好下一章，上一章只在靠近章首时准备。
   void _schedulePeek() {
     if (_peekScheduled || _scrolling || _layoutSize.isEmpty) return;
     final needPrev = _wantPrev && _flowIfCached(widget.prevChapter) == null;
@@ -439,7 +440,6 @@ class _PagedBodyState extends State<PagedBody> {
 
   Widget _pageContent(BuildContext context, int unit, bool live, EdgeInsets pad) {
     if (_cols == 1) return _slot(context, unit, live, pad);
-    final line = widget.color.withValues(alpha: 0.12);
     // 页眉、页脚一屏只显示一份：两边都是正文页时，左页放章节名和时间电量，右页放页码进度；
     // 只有一边是正文页（另一边是插图、封面或空着）时，那一页显示完整的一份
     final left = unit * _cols, right = left + 1;
@@ -450,17 +450,14 @@ class _PagedBodyState extends State<PagedBody> {
       if (mixed) return _at(slot)!.$3 ? _Chrome.full : _Chrome.none;
       return slot == left ? _Chrome.left : _Chrome.right;
     }
-    return Stack(fit: StackFit.expand, children: [
-      Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (var k = 0; k < _cols; k++)
-            Expanded(child: _slot(context, left + k, live, pad, chrome: chromeFor(left + k))),
-        ],
-      ),
-      // 分隔线叠在书脊上，两页正文的宽度均与分页器使用的半屏宽一致。
-      IgnorePointer(child: Center(child: VerticalDivider(width: 1, thickness: 1, indent: 24, endIndent: 24, color: line))),
-    ]);
+    // 两页中间不画分隔线，两页正文的宽度均与分页器使用的半屏宽一致。
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var k = 0; k < _cols; k++)
+          Expanded(child: _slot(context, left + k, live, pad, chrome: chromeFor(left + k))),
+      ],
+    );
   }
 
   /// 第 [slot] 个位置是哪一章的第几页（含封面）；相邻章节没加载好、超出范围时为 null。
@@ -542,7 +539,7 @@ class _PagedBodyState extends State<PagedBody> {
             : spanBuilder(start, end);
         final text = !live || !identical(c, _c)
             ? material.Text.rich(span, textAlign: widget.textAlign, textScaler: TextScaler.noScaling, strutStyle: strut)
-            : _PageText(page: i, start: start, span: span, strut: strut, textAlign: widget.textAlign, registry: _mountedText);
+            : _trackSelection(widget.nav, start, _PageText(page: i, start: start, span: span, strut: strut, textAlign: widget.textAlign, registry: _mountedText));
         return _RuledText(style: widget.ruleStyle, color: widget.color.withValues(alpha: widget.color.a * widget.ruleOpacity), child: text);
       }
       if (widget.paragraphSpacing <= 0) return textAt(f.starts[i], end);
@@ -588,6 +585,7 @@ class _PagedBodyState extends State<PagedBody> {
               bookTitle: cfg.bookTitle,
               status: widget.status,
               pageProgress: pageProgress,
+              pageNumber: '${i + 1} / ${f.total}',
               volumeEta: etaText,
               chapterEta: chapterEta,
               volumeProgressText: volProgressText,
@@ -607,6 +605,7 @@ class _PagedBodyState extends State<PagedBody> {
               bookTitle: cfg.bookTitle,
               status: widget.status,
               pageProgress: pageProgress,
+              pageNumber: '${i + 1} / ${f.total}',
               volumeEta: etaText,
               chapterEta: chapterEta,
               volumeProgressText: volProgressText,
@@ -640,10 +639,10 @@ class _PagedBodyState extends State<PagedBody> {
     switch (tapActionAt(widget.tapZone, widget.tapInvert, local, size, paged: true)) {
       case TapAction.prev:
         widget.onUserInteract?.call();
-        _step(-1);
+        _step(-1, anchor: local.dy / size.height);
       case TapAction.next:
         widget.onUserInteract?.call();
-        _step(1);
+        _step(1, anchor: local.dy / size.height);
       case TapAction.menu:
         widget.onTapZone();
         return false;
@@ -655,6 +654,7 @@ class _PagedBodyState extends State<PagedBody> {
   void _dropController() {
     final old = _controller;
     _controller = null;
+    _slideTarget = null;
     if (old != null) WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
   }
 
@@ -670,19 +670,25 @@ class _PagedBodyState extends State<PagedBody> {
     }
   }
 
-  void _step(int delta) {
+  void _step(int delta, {double anchor = 0.84}) {
     if (!mounted || (widget.nav != null && !identical(widget.nav?._owner, this))) return;
-    widget.curl ? (delta > 0 ? _curl.next() : _curl.prev()) : _slide(delta);
+    widget.curl ? (delta > 0 ? _curl.next(anchor: anchor) : _curl.prev(anchor: anchor)) : _slide(delta);
   }
 
   void _slide(int delta) {
-    final target = _page + delta;
+    final controller = _controller;
+    if (controller == null || !controller.hasClients) return;
+    final pending = _slideTarget;
+    final target = (pending ?? _page) + delta;
+    if (pending != null && (target < (_canTurnPrev ? -1 : 0) || target >= _units + (_canTurnNext ? 1 : 0))) return;
     if (target < 0 && (!_canTurnPrev || !widget.animate)) return _reachStart();
     if (target >= _units && (!_canTurnNext || !widget.animate)) return _reachEnd();
     if (widget.animate && !AppMotion.reduce(context)) {
-      _controller?.animateToPage(target + _base, duration: AppMotion.fast, curve: AppMotion.decelerate);
+      _slideTarget = target;
+      final distance = (target + _base - (controller.page ?? _base.toDouble())).abs();
+      controller.animateToPage(target + _base, duration: PageMotion.duration(distance), curve: pending == null ? PageMotion.glide : Curves.easeOutCubic);
     } else {
-      _controller?.jumpToPage(target + _base);
+      controller.jumpToPage(target + _base);
     }
   }
 
@@ -762,7 +768,7 @@ class _PagedBodyState extends State<PagedBody> {
               widget.headingAccent?.$1,
               _prev?.starts.length,
               _next?.starts.length,
-              _c.marks.length,
+              (_c.marks, _c.ink, _prev?.chapter.marks, _prev?.chapter.ink, _next?.chapter.marks, _next?.chapter.ink),
               Object.hashAll(widget.userHighlights.map((h) => Object.hash(h.id, h.at, h.color))),
             ),
             cacheInvalidator: widget.status,
@@ -789,13 +795,17 @@ class _PagedBodyState extends State<PagedBody> {
                 _scrolling = true;
                 _overscroll = 0;
                 _dragFrom = n.dragDetails == null ? null : _controller?.page;
-                if (n.dragDetails != null) widget.onUserInteract?.call();
+                if (n.dragDetails != null) {
+                  _slideTarget = null;
+                  widget.onUserInteract?.call();
+                }
               }
               // 第一页往前滑、最后一页往后滑：松手后切到上一章 / 下一章
               if (n is ScrollUpdateNotification) _overscroll = 0;
               if (n is OverscrollNotification && n.dragDetails != null) _overscroll = n.overscroll;
               if (n is ScrollEndNotification) {
                 _scrolling = false;
+                _slideTarget = null;
                 _dragFrom = null;
                 final at = _controller?.page ?? 0;
                 final unit = at.round() - _base;

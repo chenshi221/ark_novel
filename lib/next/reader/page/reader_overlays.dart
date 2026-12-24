@@ -394,6 +394,7 @@ class _ReaderScrollChromeBar extends StatelessWidget {
                   bookTitle: bookTitle,
                   status: status,
                   pageProgress: '本章 ${(frac * 100).floor()}% · 本卷 $volPct%',
+                  pageNumber: '${(frac * 100).floor()}%',
                   chapterEta: formatChapterEta(len, currentPos, chapterPace),
                   volumeEta: needEta ? (volumeEta?.call(frac) ?? '本卷 $volPct%') : '',
                   volumeProgressText: '本卷 $volPct%',

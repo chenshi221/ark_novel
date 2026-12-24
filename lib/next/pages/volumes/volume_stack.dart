@@ -23,24 +23,14 @@ class VolumeStack extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget frontSheet() => DecoratedBox(
-      decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(6),
-        boxShadow: [BoxShadow(color: Colors.black.withValues(alpha: 0.28), blurRadius: 4, offset: const Offset(1.5, 0))],
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(6),
-        child: CoverImage(cover, aid: aid, thumbnail: true, decodeSize: decodeSize),
-      ),
-    );
     // 后置露边只露 ~5px 窄边：去掉重阴影改用轻量描边保留层次感，高速甩动期间先纯色占位、停稳再低优加载
     Widget behindSheet(String url, double dim) => DecoratedBox(
       decoration: BoxDecoration(
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BookCoverFrame.radius,
         border: Border.all(color: Colors.black.withValues(alpha: 0.22), width: 0.7),
       ),
       child: ClipRRect(
-        borderRadius: BorderRadius.circular(6),
+        borderRadius: BookCoverFrame.radius,
         child: Stack(
           fit: StackFit.expand,
           children: [
@@ -63,7 +53,7 @@ class VolumeStack extends StatelessWidget {
               child: Transform.scale(scale: p.scale, child: behindSheet(behind[k - 1], p.dim)),
             );
           }(),
-        frontSheet(),
+        CoverImage(cover, aid: aid, thumbnail: true, decodeSize: decodeSize),
       ],
     );
   }
@@ -138,7 +128,7 @@ class _DeferredBehindCoverState extends ConsumerState<_DeferredBehindCover> {
     if (_activated || memHit || !Scrollable.recommendDeferredLoadingForContext(context)) {
       _activated = true;
       _detach();
-      return CoverImage(widget.url, thumbnail: true, lowPriority: true, maxDecodeWidth: 120, decodeSize: widget.decodeSize);
+      return CoverImage(widget.url, framed: false, thumbnail: true, lowPriority: true, maxDecodeWidth: 120, decodeSize: widget.decodeSize);
     }
     _attach(Scrollable.maybeOf(context));
     return ColoredBox(color: _placeholderColor() ?? Theme.of(context).colorScheme.surfaceContainerHighest);

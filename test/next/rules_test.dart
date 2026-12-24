@@ -38,6 +38,38 @@ void main() {
     expect([for (final m in marks) (m.start, m.end, m.rule.id)], [(0, 2, 'a'), (4, 6, 'b')]);
   });
 
+  test('本书字色开关优先于全局同词，保留其他书、其他词和独立高亮', () {
+    const book = ReplaceRule(pattern: '八奈见', replacement: '', aid: 'A', id: 'book', kind: RuleKind.color, enabled: false);
+    const note = ReplaceRule(pattern: '八奈见', replacement: '', id: 'note', kind: RuleKind.highlight);
+    for (final pattern in ['八奈见', '八奈见|温水', '八奈[见見]|温水']) {
+      final global = ReplaceRule(pattern: pattern, replacement: '', id: 'all', kind: RuleKind.color);
+      for (final rules in [[global, book, note], [book, global, note]]) {
+        List<String> hits(String aid, List<ReplaceRule> list) =>
+            [for (final m in ReplaceRules.marks('八奈见和温水', list, aid, RuleKind.color)) m.rule.id];
+        final other = pattern.contains('温水') ? ['all'] : <String>[];
+        expect(hits('A', rules), other);
+        expect(hits('B', rules), ['all', ...other]);
+        expect(hits('A', [global, book.copyWith(enabled: true)]), ['book', ...other]);
+        expect(ReplaceRules.marks('八奈见', rules, 'A', RuleKind.highlight).single.rule, same(note));
+      }
+    }
+  });
+
+  test('全局变色按选区定位，支持本书已取消、别名、上下文正则和单字右键', () {
+    const off = ReplaceRule(pattern: '八奈见|温水', replacement: '', kind: RuleKind.color, enabled: false, id: 'off');
+    const local = ReplaceRule(pattern: '八奈见', replacement: '', kind: RuleKind.color, aid: 'book', id: 'book');
+    const active = ReplaceRule(pattern: '八奈[见見](?=说)', replacement: '', kind: RuleKind.color, id: 'active');
+    const text = '八奈见说，八奈见。温水';
+    Mark? at(int start, int end) => ReplaceRules.globalColorAt(text, start, end, [off, local, active]);
+    expect(at(1, 2)?.rule, same(active));
+    expect(at(6, 7)?.rule, same(off));
+    expect(at(9, 11)?.rule, same(off));
+    expect(at(2, 4), isNull);
+    expect(at(0, 0), isNull);
+    expect(at(-1, 1), isNull);
+    expect(at(9, 12), isNull);
+  });
+
   test('高亮规则不参与文字替换', () {
     final rules = [const ReplaceRule(pattern: '林云', replacement: 'X', kind: RuleKind.highlight, id: 'a')];
     expect(ReplaceRules.apply('林云', rules), '林云');

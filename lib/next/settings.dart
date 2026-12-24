@@ -72,7 +72,7 @@ const defaultTitleOptions = (style: 0, align: 0, top: 0, bottom: 1.2);
 
 /// 阅读器的外观和翻页方式。
 class ReaderPrefs {
-  const ReaderPrefs({this.fontSize = 18, this.lineHeight = 1.8, this.letterSpacing = 0, this.paragraphSpacing = 0, this.theme = 5, this.mode = 3, this.font = 1, this.margin = 22, this.ttsRate = 0.5, this.ttsPitch = 1.0, this.ttsVoice = '', this.ttsHighlight = true, this.ttsAutoNext = true, this.dual = true, this.wideSidebar = false, this.dim = 0, this.volumeKeys = true, this.tapZone = 0, this.tapInvert = 0, this.keepScreenOn = true, this.fullscreen = true, this.showStatus = true, this.skipRead = false, this.chapterToast = false, this.warm = 0, this.grayscale = false, this.invert = false, this.customBrightness = false, this.brightness = 0.5, this.volumeInvert = false, this.pageAnim = true, this.prefetch = 2, this.prefetchWifi = false, this.prefetchBook = false, this.hant = false, this.autoScrollSpeed = 60, this.autoTurnSeconds = 8, this.bgTexture = 0, this.bgImageOpacity = 0.35, this.headerLeft = 1, this.headerRight = 0, this.footerLeft = 3, this.footerRight = 4, this.dayTheme = 5, this.nightImageDim = 0.2, this.justify = true, this.indent = 2, this.marginV = 0, this.headerCenter = 0, this.footerCenter = 0, this.frameStyle = 0, this.frameOpacity = 0.35, this.ruleStyle = 0, this.ruleOpacity = 0.3, this.titleStyle = 0, this.titleAlign = 0, this.titleTop = 0, this.titleBottom = 1.2});
+  const ReaderPrefs({this.fontSize = 17, this.lineHeight = 1.6, this.letterSpacing = 0, this.paragraphSpacing = 8, this.theme = 5, this.mode = 3, this.font = 1, this.margin = 20, this.ttsRate = 0.5, this.ttsPitch = 1.0, this.ttsVoice = '', this.ttsHighlight = true, this.ttsAutoNext = true, this.dual = true, this.wideSidebar = false, this.dim = 0, this.volumeKeys = true, this.tapZone = 0, this.tapInvert = 0, this.keepScreenOn = true, this.fullscreen = true, this.showStatus = true, this.skipRead = false, this.chapterToast = false, this.warm = 0, this.grayscale = false, this.invert = false, this.customBrightness = false, this.brightness = 0.5, this.volumeInvert = false, this.pageAnim = true, this.prefetch = 2, this.prefetchWifi = false, this.prefetchBook = true, this.hant = false, this.autoScrollSpeed = 60, this.autoTurnSeconds = 8, this.bgTexture = 0, this.bgImageOpacity = 0.35, this.headerLeft = 1, this.headerRight = 0, this.footerLeft = 8, this.footerRight = 9, this.dayTheme = 5, this.nightImageDim = 0.2, this.justify = true, this.indent = 2, this.marginV = 0, this.headerCenter = 0, this.footerCenter = 0, this.frameStyle = 0, this.frameOpacity = 0.35, this.ruleStyle = 0, this.ruleOpacity = 0.3, this.titleStyle = 0, this.titleAlign = 0, this.titleTop = 0, this.titleBottom = 1.2});
 
   final double fontSize;
   final double lineHeight;
@@ -174,7 +174,7 @@ class ReaderPrefs {
   final int bgTexture;
   final double bgImageOpacity;
 
-  /// 页眉 / 页脚字段（0 留空、1 章节名、2 书名、3 时间与电量、4 页码/进度、5 本卷剩余时间、6 本卷进度、7 本章剩余时间）
+  /// 页眉 / 页脚字段（0 留空、1 章节名、2 书名、3 时间与电量、4 页码/进度、5 本卷剩余时间、6 本卷进度、7 本章剩余时间、8 时间、9 页码）
   final int headerLeft;
   final int headerRight;
   final int footerLeft;
@@ -333,14 +333,14 @@ class ReaderPrefsController extends Notifier<ReaderPrefs> {
   @override
   ReaderPrefs build() {
     final loaded = ReaderPrefs(
-      fontSize: (_box.get('r.fontSize') as num?)?.toDouble() ?? 18,
-      lineHeight: (_box.get('r.lineHeight') as num?)?.toDouble() ?? 1.8,
+      fontSize: (_box.get('r.fontSize') as num?)?.toDouble() ?? 17,
+      lineHeight: (_box.get('r.lineHeight') as num?)?.toDouble() ?? 1.6,
       letterSpacing: ((_box.get('r.letterSpacing') as num?)?.toDouble() ?? 0).clamp(-0.5, 4.0),
-      paragraphSpacing: ((_box.get('r.paragraphSpacing') as num?)?.toDouble() ?? 0).clamp(0.0, 24.0),
+      paragraphSpacing: ((_box.get('r.paragraphSpacing') as num?)?.toDouble() ?? 8).clamp(0.0, 24.0),
       theme: (_box.get('r.theme') as int?) ?? 5,
       mode: (_box.get('r.mode') as int?) ?? 3,
       ttsRate: (_box.get('r.ttsRate') as num?)?.toDouble() ?? 0.5,
-      margin: (_box.get('r.margin') as num?)?.toDouble() ?? 22,
+      margin: (_box.get('r.margin') as num?)?.toDouble() ?? 20,
       font: (_box.get('r.font') as int?) ?? 1,
       ttsPitch: (_box.get('r.ttsPitch') as num?)?.toDouble() ?? 1.0,
       ttsVoice: (_box.get('r.ttsVoice') as String?) ?? '',
@@ -366,20 +366,20 @@ class ReaderPrefsController extends Notifier<ReaderPrefs> {
       pageAnim: (_box.get('r.pageAnim') as bool?) ?? true,
       prefetch: (_box.get('r.prefetch') as int?) ?? 2,
       prefetchWifi: (_box.get('r.prefetchWifi') as bool?) ?? false,
-      prefetchBook: (_box.get('r.prefetchBook') as bool?) ?? false,
+      prefetchBook: (_box.get('r.prefetchBook') as bool?) ?? const ReaderPrefs().prefetchBook,
       hant: (_box.get('r.hant') as bool?) ?? false,
       autoScrollSpeed: ((_box.get('r.autoScrollSpeed') as num?)?.toDouble() ?? 60).clamp(20, 220),
       autoTurnSeconds: ((_box.get('r.autoTurnSeconds') as int?) ?? 8).clamp(3, 30),
       bgTexture: ((_box.get('r.bgTexture') as int?) ?? 0).clamp(0, 3),
       bgImageOpacity: ((_box.get('r.bgImageOpacity') as num?)?.toDouble() ?? 0.35).clamp(0.05, 0.85),
-      headerLeft: ((_box.get('r.headerLeft') as int?) ?? 1).clamp(0, 7),
-      headerRight: ((_box.get('r.headerRight') as int?) ?? 0).clamp(0, 7),
-      footerLeft: ((_box.get('r.footerLeft') as int?) ?? 3).clamp(0, 7),
-      footerRight: ((_box.get('r.footerRight') as int?) ?? 4).clamp(0, 7),
+      headerLeft: ((_box.get('r.headerLeft') as int?) ?? 1).clamp(0, 9),
+      headerRight: ((_box.get('r.headerRight') as int?) ?? 0).clamp(0, 9),
+      footerLeft: ((_box.get('r.footerLeft') as int?) ?? 8).clamp(0, 9),
+      footerRight: ((_box.get('r.footerRight') as int?) ?? 9).clamp(0, 9),
       dayTheme: ((_box.get('r.dayTheme') as int?) ?? 5).clamp(0, 5),
       nightImageDim: ((_box.get('r.nightImageDim') as num?)?.toDouble() ?? 0.2).clamp(0.0, 0.6),
-      headerCenter: ((_box.get('r.headerCenter') as int?) ?? 0).clamp(0, 7),
-      footerCenter: ((_box.get('r.footerCenter') as int?) ?? 0).clamp(0, 7),
+      headerCenter: ((_box.get('r.headerCenter') as int?) ?? 0).clamp(0, 9),
+      footerCenter: ((_box.get('r.footerCenter') as int?) ?? 0).clamp(0, 9),
       frameStyle: ((_box.get('r.frameStyle') as int?) ?? 0).clamp(0, 3),
       frameOpacity: ((_box.get('r.frameOpacity') as num?)?.toDouble() ?? 0.35).clamp(0.1, 1.0),
       ruleStyle: ((_box.get('r.ruleStyle') as int?) ?? 0).clamp(0, 3),

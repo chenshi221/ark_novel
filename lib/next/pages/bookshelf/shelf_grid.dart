@@ -25,6 +25,24 @@ class _Shelf extends ConsumerStatefulWidget {
   ConsumerState<_Shelf> createState() => _ShelfState();
 }
 
+enum _ReadingLayout { spine, threeD, list }
+
+/// 精确位置和已读标记分别保存。书架的说明、主按钮与列表快捷入口共用同一判断。
+class _ShelfReading {
+  const _ShelfReading(this.line, this.cid, {this.started = true, this.finished = false});
+
+  final String line;
+  final String? cid;
+  final bool started;
+  final bool finished;
+
+  ({String label, String? cid}) get action {
+    if (cid == null) return (label: '打开', cid: null);
+    if (finished) return (label: '重新读', cid: cid);
+    return (label: started ? '继续读' : '开始读', cid: cid);
+  }
+}
+
 class _ShelfState extends ConsumerState<_Shelf> {
   final _selected = <String>{};
   static final _selecting = <String>{}; // 哪几个标签页正在多选
@@ -610,15 +628,15 @@ class _ShelfState extends ConsumerState<_Shelf> {
                           heroEnabled: tab == widget.catId,
                           coverOf: _cover,
                           badgeOf: _badge,
-                          infoChangesOf: isDesktop ? (b) => Hive.box('session').listenable(keys: ['history2', 'progress:${b.aid}']) : null,
-                          subtitleOf: isDesktop ? _desktopSpineLine : _shelf3dLine,
-                          actionOf: _shelf3dAction,
+                          infoChangesOf: _readingChanges,
+                          subtitleOf: (b) => _reading(b, _ReadingLayout.spine).line,
+                          actionOf: (b) => _reading(b).action,
                           unreadOf: (b) => _unread(b.aid),
                           volumeCountOf: (b) => Volumes.of(b.aid).length,
                           onOpen: (b) => _openAndRefresh(Routes.volumes(b.aid), b.aid),
-                          onRead: (b, cid) => _openAndRefresh(Routes.reader(b.aid, cid), b.aid),
+                          onRead: _readFromShelf,
                           onToggleSelect: (b) => _toggle(b.aid),
-                          menuButtonOf: (b) => _bookMenuButton(b, subtle: isDesktop),
+                          menuButtonOf: (b) => _bookMenuButton(b, subtle: true),
                           onContextMenu: _bookContextMenu,
                         )
                       : Shelf3DView(
@@ -630,10 +648,11 @@ class _ShelfState extends ConsumerState<_Shelf> {
                           heroEnabled: tab == widget.catId,
                           coverOf: _cover,
                           badgeOf: _badge,
-                          subtitleOf: _shelf3dLine,
-                          actionOf: _shelf3dAction,
+                          infoChangesOf: _readingChanges,
+                          subtitleOf: (b) => _reading(b).line,
+                          actionOf: (b) => _reading(b).action,
                           onOpen: (b) => _openAndRefresh(Routes.volumes(b.aid), b.aid),
-                          onRead: (b, cid) => _openAndRefresh(Routes.reader(b.aid, cid), b.aid),
+                          onRead: _readFromShelf,
                           onToggleSelect: (b) => _toggle(b.aid),
                           menuButtonOf: _bookMenuButton,
                           onContextMenu: _bookContextMenu,
@@ -909,45 +928,109 @@ class _ShelfState extends ConsumerState<_Shelf> {
 
   void _tap(LibBook b) => !_tapSelects ? _openAndRefresh(Routes.novel(b.aid), b.aid) : _toggle(b.aid);
 
-  /// 立体模式下面的按钮：读过的接着读，没读过的从第一卷开始读，没有分卷信息就打开卷册页。
-  /// 这是这一屏的主按钮，不受设置里封面角「继续阅读」小按钮开关的影响
-  ({String label, String? cid}) _shelf3dAction(LibBook b) {
-    final p = ReadingProgress.of(b.aid);
-    if (p != null) return (label: '继续读', cid: p.cid);
-    final vols = Volumes.of(b.aid);
-    return vols.isEmpty ? (label: '打开', cid: null) : (label: '开始读', cid: startCid(b.aid, vols.first));
+  Listenable _readingChanges(LibBook b) => Hive.box('session').listenable(
+    keys: ['history2', 'progress:${b.aid}', 'read:${b.aid}', 'vols:${b.aid}', 'vdone:${b.aid}', 'updates:known', 'updates'],
+  );
+
+  // 更新列表至多 300 条。Hive 替换列表时重建一次索引，不在每个可见书格里重复解析。
+  Object? _lastFeed;
+  final _updatesByBook = <String, Set<String>>{};
+
+  Set<String> _updateCids(String aid) {
+    final raw = Hive.box('session').get('updates');
+    if (!identical(raw, _lastFeed)) {
+      _lastFeed = raw;
+      _updatesByBook.clear();
+      for (final entry in UpdateStore.feed()) {
+        (_updatesByBook[entry.aid] ??= {}).add(entry.cid);
+      }
+    }
+    return _updatesByBook[aid] ?? const {};
   }
 
-  String _desktopSpineLine(LibBook b) {
-    final progress = ReadingProgress.of(b.aid);
-    final chapter = progress == null ? null : ReadingHistory.chapterFor(b.aid, progress.cid);
-    if (chapter == null) return _shelf3dLine(b);
-    final n = _unread(b.aid);
-    return ['上次读到', chapter, if (n > 0) '未读 $n 章'].join(' · ');
-  }
+  _ShelfReading _reading(LibBook b, [_ReadingLayout layout = _ReadingLayout.threeD]) {
+    final aid = b.aid;
+    final vols = Volumes.of(aid);
+    final read = ReadState.readView(aid);
+    final saved = ReadingProgress.of(aid)?.cid;
+    final updates = _updateCids(aid);
+    String? first, firstUnread;
+    var hasPosition = vols.isEmpty && saved != null && saved.isNotEmpty;
+    var finishedVolumes = 0, readChapters = 0, newChapters = 0, total = 0;
+    for (final v in vols) {
+      total += v.cids.length;
+      var hasText = false, finished = true;
+      for (final cid in v.textCids) {
+        if (cid.isEmpty) continue;
+        hasText = true;
+        first ??= cid;
+        if (cid == saved) hasPosition = true;
+        if (read.contains(cid)) {
+          readChapters++;
+        } else {
+          finished = false;
+          firstUnread ??= cid;
+          if (updates.contains(cid)) newChapters++;
+        }
+      }
+      if (hasText && finished) finishedVolumes++;
+    }
 
-  /// 立体模式书名下面那一行：连载状态 · 读到第几卷 · 未读几章
-  String _shelf3dLine(LibBook b) {
-    final vols = Volumes.of(b.aid).length;
-    final at = readingVolume(b.aid);
-    final n = _unread(b.aid);
-    return [
-      b.done ? '已完结' : '连载中',
-      if (vols > 0) at >= 0 ? '读到第 ${at + 1} / $vols 卷' : '共 $vols 卷',
-      if (n > 0) '未读 $n 章' else if (ReadingProgress.of(b.aid) == null) '还没读',
+    // 目录缺失或落后于已知章数时不猜测全书已读。整本读完优先于残留的末章位置。
+    if (first != null && firstUnread == null && total >= UpdateStore.known(aid)) {
+      return _ShelfReading('已读完 · 共 ${vols.length} 卷', first, finished: true);
+    }
+    final position = hasPosition ? saved : null;
+    final count = vols.isEmpty ? read.length : readChapters;
+    final started = position != null || count > 0;
+    // 普通未读章节不算更新，只有目录与更新记录中都存在、尚未读过的正文才计入。
+    if (started && newChapters > 0) {
+      final cid = position != null && !read.contains(position) ? position : firstUnread;
+      return _ShelfReading('更新了 $newChapters 章', cid);
+    }
+    final unread = _unread(aid);
+    String? partial;
+    if (position == null && count > 0) {
+      partial = finishedVolumes > 0 ? '已读 $finishedVolumes / ${vols.length} 卷' : '已读 $count 章';
+    }
+    if (layout == _ReadingLayout.spine) {
+      if (partial != null) return _ShelfReading(partial, firstUnread);
+      final chapter = position == null ? null : ReadingHistory.chapterFor(aid, position);
+      if (chapter != null) {
+        return _ShelfReading(['上次读到', chapter, if (unread > 0) '未读 $unread 章'].join(' · '), position);
+      }
+    }
+    final list = layout == _ReadingLayout.list;
+    final at = position == null ? -1 : readingVolume(aid);
+    final line = [
+      if (b.done || !list) b.done ? '已完结' : '连载中',
+      if (partial != null)
+        partial
+      else if (!list && vols.isNotEmpty)
+        at >= 0 ? '读到第 ${at + 1} / ${vols.length} 卷' : '共 ${vols.length} 卷',
+      if (unread > 0) '未读 $unread 章',
+      if (!started && (list || unread == 0)) '还没读',
     ].join(' · ');
+    return _ShelfReading(line, position ?? firstUnread, started: started);
   }
 
-  /// 封面右下角的"继续阅读"：直接回到上次读的位置（读过才有）。
-  Widget? _resume(LibBook b) {
-    final p = ReadingProgress.of(b.aid);
-    if (p == null || _selected.isNotEmpty || !AppPrefs.read(P.resumeButton, true)) return null;
+  void _readFromShelf(LibBook b, String cid) {
+    final offset = _reading(b).finished ? 0 : null;
+    _openAndRefresh(Routes.reader(b.aid, cid, offset: offset), b.aid);
+  }
+
+  Widget? _resume(LibBook b, {_ShelfReading? reading}) {
+    if (_selected.isNotEmpty || !AppPrefs.read(P.resumeButton, true)) return null;
+    if (reading == null && !_started(b.aid)) return null;
+    final state = reading ?? _reading(b);
+    final cid = state.cid;
+    if (!state.started || cid == null) return null;
     return IconButton.filledTonal(
-      tooltip: hz(context, '继续阅读'),
+      tooltip: hz(context, state.finished ? '重新读' : '继续阅读'),
       visualDensity: VisualDensity.compact,
       iconSize: 18,
       icon: const Icon(Icons.play_arrow),
-      onPressed: () => _openAndRefresh(Routes.reader(b.aid, p.cid), b.aid),
+      onPressed: () => _readFromShelf(b, cid),
     );
   }
 
@@ -1052,7 +1135,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
               _ShelfBookCover(book: b, coverOf: _cover, decodeSize: coverSize),
               DecoratedBox(
                 decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(10),
+                  borderRadius: BookCoverFrame.radius,
                   gradient: const LinearGradient(begin: Alignment.center, end: Alignment.bottomCenter, colors: [Colors.transparent, Colors.black87]),
                 ),
               ),
@@ -1094,19 +1177,22 @@ class _ShelfState extends ConsumerState<_Shelf> {
     );
   }
 
-  Widget _listTile(LibBook b) {
-    final p = ReadingProgress.of(b.aid);
-    final n = _unread(b.aid);
+  Widget _listTile(LibBook b) => ListenableBuilder(
+    listenable: _readingChanges(b),
+    builder: (_, _) => _listEntry(b, _reading(b, _ReadingLayout.list)),
+  );
+
+  Widget _listEntry(LibBook b, _ShelfReading reading) {
     final cached = ChapterCache.count(b.aid);
     final isSelected = _selected.contains(b.aid);
-    final resume = _resume(b);
+    final resume = _resume(b, reading: reading);
     return GestureDetector(
       onSecondaryTapUp: (event) => _bookContextMenu(b, event.globalPosition),
       child: ListTile(
         selected: isSelected,
         leading: SizedBox(width: 40, height: 54, child: _ShelfBookCover(book: b, coverOf: _cover, decodeSize: const Size(40, 54))),
         title: Text(b.shown, maxLines: 2, overflow: TextOverflow.ellipsis),
-        subtitle: Text([if (n > 0) '未读 $n 章', if (cached > 0) '已缓存 $cached 章', if (b.done) '已完结', if (p == null) '还没读'].join(' · ')),
+        subtitle: Text([if (reading.line.isNotEmpty) reading.line, if (cached > 0) '已缓存 $cached 章'].join(' · '), maxLines: 1, overflow: TextOverflow.ellipsis),
         trailing: Row(mainAxisSize: MainAxisSize.min, children: [
           AppIconSwap(
             child: isSelected

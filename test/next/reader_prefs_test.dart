@@ -11,6 +11,26 @@ import 'package:hive_ce/hive.dart';
 import 'package:ark_novel/next/settings.dart';
 
 void main() {
+  test('全本缓存正文默认开启，已明确关闭的设置保留', () async {
+    final dir = Directory.systemTemp.createTempSync('ark_reader_defaults');
+    addTearDown(() async {
+      await Hive.close();
+      dir.deleteSync(recursive: true);
+    });
+    Hive.init(dir.path);
+    final box = await Hive.openBox('session');
+    expect(const ReaderPrefs().prefetchBook, isTrue);
+    final initial = ProviderContainer();
+    final prefs = initial.read(readerPrefsProvider);
+    expect(prefs.prefetchBook, isTrue);
+    initial.read(readerPrefsProvider.notifier).update(prefs.copyWith(prefetchBook: false));
+    initial.dispose();
+    await box.flush();
+    final reloaded = ProviderContainer();
+    addTearDown(reloaded.dispose);
+    expect(reloaded.read(readerPrefsProvider).prefetchBook, isFalse);
+  });
+
   test('夜间按钮记住每种浅色底，并按应用当前底色处理跟随主题', () {
     const light = ColorScheme.light();
     const dark = ColorScheme.dark();
@@ -43,8 +63,9 @@ void main() {
     expect(def.bgImageOpacity, 0.35);
     expect(def.headerLeft, 1);
     expect(def.headerRight, 0);
-    expect(def.footerLeft, 3);
-    expect(def.footerRight, 4);
+    expect(def.footerLeft, 8);
+    expect(def.footerRight, 9);
+    expect((def.fontSize, def.lineHeight, def.paragraphSpacing, def.margin), (17.0, 1.6, 8.0, 20.0));
     expect(def.dayTheme, 5);
     expect(def.nightImageDim, 0.2);
     expect((def.headerCenter, def.footerCenter, def.frameStyle, def.frameOpacity, def.ruleStyle, def.ruleOpacity), (0, 0, 0, 0.35, 0, 0.3));
@@ -120,7 +141,7 @@ void main() {
       'r.footerRight': 99,
       'r.dayTheme': 99,
       'r.nightImageDim': 0.8,
-      'r.headerCenter': -1, 'r.footerCenter': 8, 'r.frameStyle': 4, 'r.frameOpacity': -1, 'r.ruleStyle': -2, 'r.ruleOpacity': 2,
+      'r.headerCenter': -1, 'r.footerCenter': 10, 'r.frameStyle': 4, 'r.frameOpacity': -1, 'r.ruleStyle': -2, 'r.ruleOpacity': 2,
       'r.indent': -1,
       'r.marginV': 99,
       'r.titleStyle': 9, 'r.titleAlign': 3, 'r.titleTop': -1, 'r.titleBottom': 4.0,
@@ -133,10 +154,10 @@ void main() {
     expect(clamped.bgTexture, 3);
     expect(clamped.bgImageOpacity, 0.05);
     expect(clamped.headerLeft, 0);
-    expect(clamped.footerRight, 7);
+    expect(clamped.footerRight, 9);
     expect(clamped.dayTheme, 5);
     expect(clamped.nightImageDim, 0.6);
-    expect((clamped.headerCenter, clamped.footerCenter, clamped.frameStyle, clamped.frameOpacity, clamped.ruleStyle, clamped.ruleOpacity), (0, 7, 3, 0.1, 0, 1.0));
+    expect((clamped.headerCenter, clamped.footerCenter, clamped.frameStyle, clamped.frameOpacity, clamped.ruleStyle, clamped.ruleOpacity), (0, 9, 3, 0.1, 0, 1.0));
     expect(clamped.titleOptions, (style: 8, align: 2, top: 0, bottom: 3.0));
     expect((clamped.indent, clamped.marginV), (0, 48.0));
   });
@@ -163,7 +184,7 @@ void main() {
     final plus = button('增大字号'), minus = button('减小字号');
     expect(tester.getSize(plus).width, greaterThanOrEqualTo(40));
     expect(tester.getSize(minus).height, greaterThanOrEqualTo(40));
-    for (final (button, expected) in [(plus, 19), (plus, 20), (minus, 19), (minus, 18)]) {
+    for (final (button, expected) in [(plus, 18), (plus, 19), (minus, 18), (minus, 17)]) {
       await tester.runAsync(() async {
         await tester.tap(button);
         await box.flush();

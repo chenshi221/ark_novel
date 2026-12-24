@@ -11,13 +11,20 @@ import 'package:ark_novel/models/cat_chapter.dart';
 import 'package:ark_novel/models/cat_volume.dart';
 import 'package:ark_novel/models/common/wenku8_node.dart';
 import 'package:ark_novel/next/app.dart';
+import 'package:ark_novel/data/wenku8/wenku8_parser.dart' show Wenku8NovelDetail;
+import 'package:ark_novel/next/data.dart' show NovelPage;
+import 'package:ark_novel/next/net_state.dart';
+import 'package:ark_novel/next/reader/paginator.dart' show PaginateCache;
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/bookmarks.dart';
 import 'package:ark_novel/next/cache.dart';
 import 'package:ark_novel/next/characters.dart';
 import 'package:ark_novel/next/progress.dart';
 import 'package:ark_novel/next/volumes.dart';
-import 'package:ark_novel/next/rules.dart' show Mark, ReplaceRules;
+import 'package:ark_novel/next/rules.dart' show Mark, ReplaceRule, ReplaceRules, RuleKind, RuleNotes;
+import 'package:ark_novel/next/highlights.dart' show HighlightStore;
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:ark_novel/next/hant.dart';
 import 'package:ark_novel/next/image_cache.dart';
 import 'package:ark_novel/next/pages/novel_page.dart';
@@ -26,6 +33,7 @@ import 'package:ark_novel/next/reader/reader_body.dart';
 import 'package:ark_novel/next/reader/reader_gallery.dart';
 import 'package:ark_novel/next/reader/reader_page.dart';
 import 'package:ark_novel/next/reader/reader_sheets.dart';
+import 'package:ark_novel/next/reader/reader_stats_dialog.dart';
 import 'package:ark_novel/next/reader/reader_tts.dart';
 import 'package:ark_novel/next/reader/tts_notice.dart';
 import 'package:ark_novel/next/reader/reader_chrome.dart';
@@ -41,6 +49,33 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hive_ce/hive.dart';
+
+class _ChapterClient extends Fake implements Wenku8Client {
+  final requests = <String>[];
+  final interactive = <bool>[];
+  int failures = 0;
+  bool denied = false;
+  bool needsReaderTransport = false;
+  Completer<void>? pending;
+
+  @override
+  Future<String> getPage(
+    String url, {
+    bool charsetParam = true, String? referer, CancelToken? cancelToken, bool retryTransient = true,
+    bool allowChallengeFallback = true, bool deduplicate = true,
+  }) async {
+    final cid = Uri.parse(url).queryParameters['cid']!;
+    requests.add(cid);
+    interactive.add(allowChallengeFallback);
+    if (denied || (needsReaderTransport && !allowChallengeFallback)) throw const Wenku8HttpException(403);
+    if (failures > 0) {
+      failures--;
+      throw const SocketException('临时断网');
+    }
+    if (pending != null) await pending!.future;
+    return '<div id="content">${'这是第$cid章。' * 260}</div>';
+  }
+}
 
 class _DeniedChapterClient extends Fake implements Wenku8Client {
   final started = Completer<void>();
@@ -245,6 +280,8 @@ void main() {
     Hive.init(tempDir.path);
     await Hive.openBox('session');
     await ChapterCache.open();
+    // 在真实事件循环初始化共享的缓存队列，避免队列绑定到某一用例的 fakeAsync。
+    await ChapterCache.get('startup', '0');
   });
 
   setUp(() async {
@@ -338,6 +375,28 @@ void main() {
     await t.pumpAndSettle();
     expect(saves, [(cid: 'body', imageIndex: 1, offset: text.length + 2)]);
     expect(find.text('打开'), findsOneWidget);
+  });
+
+  test('无痕阅读更新标记时复用已打开的正文，不再联网，不落盘', () async {
+    await Hive.box('session').put('incognito', true);
+    final client = _ChapterClient();
+    final c = ProviderContainer(retry: (_, _) => null, overrides: [
+      wenku8ClientProvider.overrideWithValue(client),
+      wenku8UrlsProvider.overrideWithValue(Wenku8Urls('https://example.test', CharsetType.gbk)),
+    ]);
+    addTearDown(c.dispose);
+    final provider = chapterProvider(('current-ink', '1'));
+    final sub = c.listen(provider, (_, _) {});
+    addTearDown(sub.close);
+    final original = await c.read(provider.future);
+    client.denied = true;
+    await ReplaceRules.save([const ReplaceRule(pattern: '这是', replacement: '', kind: RuleKind.color, aid: 'current-ink')]);
+    await c.pump();
+    final updated = await c.read(provider.future);
+    expect(updated.text, original.text);
+    expect(updated.ink, isNotEmpty);
+    expect(client.requests, ['1']);
+    expect(ChapterCache.count('current-ink'), 0);
   });
 
   for (final cachedFirst in [true, false]) {
@@ -581,6 +640,261 @@ void main() {
       return Hive.box('session').put('incognito', true);
     });
 
+    Future<void> openChapters(WidgetTester t, String aid, _ChapterClient client, {
+      int count = 2, bool skip = false, bool wifi = false, bool private = true, bool book = false, int mode = 3, bool animate = false,
+    }) async {
+      const detail = Wenku8NovelDetail(
+        title: '旅行', author: '作者', status: '连载中', lastUpdate: '', imgUrl: '', introduce: '', tags: [], heat: '', trending: '', isAnimated: false,
+      );
+      final novel = NovelPage(detail, [
+        CatVolume(title: '第一卷', chapters: [for (var i = 1; i <= 5; i++) CatChapter(cid: '$i', title: '第$i章')]),
+      ]);
+      await t.runAsync(() => Hive.box('session').putAll({
+        'incognito': private, 'r.mode': mode, 'r.pageAnim': animate, 'r.font': 0, 'r.prefetch': count, 'r.prefetchWifi': wifi, 'r.prefetchBook': book,
+        if (skip) ...{'r.skipRead': true, 'read:$aid': ['2', '3']},
+      }));
+      final first = Chapter(text: '起点。' * 2400, images: const [], marks: const []);
+      await t.pumpWidget(ProviderScope(
+        retry: (_, _) => null,
+        overrides: [
+          chapterProvider((aid, '1')).overrideWith((_) async => first),
+          readerNovelProvider(aid).overrideWith((_) async => novel),
+          wenku8ClientProvider.overrideWithValue(client),
+          wenku8UrlsProvider.overrideWithValue(Wenku8Urls('https://example.test', CharsetType.gbk)),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: MaterialApp(home: ReaderPage(aid: aid, cid: '1')),
+      ));
+      await t.pumpAndSettle();
+    }
+
+    PagedBody paged(WidgetTester t) => t.widget<PagedBody>(find.byType(PagedBody));
+
+    // Hive 在真实事件循环读写，完成回调则由测试帧推进。
+    Future<void> pumpIoUntil(WidgetTester t, bool Function() ready) async {
+      for (var i = 0; i < 200 && !ready(); i++) {
+        await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await t.pump();
+      }
+      expect(ready(), isTrue);
+    }
+
+    Future<void> closeChapters(WidgetTester t, String aid) async {
+      await t.pumpWidget(const SizedBox());
+      var flushed = false;
+      await t.runAsync(() async {
+        unawaited(Future.wait([Hive.flush(), ChapterCache.putBatch(aid, {})]).then((_) => flushed = true));
+      });
+      await pumpIoUntil(t, () => flushed);
+    }
+
+    for (final mode in [1, 2, 3]) {
+      testWidgets('Mac 翻页方式 $mode 的触控板横向手势只翻一屏，纵向手势仍可回翻', (t) async {
+        final aid = 'trackpad-$mode';
+        await openChapters(t, aid, _ChapterClient(), count: 0, mode: mode, animate: true);
+        final nav = paged(t).nav!;
+        final center = t.getCenter(find.byType(PagedBody));
+        Future<void> pan(Offset delta) async {
+          final gesture = await t.createGesture(kind: PointerDeviceKind.trackpad);
+          await gesture.panZoomStart(center);
+          for (var i = 1; i <= 4; i++) {
+            await gesture.panZoomUpdate(center, pan: delta * i.toDouble(), timeStamp: Duration(milliseconds: i * 30));
+            await t.pump(const Duration(milliseconds: 30));
+          }
+          await gesture.panZoomEnd(timeStamp: const Duration(milliseconds: 140));
+          await t.pumpAndSettle();
+        }
+        await pan(const Offset(-66, 0));
+        expect(nav.page.value.$1, 1);
+        await pan(const Offset(0, 45));
+        expect(nav.page.value.$1, 0);
+        await closeChapters(t, aid);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+    }
+
+    for (final entry in ['下一章按钮', '目录', '章末翻页']) {
+      testWidgets('Mac 关闭全本缓存，停留三分钟后断网从$entry进入下一章不再加载', (t) async {
+        final aid = 'stay-$entry';
+        t.view.devicePixelRatio = 1;
+        t.view.physicalSize = const Size(1100, 760);
+        addTearDown(t.view.reset);
+        final client = _ChapterClient()..needsReaderTransport = true;
+        await openChapters(t, aid, client, private: false, mode: 2, animate: true);
+        await t.pump(const Duration(minutes: 3));
+        await t.pumpAndSettle();
+        expect(paged(t).nextChapter?.title, '第2章');
+        await pumpIoUntil(t, () => ChapterCache.has(aid, '2'));
+        client.denied = true;
+        if (entry == '章末翻页') {
+          final nav = paged(t).nav!;
+          nav.toPage!(nav.page.value.$2 - 1);
+          await t.pumpAndSettle();
+          await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        } else {
+          await t.tapAt(t.getCenter(find.byType(PagedBody)));
+          await t.pumpAndSettle();
+          if (entry == '目录') {
+            await t.tap(find.byKey(const ValueKey('reader_sidebar_toggle')));
+            await t.pumpAndSettle();
+            await t.tap(find.descendant(of: find.byType(ReaderCataloguePanel), matching: find.text('第2章')));
+          } else {
+            await t.tap(find.text('下一章'));
+          }
+        }
+        for (var i = 0; i < 35; i++) {
+          await t.pump(const Duration(milliseconds: 16));
+          expect(find.text('正在加载章节…'), findsNothing);
+        }
+        await t.pumpAndSettle();
+        expect(paged(t).title, '第2章');
+        expect(client.requests.where((id) => id == '2'), hasLength(1));
+        await closeChapters(t, aid);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+    }
+
+    testWidgets('预加载后两章时连续翻章，每次都能接到下一章且无痕不落盘', (t) async {
+      final client = _ChapterClient();
+      await openChapters(t, 'continuous', client);
+      for (final i in [2, 3, 4, 5]) {
+        expect(paged(t).nextChapter?.title, '第$i章');
+        paged(t).onNext!();
+        await t.pump();
+        expect(paged(t).title, '第$i章');
+        await t.pumpAndSettle();
+      }
+      expect(client.requests, ['2', '3', '4', '5']);
+      expect(ChapterCache.count('continuous'), 0);
+    });
+
+    testWidgets('长章开头就准备好下一章排版，无需等到最后两页', (t) async {
+      await openChapters(t, 'layout', _ChapterClient());
+      final body = paged(t);
+      expect(body.nav!.page.value.$2, greaterThan(2));
+      final next = body.nextChapter!;
+      expect(PaginateCache.peek(
+        text: next.chapter.text, title: next.title, style: body.style, size: PagedBody.lastLayout!.$1,
+        options: body.titleOptions, paragraphSpacing: body.paragraphSpacing, indent: body.indent, textAlign: body.textAlign,
+      ), isNotNull);
+    });
+
+    testWidgets('自动跳过已读时预取真正要翻到的正文', (t) async {
+      final client = _ChapterClient();
+      await openChapters(t, 'skip', client, skip: true);
+      expect(paged(t).nextChapter?.title, '第4章');
+      expect(client.requests, ['4']);
+    });
+
+    testWidgets('预取短暂失败后，可在本章内重新准备下一章且不会无限重试', (t) async {
+      final client = _ChapterClient()..failures = 1;
+      await openChapters(t, 'retry', client);
+      await t.pump(const Duration(seconds: 4));
+      await t.pumpAndSettle();
+      expect(paged(t).nextChapter?.title, '第2章');
+      expect(client.requests, ['2', '2']);
+    });
+
+    testWidgets('断网时预取只重试一次，手动翻入后仍能正常请求', (t) async {
+      final client = _ChapterClient()..failures = 2;
+      await openChapters(t, 'offline', client);
+      for (var i = 0; i < 3; i++) {
+        await t.pump(const Duration(seconds: 5));
+      }
+      expect(client.requests, ['2', '2']);
+      paged(t).onNext!();
+      await pumpIoUntil(t, () => client.requests.length >= 3);
+      await t.pumpAndSettle();
+      expect(paged(t).title, '第2章');
+      expect(client.requests.where((cid) => cid == '2'), hasLength(3));
+    });
+
+    testWidgets('普通模式预取后两章，第二章翻入时第三章已经准备好', (t) async {
+      final client = _ChapterClient();
+      await openChapters(t, 'regular', client, private: false);
+      expect(client.requests, ['2', '3']);
+      // 立即翻入第二章，此时第三章已下载，但尚未写完缓存。
+      expect(paged(t).nextChapter?.title, '第2章');
+      paged(t).onNext!();
+      await t.pumpAndSettle();
+      expect(paged(t).title, '第2章');
+      final prepared = paged(t).nextChapter?.title;
+      await pumpIoUntil(t, () => ChapterCache.count('regular') == 3);
+      await closeChapters(t, 'regular');
+      expect(prepared, '第3章');
+      expect(client.requests, ['2', '3', '4']);
+    });
+
+    testWidgets('全本缓存先让下一章可读，再逐章补齐，关闭预加载或无痕时不启动', (t) async {
+      final client = _ChapterClient()..pending = Completer<void>();
+      await openChapters(t, 'book', client, private: false, book: true, count: 1);
+      expect(client.requests, ['2']);
+      client.pending!.complete();
+      await pumpIoUntil(t, () => ChapterCache.count('book') == 4);
+      expect(paged(t).nextChapter?.title, '第2章');
+      expect(client.requests, ['2', '3', '4', '5']);
+      await closeChapters(t, 'book');
+
+      final disabled = _ChapterClient();
+      await openChapters(t, 'no-window', disabled, private: false, book: true, count: 0);
+      expect(disabled.requests, isEmpty);
+      await closeChapters(t, 'no-window');
+
+      final incognito = _ChapterClient();
+      await openChapters(t, 'private-book', incognito, book: true);
+      expect(incognito.requests, ['2']);
+      expect(ChapterCache.count('private-book'), 0);
+      await closeChapters(t, 'private-book');
+    });
+
+    testWidgets('章节下载途中翻入会接手同一份请求', (t) async {
+      final client = _ChapterClient()..pending = Completer<void>();
+      await openChapters(t, 'share', client, count: 1);
+      expect(client.requests, ['2']);
+      paged(t).onNext!();
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 100));
+      client.pending!.complete();
+      await t.pumpAndSettle();
+      expect(paged(t).title, '第2章');
+      expect(client.requests.where((cid) => cid == '2'), hasLength(1));
+    });
+
+    testWidgets('预加载遇到访问限制不重复请求，退出后取消尚未执行的重试', (t) async {
+      final client = _ChapterClient()..denied = true;
+      await openChapters(t, 'denied', client);
+      await t.pump(const Duration(seconds: 5));
+      expect(client.interactive, [false]);
+      await t.pumpWidget(const SizedBox());
+      final disconnected = _ChapterClient()..failures = 1;
+      await openChapters(t, 'disposed', disconnected);
+      await t.pumpWidget(const SizedBox());
+      await t.pump(const Duration(seconds: 5));
+      expect(disconnected.requests, ['2']);
+    });
+
+    testWidgets('关闭预加载或仅限 Wi-Fi 且使用移动网络时不请求未打开的章节', (t) async {
+      final client = _ChapterClient();
+      resetNetStateCache(check: () async => [ConnectivityResult.mobile]);
+      addTearDown(resetNetStateCache);
+      await openChapters(t, 'off', client, count: 0);
+      expect(client.requests, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await openChapters(t, 'wifi', client, wifi: true, private: false, book: true);
+      expect(client.requests, isEmpty);
+      await closeChapters(t, 'wifi');
+    });
+
+    testWidgets('普通模式下一章明确拒绝访问时不反复请求，也不启动全本缓存', (t) async {
+      final client = _ChapterClient()..denied = true;
+      await openChapters(t, 'forbidden', client, count: 1, private: false, book: true);
+      await t.pump(const Duration(minutes: 3));
+      expect(client.requests, ['2']);
+      expect(ChapterCache.count('forbidden'), 0);
+      expect(paged(t).nextChapter, isNull);
+      await closeChapters(t, 'forbidden');
+    });
+
     testWidgets('阅读器外也能从帮助菜单打开阅读快捷键', (t) async {
       final router = GoRouter(routes: [GoRoute(path: '/', builder: (_, _) => const Scaffold(body: TextField()))]);
       addTearDown(router.dispose);
@@ -593,6 +907,241 @@ void main() {
       expect(find.text('快捷键'), findsOneWidget);
       expect(find.textContaining('Shift+空格'), findsOneWidget);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    const repeated = 'Anna 见到了 Anna。';
+    Future<void> openSelectionReader(WidgetTester t, String aid, {int mode = 2, String text = repeated, bool dual = false}) async {
+      await t.runAsync(() async {
+        await Hive.box('session').putAll({'r.mode': mode, 'r.font': 0, 'r.dual': dual, 'r.theme': 0, 'r.prefetch': 0});
+        await ChapterCache.put(aid, '401', Content(text: text, images: []));
+      });
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          novelProvider(aid).overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: MaterialApp(home: ReaderPage(aid: aid, cid: '401')),
+      ));
+      await pumpIoUntil(t, () => find.textContaining(text, findRichText: true).evaluate().isNotEmpty);
+      await t.pumpAndSettle();
+    }
+
+    final paragraph = find.byWidgetPredicate((w) => w is RichText && w.text.toPlainText().contains(repeated));
+    Future<void> selectLastWord(WidgetTester t) async {
+      final render = t.renderObject<RenderParagraph>(paragraph.first);
+      final offset = render.text.toPlainText().lastIndexOf('Anna');
+      final box = render.getBoxesForSelection(TextSelection(baseOffset: offset, extentOffset: offset + 4)).first.toRect();
+      final cursor = render.localToGlobal(box.center);
+      await t.tapAt(cursor, kind: PointerDeviceKind.mouse, buttons: 2);
+      await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('reader_selection_mac')), findsOneWidget);
+      expect(find.text('Anna'), findsOneWidget);
+    }
+
+    testWidgets('Mac 右键选择常用字色与高亮可以叠加，换色保留高亮，清除只影响本书这一项', (t) async {
+      const aid = 'quick-color';
+      await openSelectionReader(t, aid);
+      Future<void> apply(String action) async {
+        await selectLastWord(t);
+        final revision = ReplaceRules.changes.value;
+        await t.tap(find.byKey(ValueKey(action)), kind: PointerDeviceKind.mouse);
+        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        final container = ProviderScope.containerOf(t.element(find.byType(ReaderPage)));
+        await pumpIoUntil(t, () => !container.read(chapterProvider((aid, '401'))).isLoading);
+        await t.pumpAndSettle();
+        expect(find.byKey(const ValueKey('reader_selection_mac')), findsNothing);
+      }
+
+      await apply('reader_color_0');
+      final first = ReplaceRules.all().single;
+      expect((first.aid, first.kind, first.pattern), (aid, RuleKind.color, 'Anna'));
+      await apply('reader_highlight_1');
+      final highlight = ReplaceRules.all().singleWhere((r) => r.kind == RuleKind.highlight);
+      await apply('reader_color_3');
+      final changed = ReplaceRules.all().singleWhere((r) => r.kind == RuleKind.color);
+      expect(changed.id, first.id);
+      expect(changed.color, isNot(first.color));
+      expect(ReplaceRules.all().length, 2);
+      final marked = t.widget<RichText>(paragraph.first).text as TextSpan;
+      final text = marked.toPlainText();
+      for (final offset in [text.indexOf('Anna'), text.lastIndexOf('Anna')]) {
+        final word = marked.getSpanForPosition(TextPosition(offset: offset + 1));
+        expect(word?.style?.color, Color(changed.color), reason: marked.toStringDeep());
+        expect(word?.style?.backgroundColor, Color(highlight.color).withValues(alpha: 0.11));
+      }
+      await apply('reader_color_clear');
+      expect(ReplaceRules.all().single.id, highlight.id);
+      await closeChapters(t, aid);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 双页直接右键取消全局人名变色仅影响本书，重新着色后也可从调色盘取消', (t) async {
+      const aid = 'local-over-global';
+      const line = '八奈见出门。八奈见回来。';
+      const global = ReplaceRule(pattern: '八奈见', replacement: '', kind: RuleKind.color, color: 0xFF1E88E5, id: 'global');
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(1207, 781);
+      addTearDown(t.view.reset);
+      await t.runAsync(() => ReplaceRules.save([global]));
+      await openSelectionReader(t, aid, text: line, dual: true);
+      final para = find.byWidgetPredicate((w) => w is RichText && w.text.toPlainText().contains(line)).first;
+      Future<void> select({bool drag = false}) async {
+        final render = t.renderObject<RenderParagraph>(para);
+        final start = render.text.toPlainText().lastIndexOf('八奈见');
+        final box = render.getBoxesForSelection(TextSelection(baseOffset: start, extentOffset: start + 3)).first.toRect();
+        if (drag) {
+          final g = await t.startGesture(render.localToGlobal(box.centerLeft + const Offset(1, 0)), kind: PointerDeviceKind.mouse);
+          await g.moveTo(render.localToGlobal(box.centerRight - const Offset(1, 0)));
+          await g.up();
+          await t.pumpAndSettle();
+        }
+        await t.tapAt(render.localToGlobal(box.center), kind: PointerDeviceKind.mouse, buttons: 2);
+        await t.pumpAndSettle();
+        expect(find.byKey(const ValueKey('reader_selection_mac')), findsOneWidget);
+      }
+
+      Future<void> apply(Finder action) async {
+        final revision = ReplaceRules.changes.value;
+        await t.tap(action, kind: PointerDeviceKind.mouse);
+        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pumpAndSettle();
+      }
+
+      void checkCleared() {
+        expect(paged(t).chapter.ink, isEmpty);
+        final span = t.widget<RichText>(para).text;
+        final text = span.toPlainText();
+        for (final i in [text.indexOf('八奈见'), text.lastIndexOf('八奈见')]) {
+          expect(span.getSpanForPosition(TextPosition(offset: i + 1))?.style?.color, isNot(Color(global.color)));
+        }
+        final original = ReplaceRules.all().singleWhere((r) => r.aid.isEmpty);
+        expect((original.id, original.enabled, original.color), (global.id, true, global.color));
+        expect(Chapter.marked(line, const [], 'other').ink, hasLength(2));
+      }
+
+      expect(paged(t).chapter.ink, hasLength(2));
+      await select();
+      final clear = find.byKey(const ValueKey('reader_color_clear'));
+      expect(t.widget<InkWell>(clear).onTap, isNotNull);
+      await apply(clear);
+      checkCleared();
+      await select(drag: true);
+      expect(t.widget<InkWell>(clear).onTap, isNull);
+      await apply(find.byKey(const ValueKey('reader_color_0')));
+      expect(paged(t).chapter.ink, hasLength(2));
+      expect(paged(t).chapter.ink.first.rule.color, isNot(global.color));
+      await select(drag: true);
+      await t.tap(find.byKey(const ValueKey('reader_color_custom')));
+      await t.pumpAndSettle();
+      await apply(find.text('取消变色'));
+      checkCleared();
+      await closeChapters(t, aid);
+      await openSelectionReader(t, aid, text: line, dual: true);
+      checkCleared();
+      await select();
+      expect(find.text('全局变色 · 八奈见'), findsOneWidget);
+      await t.tap(find.byKey(const ValueKey('reader_global_color')));
+      await t.pumpAndSettle();
+      expect(find.text('停用全局变色？'), findsOneWidget);
+      await t.tap(find.text('取消'));
+      await t.pumpAndSettle();
+      checkCleared();
+      await closeChapters(t, aid);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 本书已取消后仍可切换全局变色，先确认所有匹配词，保留各书例外和高亮', (t) async {
+      const aid = 'global-toggle';
+      const global = ReplaceRule(pattern: 'Anna|Anne', replacement: '', kind: RuleKind.color, id: 'global');
+      const local = ReplaceRule(pattern: 'Anna', replacement: '', kind: RuleKind.color, aid: aid, id: 'local', enabled: false);
+      const note = ReplaceRule(pattern: 'Anna', replacement: '', kind: RuleKind.highlight, id: 'note');
+      await t.runAsync(() => ReplaceRules.save([local, note, global]));
+      await openSelectionReader(t, aid);
+      Future<void> open() async {
+        await selectLastWord(t);
+        await t.tap(find.byKey(const ValueKey('reader_global_color')));
+        await t.pumpAndSettle();
+        expect(find.textContaining('所有书籍'), findsOneWidget);
+        expect(find.textContaining(global.pattern), findsOneWidget);
+      }
+      Future<void> confirm(String action) async {
+        final revision = ReplaceRules.changes.value;
+        await t.tap(find.widgetWithText(FilledButton, action));
+        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pumpAndSettle();
+        expect(paged(t).chapter.ink, isEmpty);
+        expect(paged(t).chapter.marks, hasLength(2));
+        expect(ReplaceRules.all().first.enabled, isFalse);
+      }
+      await open();
+      await t.tap(find.text('取消'));
+      await t.pumpAndSettle();
+      expect(ReplaceRules.all().last.enabled, isTrue);
+      await open();
+      await confirm('停用');
+      expect(Chapter.marked('Anna Anne', const [], 'other').ink, isEmpty);
+      await open();
+      await confirm('启用');
+      expect(Chapter.marked('Anna Anne', const [], 'other').ink, hasLength(2));
+      await closeChapters(t, aid);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 取消高亮编辑不留下规则，关闭再启用高亮保留备注', (t) async {
+      const aid = 'note-mark';
+      await openSelectionReader(t, aid);
+      Future<void> custom() async {
+        await selectLastWord(t);
+        await t.tap(find.byKey(const ValueKey('reader_highlight_custom')));
+        await t.pumpAndSettle();
+        expect(find.text('高亮与备注'), findsOneWidget);
+        await t.enterText(find.byType(TextFormField), '旅行同伴');
+      }
+
+      await custom();
+      await t.tap(find.text('取消'));
+      await t.pumpAndSettle();
+      expect(ReplaceRules.all(), isEmpty);
+      await custom();
+      await t.tap(find.text('保存'));
+      await pumpIoUntil(t, () => RuleNotes.keysView(aid).isNotEmpty);
+      await t.pumpAndSettle();
+      final id = ReplaceRules.all().single.id;
+      for (final enabled in [false, true]) {
+        await selectLastWord(t);
+        final revision = ReplaceRules.changes.value;
+        await t.tap(find.byKey(ValueKey(enabled ? 'reader_highlight_3' : 'reader_highlight_clear')));
+        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pumpAndSettle();
+        final mark = ReplaceRules.all().single;
+        expect((mark.id, mark.enabled), (id, enabled));
+        expect(RuleNotes.get(aid, id), '旅行同伴');
+      }
+      await closeChapters(t, aid);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    for (final mode in [2, 0]) {
+      testWidgets('Mac 划线摘录命中重复词的第二处，重复操作不新增（模式 $mode）', (t) async {
+        final aid = 'excerpt-$mode';
+        await openSelectionReader(t, aid, mode: mode);
+        await selectLastWord(t);
+        await t.tap(find.text('划线摘录'), kind: PointerDeviceKind.mouse);
+        await pumpIoUntil(t, () => HighlightStore.forChapter(aid, '401').isNotEmpty);
+        await t.pumpAndSettle();
+        final entry = HighlightStore.forChapter(aid, '401').single;
+        final text = t.widget<RichText>(paragraph.first).text.toPlainText();
+        expect(entry.start, text.lastIndexOf('Anna'));
+        expect(entry.end, entry.start + 4);
+        expect(entry.quote, 'Anna');
+        expect(ReplaceRules.all(), isEmpty);
+        await selectLastWord(t);
+        await t.tap(find.text('编辑摘录'), kind: PointerDeviceKind.mouse);
+        await t.pumpAndSettle();
+        expect(HighlightStore.forChapter(aid, '401').single.id, entry.id);
+        expect(find.byType(AlertDialog), findsOneWidget);
+        await t.tap(find.text('取消'));
+        await t.pumpAndSettle();
+        await closeChapters(t, aid);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+    }
 
     for (final platform in [TargetPlatform.android, TargetPlatform.macOS]) {
       testWidgets('选字后先关闭选区，再退出阅读器（$platform）', (t) async {
@@ -679,7 +1228,9 @@ void main() {
       final originalPage = body().nav!.page.value;
       await t.tapAt(t.getCenter(find.byType(PagedBody)));
       await t.pumpAndSettle();
-      await t.tap(find.byTooltip('全书插图'));
+      await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+      await t.pumpAndSettle();
+      await t.tap(find.text('全书插图'));
       await t.pumpAndSettle();
       await t.tap(find.bySemanticsLabel('插图 10'));
       await t.pumpAndSettle();
@@ -728,7 +1279,9 @@ void main() {
       final originalTime = ReadingProgress.lastRead(aid);
       final originalOffset = ReadingProgress.of(aid)!.offset;
       Future<void> view() async {
-        await t.tap(find.byTooltip('全书插图'));
+        await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+        await t.pumpAndSettle();
+        await t.tap(find.text('全书插图'));
         await t.pumpAndSettle();
         await t.tap(find.bySemanticsLabel('插图 2'));
         await t.pumpAndSettle();
@@ -813,6 +1366,315 @@ void main() {
       expect(box.get('r.fontSize'), 31.0);
     });
 
+    for (final platform in [TargetPlatform.windows, TargetPlatform.macOS]) {
+      testWidgets('Mac 菜单改成悬浮胶囊，设置都在右上角，统计弹窗可打开；Windows 仍是上下栏（$platform）', (t) async {
+        t.view.devicePixelRatio = 1;
+        t.view.physicalSize = const Size(1100, 760);
+        addTearDown(t.view.reset);
+        await t.runAsync(() => Hive.box('session').putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0, 'r.wideSidebar': false}));
+        final chapter = Chapter(text: List.generate(80, (i) => '第$i段的旅行日记。').join('\n'), images: const [], marks: const []);
+        await t.pumpWidget(ProviderScope(
+          overrides: [
+            chapterProvider(('1', '402')).overrideWith((_) async => chapter),
+            novelProvider('1').overrideWith((_) => const Stream.empty()),
+            imageStoreProvider.overrideWithValue(_StubImageStore()),
+            sessionProvider.overrideWith(_StubSession.new),
+            nodeProvider.overrideWith(_StubNode.new),
+          ],
+          child: const MaterialApp(home: ReaderPage(aid: '1', cid: '402')),
+        ));
+        await t.pumpAndSettle();
+        await t.tapAt(t.getCenter(find.byType(PagedBody)));
+        await t.pumpAndSettle();
+        final mac = platform == TargetPlatform.macOS;
+        expect(find.byKey(const ValueKey('reader_mac_top')), mac ? findsOneWidget : findsNothing);
+        expect(find.byKey(const ValueKey('reader_mac_bottom')), mac ? findsOneWidget : findsNothing);
+        expect(find.byKey(const ValueKey('reader_top_bar')), mac ? findsNothing : findsOneWidget);
+        expect(find.byKey(const ValueKey('reader_bottom_bar')), mac ? findsNothing : findsOneWidget);
+        if (!mac) return;
+
+        // 进度框居中、不占满整行，下面一行是本章页码和全书进度
+        final progress = t.getRect(find.byKey(const ValueKey('reader_mac_progress')));
+        expect(progress.width, lessThan(1100 - 40));
+        expect((progress.center.dx - 550).abs(), lessThan(1));
+        expect(find.text('上一章'), findsOneWidget);
+        expect(find.text('读完了'), findsOneWidget); // 测试里没有目录，没有下一章
+        expect(find.textContaining('全书 '), findsOneWidget);
+        // 右上角：朗读、统计、夜间、排版、更多
+        for (final key in ['reader_mac_tts', 'reader_mac_stats', 'reader_mac_settings', 'reader_mac_more']) {
+          expect(t.getRect(find.byKey(ValueKey(key))).top, lessThan(60), reason: key);
+          expect(t.getRect(find.byKey(ValueKey(key))).left, greaterThan(550), reason: key);
+        }
+        await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+        await t.pumpAndSettle();
+        for (final label in ['添加书签', '书内搜索', '全书插图', '人物词典', '自动阅读', '更多设置']) {
+          expect(find.text(label), findsOneWidget, reason: label);
+        }
+        await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+        await t.pumpAndSettle();
+        await t.tap(find.byKey(const ValueKey('reader_mac_stats')));
+        await t.pumpAndSettle();
+        expect(find.byType(ReaderStatsDialog), findsOneWidget);
+        for (final label in ['已读章节', '累计时长', '阅读天数', '单日阅读最久', '笔记数量', '每日阅读']) {
+          expect(find.text(label), findsOneWidget, reason: label);
+        }
+        await t.tap(find.byTooltip('关闭'));
+        await t.pumpAndSettle();
+        expect(find.byType(ReaderStatsDialog), findsNothing);
+      }, variant: TargetPlatformVariant.only(platform));
+    }
+
+    testWidgets('手机菜单改成悬浮圆角块：顶部返回和书名、加书签、搜索和更多，朗读按钮浮在底部卡片上，底部卡片里是进度和目录书签夜间设置', (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(400, 860);
+      t.view.padding = const FakeViewPadding(top: 32, bottom: 24);
+      addTearDown(t.view.reset);
+      await t.runAsync(() => Hive.box('session').putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0, 'r.wideSidebar': false}));
+      final chapter = Chapter(text: List.generate(80, (i) => '第$i段的旅行日记。').join('\n'), images: const [], marks: const []);
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          chapterProvider(('1', '407')).overrideWith((_) async => chapter),
+          novelProvider('1').overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: const MaterialApp(home: ReaderPage(aid: '1', cid: '407')),
+      ));
+      await t.pumpAndSettle();
+      await t.tapAt(const Offset(200, 430));
+      await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('reader_top_bar')), findsNothing);
+      expect(find.byKey(const ValueKey('reader_bottom_bar')), findsNothing);
+      // 顶部：返回和标题在左，加书签、搜索和更多在右，都在状态栏下面
+      final titlePill = t.getRect(find.byKey(const ValueKey('reader_mac_title')));
+      expect(titlePill.top, greaterThanOrEqualTo(32));
+      expect(titlePill.left, lessThan(20));
+      final more = t.getRect(find.byKey(const ValueKey('reader_mac_more')));
+      expect(more.right, greaterThan(360));
+      expect(more.width, greaterThanOrEqualTo(44), reason: '手机按钮至少 44，手指好点');
+      expect(find.byKey(const ValueKey('reader_mac_stats')), findsNothing, reason: '统计收进更多');
+      expect(find.byKey(const ValueKey('reader_mac_settings')), findsNothing, reason: '设置在底部');
+      for (final key in ['reader_phone_bookmark', 'reader_phone_search']) {
+        final rect = t.getRect(find.byKey(ValueKey(key)));
+        expect(rect.top, lessThan(titlePill.bottom), reason: key);
+        expect(rect.left, greaterThan(200), reason: key);
+      }
+      // 底部卡片：留出手势条，里面是进度和四个常用按钮，不再有章数、页数那行小字
+      final card = t.getRect(find.byKey(const ValueKey('reader_mac_progress')));
+      expect(card.bottom, lessThanOrEqualTo(860 - 24));
+      expect(card.width, lessThan(400));
+      expect(find.textContaining('全书 '), findsNothing);
+      expect(find.textContaining('本章 '), findsNothing);
+      for (final label in ['目录', '书签', '夜间', '设置']) {
+        expect(t.getRect(find.text(label)).top, greaterThan(card.top), reason: label);
+      }
+      // 朗读：浮在底部卡片右上方的圆形按钮
+      final tts = t.getRect(find.byKey(const ValueKey('reader_mac_tts')));
+      expect(tts.bottom, lessThanOrEqualTo(card.top));
+      expect(tts.right, greaterThan(card.right - 60));
+      // 顶部的书签按钮加当前页书签，再点取消
+      await t.runAsync(() async {
+        await t.tap(find.byKey(const ValueKey('reader_phone_bookmark')));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await t.pumpAndSettle();
+      expect(Bookmarks.all('1'), hasLength(1));
+      expect(find.byIcon(Icons.bookmark), findsOneWidget);
+      // 更多：插图、人物、自动阅读、阅读统计；搜索已经放到顶部
+      await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+      await t.pumpAndSettle();
+      for (final label in ['全书插图', '人物词典', '自动阅读', '阅读统计', '更多设置']) {
+        expect(find.text(label), findsOneWidget, reason: label);
+      }
+      expect(find.text('书内搜索'), findsNothing);
+      expect(find.text('快捷键'), findsNothing);
+      await t.tap(find.text('阅读统计'));
+      await t.pumpAndSettle();
+      expect(find.byType(ReaderStatsDialog), findsOneWidget);
+      await t.tap(find.byTooltip('关闭'));
+      await t.pumpAndSettle();
+      // 目录弹窗：图标切换和书本卡片，没有文字标签页
+      await t.tap(find.text('目录'));
+      await t.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(t.widget<ReaderCataloguePanel>(find.byType(ReaderCataloguePanel)).floatingHeader, isNotNull);
+      expect(find.byType(TabBar), findsNothing);
+      expect(find.byTooltip('收起侧栏'), findsNothing, reason: '弹窗下拉关闭，不放关闭按钮');
+      await t.tap(find.byKey(const ValueKey('reader_sidebar_tab_1')));
+      await t.pumpAndSettle();
+      expect(find.text('第0段的旅行日记。'), findsWidgets, reason: '书签页列出刚加的书签');
+      Navigator.of(t.element(find.byType(ReaderCataloguePanel))).pop();
+      await t.pumpAndSettle();
+      // 底部「书签」直接打开书签页
+      await t.tap(find.text('书签'));
+      await t.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(t.widget<ReaderCataloguePanel>(find.byType(ReaderCataloguePanel)).initialTab, 1);
+      expect(find.textContaining('第0段的旅行日记'), findsWidgets);
+    });
+
+    Future<List<bool>> pumpMacReader(WidgetTester t, {String cid = '403'}) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(1100, 760);
+      addTearDown(t.view.reset);
+      await t.runAsync(() => Hive.box('session').putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0, 'r.theme': 0}));
+      final lights = <bool>[];
+      const channel = MethodChannel('ark/reader_window');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'trafficLights') lights.add(call.arguments['visible'] as bool);
+        return null;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final chapter = Chapter(text: List.generate(80, (i) => '第$i段的旅行日记。').join('\n'), images: const [], marks: const []);
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          chapterProvider(('1', cid)).overrideWith((_) async => chapter),
+          novelProvider('1').overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: MaterialApp(home: ReaderPage(aid: '1', cid: cid)),
+      ));
+      await t.pumpAndSettle();
+      return lights;
+    }
+
+    testWidgets('Mac 阅读时收起红绿灯，鼠标移到上下边缘唤出菜单，移开后自动收起', (t) async {
+      final lights = await pumpMacReader(t);
+      expect(lights.last, isFalse, reason: '进阅读页先收起红绿灯');
+      final top = find.byKey(const ValueKey('reader_mac_title'));
+      expect(top, findsNothing);
+      final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
+      addTearDown(mouse.removePointer);
+      await mouse.addPointer(location: const Offset(550, 380));
+      await t.pump();
+      expect(top, findsNothing, reason: '鼠标在正文中间不唤出菜单');
+      for (final edge in [const Offset(550, 8), const Offset(300, 752)]) {
+        await mouse.moveTo(edge);
+        await t.pumpAndSettle();
+        expect(top, findsOneWidget, reason: '$edge');
+        expect(find.byKey(const ValueKey('reader_mac_progress')), findsOneWidget);
+        expect(lights.last, isTrue, reason: '菜单出来时红绿灯也出来');
+        // 停在菜单上不收起
+        await mouse.moveTo(t.getCenter(find.byKey(const ValueKey('reader_mac_settings'))));
+        await t.pump(const Duration(seconds: 2));
+        await t.pumpAndSettle();
+        expect(top, findsOneWidget);
+        await mouse.moveTo(const Offset(550, 380));
+        await t.pump(const Duration(seconds: 1));
+        await t.pumpAndSettle();
+        expect(top, findsNothing, reason: '移回正文后自动收起');
+        expect(lights.last, isFalse);
+      }
+      // 点出来的菜单不会因为鼠标移开就收起
+      await t.tapAt(const Offset(550, 380));
+      await t.pumpAndSettle();
+      expect(top, findsOneWidget);
+      await mouse.moveTo(const Offset(560, 400));
+      await t.pump(const Duration(seconds: 2));
+      await t.pumpAndSettle();
+      expect(top, findsOneWidget);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 排版设置从右上角弹出悬浮面板，背景用大卡片选，右下角能拖大', (t) async {
+      await pumpMacReader(t, cid: '404');
+      await t.tapAt(const Offset(550, 380));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const ValueKey('reader_mac_settings')));
+      await t.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
+      final cards = find.byKey(const ValueKey('reader_theme_card_2'));
+      expect(cards, findsOneWidget);
+      final panel = t.getRect(find.ancestor(of: cards, matching: find.byType(AnimatedContainer)).last);
+      expect(panel.right, closeTo(1100 - 12, 1), reason: '贴着右上角');
+      expect(panel.top, closeTo(56, 1));
+      for (final tab in ['显示', '排版', '翻页']) {
+        expect(find.text(tab), findsOneWidget);
+      }
+      await t.runAsync(() async {
+        await t.tap(cards);
+        await Hive.box('session').flush();
+      });
+      await t.pumpAndSettle();
+      expect(Hive.box('session').get('r.theme'), 2);
+      await t.drag(find.byKey(const ValueKey('reader_settings_resize')), const Offset(0, 60));
+      await t.pumpAndSettle();
+      final bigger = t.getRect(find.ancestor(of: cards, matching: find.byType(AnimatedContainer)).last);
+      expect(bigger.height, greaterThan(panel.height + 30));
+      expect(bigger.width, panel.width);
+      // 点面板外面关闭
+      await t.tapAt(const Offset(100, 400));
+      await t.pumpAndSettle();
+      expect(cards, findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 右上角切夜间再切回日间，回到原来选的背景（跟随应用也不丢）', (t) async {
+      await pumpMacReader(t, cid: '406');
+      final box = Hive.box('session');
+      for (final day in [3, 1]) {
+        if (find.byKey(const ValueKey('reader_mac_title')).evaluate().isEmpty) {
+          await t.tapAt(const Offset(550, 380));
+          await t.pumpAndSettle();
+        }
+        // 在排版面板里选一个日间背景
+        await t.tap(find.byKey(const ValueKey('reader_mac_settings')));
+        await t.pumpAndSettle();
+        await t.runAsync(() async {
+          await t.tap(find.byKey(ValueKey('reader_theme_card_$day')));
+          await box.flush();
+        });
+        await t.pumpAndSettle();
+        await t.tapAt(const Offset(100, 400)); // 关掉面板
+        await t.pumpAndSettle();
+        expect(box.get('r.theme'), day);
+        for (final expected in [2, day]) {
+          await t.runAsync(() async {
+            await t.tap(find.byTooltip(expected == 2 ? '夜间模式' : '日间模式'));
+            await box.flush();
+          });
+          await t.pumpAndSettle();
+          expect(box.get('r.theme'), expected, reason: '从 $day 切换');
+        }
+      }
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 目录侧栏浮在左边，图标切换分页，点外面收起', (t) async {
+      final lights = await pumpMacReader(t, cid: '405');
+      final body = t.getRect(find.byType(PagedBody));
+      await t.tapAt(const Offset(550, 380));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const ValueKey('reader_sidebar_toggle')));
+      await t.pumpAndSettle();
+      final sidebar = find.byKey(const ValueKey('reader_floating_sidebar'));
+      expect(sidebar, findsOneWidget);
+      expect(find.byKey(const ValueKey('reader_mac_title')), findsNothing, reason: '打开侧栏时收起菜单');
+      expect(lights.last, isTrue, reason: '侧栏打开时显示红绿灯');
+      final rect = t.getRect(sidebar);
+      expect(rect.left, 10);
+      expect(rect.top, 40);
+      expect(t.getRect(find.byType(PagedBody)), body, reason: '不挤压正文');
+      expect(t.widget<ReaderCataloguePanel>(find.byType(ReaderCataloguePanel)).floatingHeader, isNotNull);
+      expect(find.byType(TabBar), findsNothing);
+      await t.tap(find.byKey(const ValueKey('reader_sidebar_tab_1')));
+      await t.pumpAndSettle();
+      expect(find.text('还没有书签'), findsOneWidget);
+      await t.tapAt(const Offset(900, 400));
+      await t.pumpAndSettle();
+      expect(sidebar, findsNothing);
+      expect(lights.last, isFalse);
+      // Esc 也能收起
+      await t.tapAt(const Offset(550, 380));
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const ValueKey('reader_sidebar_toggle')));
+      await t.pumpAndSettle();
+      await t.sendKeyEvent(LogicalKeyboardKey.escape);
+      await t.pumpAndSettle();
+      expect(sidebar, findsNothing);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
     testWidgets('两次主动跳页后可以逐次后退和前进，普通翻页不占历史', (t) async {
       await t.runAsync(() => Hive.box('session').putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0}));
       final chapter = Chapter(text: List.generate(600, (i) => '旅行日记第$i段。').join('\n'), images: const [], marks: const []);
@@ -881,9 +1743,9 @@ void main() {
       // 加载态左上角常驻返回按钮可见
       expect(find.byIcon(Icons.arrow_back), findsWidgets);
 
-      // 菜单收起时：顶栏与底栏彻底卸载，不保留屏幕外 SlideTransition / Slider
-      expect(find.descendant(of: find.byKey(const ValueKey('reader_top_bar')), matching: find.byType(SlideTransition)), findsNothing);
-      expect(find.descendant(of: find.byKey(const ValueKey('reader_bottom_bar')), matching: find.byType(SlideTransition)), findsNothing);
+      // 菜单收起时：顶部和底部的悬浮菜单彻底卸载，不保留屏幕外 SlideTransition / Slider
+      expect(find.descendant(of: find.byKey(const ValueKey('reader_mac_top')), matching: find.byType(SlideTransition)), findsNothing);
+      expect(find.descendant(of: find.byKey(const ValueKey('reader_mac_bottom')), matching: find.byType(SlideTransition)), findsNothing);
       expect(find.byType(Slider), findsNothing);
 
       // 轻触中央唤出菜单栏（加载中含无限旋转指示器，不能用 pumpAndSettle；需先起帧再推进 300ms 完成滑入）
@@ -891,8 +1753,8 @@ void main() {
       await t.pump();
       // 滑入动画中途：顶栏应从上方滑下（dy < 0），底栏应从下方滑上（dy > 0），不可错位复用状态
       await t.pump(const Duration(milliseconds: 60));
-      final topSlideBox = t.widget<SlideTransition>(find.descendant(of: find.byKey(const ValueKey('reader_top_bar')), matching: find.byType(SlideTransition)));
-      final bottomSlideBox = t.widget<SlideTransition>(find.descendant(of: find.byKey(const ValueKey('reader_bottom_bar')), matching: find.byType(SlideTransition)));
+      final topSlideBox = t.widget<SlideTransition>(find.descendant(of: find.byKey(const ValueKey('reader_mac_top')), matching: find.byType(SlideTransition)).first);
+      final bottomSlideBox = t.widget<SlideTransition>(find.descendant(of: find.byKey(const ValueKey('reader_mac_bottom')), matching: find.byType(SlideTransition)).first);
       expect(topSlideBox.position.value.dy, lessThan(0));
       expect(bottomSlideBox.position.value.dy, greaterThan(0));
 
@@ -904,8 +1766,8 @@ void main() {
       await t.tap(find.text('正在加载章节…'));
       await t.pump();
       await t.pump(const Duration(milliseconds: 300));
-      expect(find.descendant(of: find.byKey(const ValueKey('reader_top_bar')), matching: find.byType(SlideTransition)), findsNothing);
-      expect(find.descendant(of: find.byKey(const ValueKey('reader_bottom_bar')), matching: find.byType(SlideTransition)), findsNothing);
+      expect(find.descendant(of: find.byKey(const ValueKey('reader_mac_top')), matching: find.byType(SlideTransition)), findsNothing);
+      expect(find.descendant(of: find.byKey(const ValueKey('reader_mac_bottom')), matching: find.byType(SlideTransition)), findsNothing);
       expect(find.text('目录'), findsNothing);
 
       // 点击加载态左上角返回：无上层路由时不崩，安全回到书架
@@ -945,9 +1807,10 @@ void main() {
         expect(find.text('本章 0%'), findsWidgets);
         if (mode != 0) {
           final footer = t.widgetList<material.Text>(find.byType(material.Text)).map((w) => w.data ?? '')
-              .firstWhere((line) => RegExp(r'^\d+/\d+ · 本卷 ').hasMatch(line));
-          final total = footer.split('/')[1].split(' ').first;
-          expect(find.text(dual ? '1–2 / $total' : '1 / $total'), findsOneWidget);
+              .firstWhere((line) => RegExp(r'^\d+ / \d+$').hasMatch(line));
+          expect(footer, startsWith(dual ? '2 / ' : '1 / '), reason: '页脚右边默认只显示页码');
+          // 手机菜单里不再显示「本章 x / y 页」那行小字
+          expect(find.textContaining('本章 1'), findsNothing);
         }
         final slider = t.widget<Slider>(find.byType(Slider));
         final target = mode == 0 ? 51.0 : (slider.max / 2).roundToDouble();
@@ -984,20 +1847,14 @@ void main() {
       });
     }
 
-    testWidgets('宽屏人物侧栏显示当前记录，删除后返回目录，正文持续挂载', (t) async {
+    testWidgets('Mac 人物侧栏浮在正文上，显示当前记录，删除后返回目录，正文位置不变', (t) async {
       t.view.devicePixelRatio = 1;
       t.view.physicalSize = const Size(1080, 760);
       addTearDown(t.view.reset);
       await t.runAsync(() async {
-        await Hive.box('session').putAll({'r.wideSidebar': true, 'r.mode': 1, 'r.font': 0});
+        await Hive.box('session').putAll({'r.wideSidebar': false, 'r.mode': 1, 'r.font': 0});
         await BookCharacters.upsert(const BookCharacter(id: 'hero', aid: '1', name: '测试人物', ruleId: 'hero-rule'), note: '旧笔记');
       });
-      const channel = MethodChannel('ark/reader_sidebar');
-      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-      messenger.setMockMethodCallHandler(channel, (call) async {
-        return call.arguments['open'] == true ? 240.0 : 0.0;
-      });
-      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final record = BookCharacters.byId('1', 'hero')!;
       final rule = ReplaceRules.all().firstWhere((r) => r.id == record.ruleId);
       final chapter = Chapter(text: '测试人物出场。' * 300, images: const [], marks: [Mark(0, 4, rule)]);
@@ -1017,19 +1874,11 @@ void main() {
       nav.next?.call();
       await t.pumpAndSettle();
       final position = nav.page.value;
-      final initialBody = t.getRect(find.byType(PagedBody));
+      final body = t.getRect(find.byType(PagedBody));
       page.onMark(Mark(0, 4, rule));
-      await t.pump();
-      expect(t.getRect(find.byType(PagedBody)), initialBody, reason: '原生回调先到时，正文不能提前右移');
-      t.view.physicalSize = const Size(1320, 760);
-      await t.pump();
-      await t.pump(const Duration(milliseconds: 70));
-      final midBody = t.getRect(find.byType(PagedBody));
-      expect(midBody.shift(const Offset(-240, 0)), initialBody, reason: '动画中正文的屏幕坐标和宽度都保持不变');
       await t.pumpAndSettle();
-      final expandedBody = t.getRect(find.byType(PagedBody));
-      expect(expandedBody.width, initialBody.width);
-      expect(expandedBody.left - initialBody.left, 240);
+      expect(find.byKey(const ValueKey('reader_floating_sidebar')), findsOneWidget);
+      expect(t.getRect(find.byType(PagedBody)), body, reason: '悬浮侧栏不挤压正文');
       expect(find.text('测试人物'), findsOneWidget);
       expect(find.text('旧笔记'), findsOneWidget);
       await t.runAsync(() => BookCharacters.setNote(record, '新笔记'));
@@ -1042,10 +1891,8 @@ void main() {
       expect(nav.page.value, position);
       await t.tap(find.byTooltip('收起侧栏'));
       await t.pumpAndSettle();
-      expect(t.getRect(find.byType(PagedBody)), expandedBody, reason: '收起时也要等待原生窗口实际变窄');
-      t.view.physicalSize = const Size(1080, 760);
-      await t.pumpAndSettle();
-      expect(t.getRect(find.byType(PagedBody)), initialBody);
+      expect(find.byKey(const ValueKey('reader_floating_sidebar')), findsNothing);
+      expect(t.getRect(find.byType(PagedBody)), body);
       expect(nav.page.value, position);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
@@ -1069,9 +1916,16 @@ void main() {
       await t.tap(find.text('正在加载章节…'));
       await t.pump();
       await t.pump(const Duration(milliseconds: 350));
+      // 平板宽屏：侧栏开关在右上角「更多」里
       final arrow = find.byKey(const ValueKey('reader_sidebar_toggle'));
-      expect(t.getCenter(arrow).dx, lessThan(t.getCenter(find.text('目录')).dx));
+      expect(arrow, findsNothing);
+      await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
       expect(find.descendant(of: arrow, matching: find.byIcon(Icons.chevron_left)), findsOneWidget);
+      await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
       await t.tap(find.text('设置'));
       await t.pump();
       await t.pump(const Duration(milliseconds: 350));
@@ -1083,6 +1937,9 @@ void main() {
       await t.pump(const Duration(milliseconds: 350));
       expect(t.getTopLeft(panel).dx, 0);
       expect(t.widget<ReaderCataloguePanel>(panel).docked, isTrue);
+      await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
       expect(find.descendant(of: arrow, matching: find.byIcon(Icons.chevron_right)), findsOneWidget);
       await t.tap(arrow);
       await t.pump();

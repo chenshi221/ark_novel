@@ -887,11 +887,9 @@ class SidebarResume extends ConsumerWidget {
                     padding: const EdgeInsets.all(8),
                     child: Row(
                       children: [
-                        Container(
+                        SizedBox(
                           width: 32,
                           height: 45,
-                          decoration: BoxDecoration(borderRadius: BorderRadius.circular(4), boxShadow: const [BoxShadow(color: Color(0x33000000), blurRadius: 4, offset: Offset(0, 1))]),
-                          clipBehavior: Clip.antiAlias,
                           child: CoverImage(cover, aid: h.aid, thumbnail: true, decodeSize: const Size(32, 45)),
                         ),
                         const SizedBox(width: 9),

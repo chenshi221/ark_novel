@@ -141,17 +141,14 @@ class _VolumeDoneCardState extends State<_VolumeDoneCard> with SingleTickerProvi
                       clipBehavior: Clip.none,
                       children: [
                         Container(
-                      width: 150,
-                      height: 150 / 0.7,
-                      decoration: BoxDecoration(
-                        borderRadius: BorderRadius.circular(8),
-                        boxShadow: [
-                          BoxShadow(color: Color.lerp(glow, Colors.white, 0.35)!.withValues(alpha: 0.55), blurRadius: 60, spreadRadius: 8),
-                          const BoxShadow(color: Colors.black54, blurRadius: 16, offset: Offset(0, 8)),
-                        ],
-                      ),
-                      child: ClipRRect(borderRadius: BorderRadius.circular(8), child: NetImage(widget.cover)),
-                    ),
+                          width: 150,
+                          height: 150 / 0.7,
+                          decoration: BoxDecoration(
+                            borderRadius: BookCoverFrame.radius,
+                            boxShadow: [BoxShadow(color: Color.lerp(glow, Colors.white, 0.35)!.withValues(alpha: 0.55), blurRadius: 60, spreadRadius: 8)],
+                          ),
+                          child: BookCoverFrame(child: NetImage(widget.cover)),
+                        ),
                         if (art != null)
                           Positioned(
                             right: -78,

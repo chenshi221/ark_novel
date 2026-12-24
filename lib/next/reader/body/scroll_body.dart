@@ -104,6 +104,7 @@ class _ScrollBodyState extends State<ScrollBody> {
   final _viewportKey = GlobalKey();
   final _imageList = GlobalKey();
   bool _internalJump = false;
+  double? _scrollTarget;
   bool _autoOffsetPending = false;
   final _mountedBlocks = <int, ({int start, int end, GlobalKey key})>{};
   List<(int, int)> _blocks = const [];
@@ -353,11 +354,14 @@ class _ScrollBodyState extends State<ScrollBody> {
   void _nudge(double dy) {
     if (!_ownsNav || !_controller.hasClients) return;
     final p = _controller.position;
-    final to = (p.pixels + dy).clamp(0.0, p.maxScrollExtent);
+    final pending = _scrollTarget;
+    final to = ((pending ?? p.pixels) + dy).clamp(0.0, p.maxScrollExtent);
     if (AppMotion.reduce(context)) {
       _controller.jumpTo(to);
     } else {
-      _controller.animateTo(to, duration: AppMotion.fast, curve: AppMotion.decelerate);
+      final distance = (to - p.pixels).abs() / p.viewportDimension;
+      _scrollTarget = to;
+      _controller.animateTo(to, duration: PageMotion.duration(distance), curve: pending == null ? PageMotion.glide : Curves.easeOutCubic);
     }
   }
 
@@ -457,8 +461,9 @@ class _ScrollBodyState extends State<ScrollBody> {
       final ro = _paragraphForKey(entry.key);
       if (ro == null) continue;
       final pTop = ro.localToGlobal(Offset.zero).dy;
-      if (pTop + ro.size.height < top) continue;
-      final y = top - pTop;
+      // 顶上只露出不到 1 像素的那一行看不见，从下一行算起；不然切排版后会往回多出一行
+      if (pTop + ro.size.height <= top + 1) continue;
+      final y = top - pTop + 1;
       return y <= 0 ? entry.start : entry.start + ro.getPositionForOffset(Offset(0, y)).offset;
     }
     return _mountedBlocks[indices.last]!.end;
@@ -505,6 +510,7 @@ class _ScrollBodyState extends State<ScrollBody> {
 
     return NotificationListener<ScrollNotification>(
       onNotification: (n) {
+        if (n is ScrollEndNotification || (n is ScrollStartNotification && n.dragDetails != null)) _scrollTarget = null;
         if (n is ScrollUpdateNotification && !_internalJump) _layoutAnchor = null;
         if (n is ScrollStartNotification && n.dragDetails != null) {
           _restoreToken++;
@@ -580,7 +586,7 @@ class _ScrollBodyState extends State<ScrollBody> {
                       itemBuilder: (context, idx) {
                         final (start, end) = _blocks[idx];
                         final gap = spacing > 0 && idx + 1 < _blocks.length ? spacing : 0.0;
-                        return _ScrollTextBlock(
+                        final block = _ScrollTextBlock(
                           index: idx,
                           start: start,
                           end: end,
@@ -595,6 +601,7 @@ class _ScrollBodyState extends State<ScrollBody> {
                           onMount: _onBlockMount,
                           onUnmount: _onBlockUnmount,
                         );
+                        return _trackSelection(widget.nav, start, block);
                       },
                     ),
                   ),

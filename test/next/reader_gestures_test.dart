@@ -4,6 +4,29 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  testWidgets('滚动阅读连续按两次翻屏键，保留每屏重叠且不漏翻', (t) async {
+    final c = Chapter(text: List.filled(240, '用于滚动的正文').join('\n'), images: const [], marks: const []);
+    final nav = ReaderNav();
+    await t.pumpWidget(MaterialApp(home: ScrollBody(
+      chapter: c, spanOf: (a, b) => TextSpan(text: c.text.substring(a, b)),
+      style: const TextStyle(fontSize: 18), margin: 20, startOffset: 0,
+      onOffset: (_) {}, onEnd: () {}, onNext: null, wrap: (child) => child,
+      onTapZone: () {}, onMark: (_) {}, hasSelection: () => false, nav: nav,
+    )));
+    await t.pumpAndSettle();
+    final scroll = t.state<ScrollableState>(find.byType(Scrollable)).position;
+    nav.next!();
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 30));
+    expect(scroll.pixels, inExclusiveRange(0, scroll.viewportDimension * 0.35));
+    nav.next!();
+    await t.pumpAndSettle();
+    expect(scroll.pixels, closeTo(scroll.viewportDimension * 1.8, 0.1));
+    nav.prev!();
+    await t.pumpAndSettle();
+    expect(scroll.pixels, closeTo(scroll.viewportDimension * 0.9, 0.1));
+  });
+
   for (final paged in [true, false]) {
     testWidgets('${paged ? "分页" : "滚动"}模式下拉越线后系统取消，保留原书签', (t) async {
       var changes = 0;

@@ -45,6 +45,10 @@ class ReplaceRule {
 
   String get label => name.isEmpty ? pattern : name;
 
+  /// 选字规则按词保存，跨段的空白、换行和缩进视为同一处分隔。
+  static final _space = RegExp(r'[\s　]+');
+  static String selectionPattern(String text) => text.split(_space).where((s) => s.isNotEmpty).map(RegExp.escape).join(r'\s*');
+
   ReplaceRule copyWith({String? pattern, String? replacement, bool? enabled, RuleKind? kind, int? color, String? name, String? id, String? aid}) => ReplaceRule(
     pattern: pattern ?? this.pattern,
     replacement: replacement ?? this.replacement,
@@ -130,6 +134,46 @@ class ReplaceRules {
   /// 返回可变副本，兼容调用方原地增删改。
   static List<ReplaceRule> all() => List<ReplaceRule>.of(allView());
 
+  /// 只查选区所属的全局字色。即使本书设置了例外，也能从正文管理原来的规则。
+  static Mark? globalColorAt(String text, int start, int end, List<ReplaceRule> rules) {
+    if (start < 0 || start >= end || end > text.length) return null;
+    for (final mark in marks(text, rules, '', RuleKind.color)) {
+      if (mark.start > start) break;
+      if (mark.end >= end) return mark;
+    }
+    // 允许在原处重新启用人名和别名，不在用户选字时执行已停用的任意正则。
+    for (final rule in rules) {
+      if (rule.enabled || rule.kind != RuleKind.color || rule.aid.isNotEmpty) continue;
+      final names = _MarkMatcher.parseLiteralAlternatives(rule.pattern);
+      if (names == null) continue;
+      for (final name in names) {
+        for (var pos = max(0, end - name.length); pos <= start; pos++) {
+          if (text.startsWith(name, pos)) return Mark(pos, pos + name.length, rule);
+        }
+      }
+    }
+    return null;
+  }
+
+  /// 下层还有同词着色时，把本书的开关置为关闭。删除本书规则会让全局颜色立即重新出现。
+  static Future<void> clearBookColor(ReplaceRule rule, String word) async {
+    if (rule.aid.isEmpty || rule.kind != RuleKind.color || word.isEmpty) return;
+    final rules = all();
+    final index = rules.indexWhere((r) => r.id == rule.id);
+    if (index >= 0) {
+      final remaining = [...rules]..removeAt(index);
+      final inherited = marks(word, remaining, rule.aid, RuleKind.color);
+      if (!inherited.any((m) => m.start == 0 && m.end == word.length)) {
+        await remove(rule);
+        return;
+      }
+      rules[index] = rules[index].copyWith(enabled: false);
+    } else {
+      rules.add(rule.copyWith(enabled: false));
+    }
+    await save(rules);
+  }
+
   /// 保存时顺带给改过的规则打上修改时间，删掉的规则记墓碑，同步靠它们决定谁新谁旧。
   static Future<void> save(List<ReplaceRule> rules, {Map<String, Object?> writes = const {}, Iterable<String> tombstones = const []}) async {
     final old = {
@@ -196,7 +240,7 @@ class ReplaceRules {
 
   static final _backref = RegExp(r'\$(\d)');
   static final _compiled = <String, RegExp>{};
-  static final _matcherCache = <(String, List<ReplaceRule>), _MarkMatcher>{};
+  static final _matcherCache = <(String, List<ReplaceRule>, RuleKind?), _MarkMatcher>{};
 
   static RegExp _regex(String pattern) {
     final hit = _compiled.remove(pattern);
@@ -231,22 +275,22 @@ class ReplaceRules {
   }
 
   /// 在 [text] 里找出所有高亮：先写的规则优先，重叠的后者让位；结果按位置排序、互不重叠。
-  static List<Mark> marks(String text, [List<ReplaceRule>? rules, String aid = '']) {
+  static List<Mark> marks(String text, [List<ReplaceRule>? rules, String aid = '', RuleKind? layer]) {
     if (text.isEmpty) return const [];
     final list = rules ?? allView();
     if (list.isEmpty) return const [];
     final _MarkMatcher matcher;
     if (rules == null || identical(list, _cachedList) || identical(list, _hantRules)) {
-      final key = (aid, list);
+      final key = (aid, list, layer);
       final hit = _matcherCache.remove(key);
       if (hit != null) {
         matcher = _matcherCache[key] = hit;
       } else {
         if (_matcherCache.length >= 16) _matcherCache.remove(_matcherCache.keys.first);
-        matcher = _matcherCache[key] = _MarkMatcher.compile(list, aid);
+        matcher = _matcherCache[key] = _MarkMatcher.compile(list, aid, layer);
       }
     } else {
-      matcher = _MarkMatcher.compile(list, aid);
+      matcher = _MarkMatcher.compile(list, aid, layer);
     }
     return matcher.match(text);
   }
@@ -272,6 +316,7 @@ class _MarkMatcher {
     required this.literalPrios,
     required this.literalSeqs,
     required this.regexRules,
+    this.bookColors = const {},
   });
 
   static final _emptyRoot = _TrieNode();
@@ -288,6 +333,7 @@ class _MarkMatcher {
   final List<int> literalPrios;
   final List<int> literalSeqs;
   final List<({ReplaceRule rule, int prio, int seq})> regexRules;
+  final Map<String, ReplaceRule> bookColors;
 
   /// 将仅含纯字面量及 `|` 分支的正则模式（如人物词典生成的 `RegExp.escape` 拼接模式）拆为字面量列表；
   /// 含任意正则语法、非字面量转义或空分支时返回 null，回退到标准正则执行。
@@ -324,7 +370,7 @@ class _MarkMatcher {
     return out;
   }
 
-  factory _MarkMatcher.compile(List<ReplaceRule> list, String aid) {
+  factory _MarkMatcher.compile(List<ReplaceRule> list, String aid, RuleKind? layer) {
     final order = <String, int>{};
     for (var i = 0; i < list.length; i++) {
       order[list[i].id] = i;
@@ -334,9 +380,15 @@ class _MarkMatcher {
     final literalPrios = <int>[];
     final literalSeqs = <int>[];
     final regexRules = <({ReplaceRule rule, int prio, int seq})>[];
+    final bookColors = <String, ReplaceRule>{};
 
     for (var i = 0; i < list.length; i++) {
       final r = list[i];
+      if (layer != null && r.kind != layer) continue;
+      if (r.kind == RuleKind.color && aid.isNotEmpty && r.aid == aid) {
+        final previous = bookColors[r.pattern];
+        if (previous == null || (!previous.enabled && r.enabled)) bookColors[r.pattern] = r;
+      }
       if (!r.enabled || r.kind == RuleKind.replace || r.pattern.isEmpty || (r.aid.isNotEmpty && r.aid != aid)) continue;
       final prio = order[r.id] ?? 0;
       final alts = parseLiteralAlternatives(r.pattern);
@@ -373,7 +425,20 @@ class _MarkMatcher {
       literalPrios: literalPrios,
       literalSeqs: literalSeqs,
       regexRules: regexRules,
+      bookColors: bookColors,
     );
+  }
+
+  /// 以实际命中的词查本书开关，避免把全局正则里的其他人名一起屏蔽。同步后的规则顺序不影响本书优先级。
+  void _emit(List<Mark> out, String text, int start, int end, ReplaceRule rule) {
+    if (bookColors.isNotEmpty && rule.kind == RuleKind.color) {
+      final local = bookColors[ReplaceRule.selectionPattern(text.substring(start, end))];
+      if (local != null) {
+        if (!local.enabled) return;
+        rule = local;
+      }
+    }
+    out.add(Mark(start, end, rule));
   }
 
   List<Mark> match(String text) {
@@ -442,7 +507,7 @@ class _MarkMatcher {
         touched.clear();
         if (winIdx >= 0) {
           final end = pos + winLen;
-          out.add(Mark(pos, end, literalRules[winIdx]));
+          _emit(out, text, pos, end, literalRules[winIdx]);
           globalEnd = end;
         }
       }
@@ -519,7 +584,7 @@ class _MarkMatcher {
     var end = 0;
     for (final m in found) {
       if (m.start >= end) {
-        out.add(Mark(m.start, m.end, m.rule));
+        _emit(out, text, m.start, m.end, m.rule);
         end = m.end;
       }
     }
