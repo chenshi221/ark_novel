@@ -123,7 +123,7 @@ const _preferences = <String, Object>{
   'r.pageAnim': true,
   'r.prefetch': 2,
   'r.prefetchWifi': false,
-  'r.prefetchBook': false,
+  'r.prefetchBook': true,
   'r.hant': false,
   'r.autoScrollSpeed': 60.0,
   'r.autoTurnSeconds': 8,

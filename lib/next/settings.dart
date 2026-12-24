@@ -72,7 +72,7 @@ const defaultTitleOptions = (style: 0, align: 0, top: 0, bottom: 1.2);
 
 /// 阅读器的外观和翻页方式。
 class ReaderPrefs {
-  const ReaderPrefs({this.fontSize = 17, this.lineHeight = 1.6, this.letterSpacing = 0, this.paragraphSpacing = 8, this.theme = 5, this.mode = 3, this.font = 1, this.margin = 20, this.ttsRate = 0.5, this.ttsPitch = 1.0, this.ttsVoice = '', this.ttsHighlight = true, this.ttsAutoNext = true, this.dual = true, this.wideSidebar = false, this.dim = 0, this.volumeKeys = true, this.tapZone = 0, this.tapInvert = 0, this.keepScreenOn = true, this.fullscreen = true, this.showStatus = true, this.skipRead = false, this.chapterToast = false, this.warm = 0, this.grayscale = false, this.invert = false, this.customBrightness = false, this.brightness = 0.5, this.volumeInvert = false, this.pageAnim = true, this.prefetch = 2, this.prefetchWifi = false, this.prefetchBook = false, this.hant = false, this.autoScrollSpeed = 60, this.autoTurnSeconds = 8, this.bgTexture = 0, this.bgImageOpacity = 0.35, this.headerLeft = 1, this.headerRight = 0, this.footerLeft = 8, this.footerRight = 9, this.dayTheme = 5, this.nightImageDim = 0.2, this.justify = true, this.indent = 2, this.marginV = 0, this.headerCenter = 0, this.footerCenter = 0, this.frameStyle = 0, this.frameOpacity = 0.35, this.ruleStyle = 0, this.ruleOpacity = 0.3, this.titleStyle = 0, this.titleAlign = 0, this.titleTop = 0, this.titleBottom = 1.2});
+  const ReaderPrefs({this.fontSize = 17, this.lineHeight = 1.6, this.letterSpacing = 0, this.paragraphSpacing = 8, this.theme = 5, this.mode = 3, this.font = 1, this.margin = 20, this.ttsRate = 0.5, this.ttsPitch = 1.0, this.ttsVoice = '', this.ttsHighlight = true, this.ttsAutoNext = true, this.dual = true, this.wideSidebar = false, this.dim = 0, this.volumeKeys = true, this.tapZone = 0, this.tapInvert = 0, this.keepScreenOn = true, this.fullscreen = true, this.showStatus = true, this.skipRead = false, this.chapterToast = false, this.warm = 0, this.grayscale = false, this.invert = false, this.customBrightness = false, this.brightness = 0.5, this.volumeInvert = false, this.pageAnim = true, this.prefetch = 2, this.prefetchWifi = false, this.prefetchBook = true, this.hant = false, this.autoScrollSpeed = 60, this.autoTurnSeconds = 8, this.bgTexture = 0, this.bgImageOpacity = 0.35, this.headerLeft = 1, this.headerRight = 0, this.footerLeft = 8, this.footerRight = 9, this.dayTheme = 5, this.nightImageDim = 0.2, this.justify = true, this.indent = 2, this.marginV = 0, this.headerCenter = 0, this.footerCenter = 0, this.frameStyle = 0, this.frameOpacity = 0.35, this.ruleStyle = 0, this.ruleOpacity = 0.3, this.titleStyle = 0, this.titleAlign = 0, this.titleTop = 0, this.titleBottom = 1.2});
 
   final double fontSize;
   final double lineHeight;
@@ -366,7 +366,7 @@ class ReaderPrefsController extends Notifier<ReaderPrefs> {
       pageAnim: (_box.get('r.pageAnim') as bool?) ?? true,
       prefetch: (_box.get('r.prefetch') as int?) ?? 2,
       prefetchWifi: (_box.get('r.prefetchWifi') as bool?) ?? false,
-      prefetchBook: (_box.get('r.prefetchBook') as bool?) ?? false,
+      prefetchBook: (_box.get('r.prefetchBook') as bool?) ?? const ReaderPrefs().prefetchBook,
       hant: (_box.get('r.hant') as bool?) ?? false,
       autoScrollSpeed: ((_box.get('r.autoScrollSpeed') as num?)?.toDouble() ?? 60).clamp(20, 220),
       autoTurnSeconds: ((_box.get('r.autoTurnSeconds') as int?) ?? 8).clamp(3, 30),

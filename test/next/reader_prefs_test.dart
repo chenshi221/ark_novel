@@ -11,6 +11,26 @@ import 'package:hive_ce/hive.dart';
 import 'package:ark_novel/next/settings.dart';
 
 void main() {
+  test('全本缓存正文默认开启，已明确关闭的设置保留', () async {
+    final dir = Directory.systemTemp.createTempSync('ark_reader_defaults');
+    addTearDown(() async {
+      await Hive.close();
+      dir.deleteSync(recursive: true);
+    });
+    Hive.init(dir.path);
+    final box = await Hive.openBox('session');
+    expect(const ReaderPrefs().prefetchBook, isTrue);
+    final initial = ProviderContainer();
+    final prefs = initial.read(readerPrefsProvider);
+    expect(prefs.prefetchBook, isTrue);
+    initial.read(readerPrefsProvider.notifier).update(prefs.copyWith(prefetchBook: false));
+    initial.dispose();
+    await box.flush();
+    final reloaded = ProviderContainer();
+    addTearDown(reloaded.dispose);
+    expect(reloaded.read(readerPrefsProvider).prefetchBook, isFalse);
+  });
+
   test('夜间按钮记住每种浅色底，并按应用当前底色处理跟随主题', () {
     const light = ColorScheme.light();
     const dark = ColorScheme.dark();
