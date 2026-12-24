@@ -154,7 +154,7 @@ jobs:
           cache: ${{ matrix.platform != 'windows' || github.event_name != 'schedule' }}
 
       - name: Cache CocoaPods
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.platform == 'macos' && contains(needs.preflight.outputs.platforms, matrix.platform)
         with:
           path: |
@@ -171,7 +171,7 @@ jobs:
         run: echo "hash=$(xcodebuild -version | shasum -a 256 | awk '{print $1}')" >> "$GITHUB_OUTPUT"
 
       - name: Cache macOS Pods build
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.platform == 'macos' && contains(needs.preflight.outputs.platforms, matrix.platform)
         with:
           path: build/macos/Build/Intermediates.noindex/Pods.build
@@ -181,7 +181,7 @@ jobs:
 
       # 插件用 -ExcludeVersion 解包不同版本的 CppWinRT，构建目录每次重新生成。
       - name: Cache NuGet downloads
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: matrix.platform == 'windows' && contains(needs.preflight.outputs.platforms, matrix.platform)
         with:
           path: |
