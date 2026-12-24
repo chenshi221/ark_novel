@@ -171,6 +171,7 @@ class _PagedBodyState extends State<PagedBody> {
   Object? _sig;
   int _page = 0;
   int _settledPage = 0;
+  int? _slideTarget;
   int _cur = 0; // 当前页开头的字符偏移
   // 重新分页时按它定位：打开时的位置，之后是用户翻到的页的开头。重新分页只会落到包含它的那页，
   // 不改它，所以来回改字号、转屏不会每次往前吸附一点、越漂越远
@@ -194,10 +195,10 @@ class _PagedBodyState extends State<PagedBody> {
     if (p == _page) return;
     if (widget.curl) {
       _curl.goTo(p);
-    } else if (AppMotion.reduce(context)) {
+    } else if (!widget.animate || AppMotion.reduce(context)) {
       _controller?.jumpToPage(p + _base);
     } else {
-      _controller?.animateToPage(p + _base, duration: AppMotion.fast, curve: AppMotion.decelerate);
+      _controller?.animateToPage(p + _base, duration: PageMotion.duration(1), curve: PageMotion.glide);
     }
   }
 
@@ -638,10 +639,10 @@ class _PagedBodyState extends State<PagedBody> {
     switch (tapActionAt(widget.tapZone, widget.tapInvert, local, size, paged: true)) {
       case TapAction.prev:
         widget.onUserInteract?.call();
-        _step(-1);
+        _step(-1, anchor: local.dy / size.height);
       case TapAction.next:
         widget.onUserInteract?.call();
-        _step(1);
+        _step(1, anchor: local.dy / size.height);
       case TapAction.menu:
         widget.onTapZone();
         return false;
@@ -653,6 +654,7 @@ class _PagedBodyState extends State<PagedBody> {
   void _dropController() {
     final old = _controller;
     _controller = null;
+    _slideTarget = null;
     if (old != null) WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
   }
 
@@ -668,19 +670,25 @@ class _PagedBodyState extends State<PagedBody> {
     }
   }
 
-  void _step(int delta) {
+  void _step(int delta, {double anchor = 0.84}) {
     if (!mounted || (widget.nav != null && !identical(widget.nav?._owner, this))) return;
-    widget.curl ? (delta > 0 ? _curl.next() : _curl.prev()) : _slide(delta);
+    widget.curl ? (delta > 0 ? _curl.next(anchor: anchor) : _curl.prev(anchor: anchor)) : _slide(delta);
   }
 
   void _slide(int delta) {
-    final target = _page + delta;
+    final controller = _controller;
+    if (controller == null || !controller.hasClients) return;
+    final pending = _slideTarget;
+    final target = (pending ?? _page) + delta;
+    if (pending != null && (target < (_canTurnPrev ? -1 : 0) || target >= _units + (_canTurnNext ? 1 : 0))) return;
     if (target < 0 && (!_canTurnPrev || !widget.animate)) return _reachStart();
     if (target >= _units && (!_canTurnNext || !widget.animate)) return _reachEnd();
     if (widget.animate && !AppMotion.reduce(context)) {
-      _controller?.animateToPage(target + _base, duration: AppMotion.fast, curve: AppMotion.decelerate);
+      _slideTarget = target;
+      final distance = (target + _base - (controller.page ?? _base.toDouble())).abs();
+      controller.animateToPage(target + _base, duration: PageMotion.duration(distance), curve: pending == null ? PageMotion.glide : Curves.easeOutCubic);
     } else {
-      _controller?.jumpToPage(target + _base);
+      controller.jumpToPage(target + _base);
     }
   }
 
@@ -787,13 +795,17 @@ class _PagedBodyState extends State<PagedBody> {
                 _scrolling = true;
                 _overscroll = 0;
                 _dragFrom = n.dragDetails == null ? null : _controller?.page;
-                if (n.dragDetails != null) widget.onUserInteract?.call();
+                if (n.dragDetails != null) {
+                  _slideTarget = null;
+                  widget.onUserInteract?.call();
+                }
               }
               // 第一页往前滑、最后一页往后滑：松手后切到上一章 / 下一章
               if (n is ScrollUpdateNotification) _overscroll = 0;
               if (n is OverscrollNotification && n.dragDetails != null) _overscroll = n.overscroll;
               if (n is ScrollEndNotification) {
                 _scrolling = false;
+                _slideTarget = null;
                 _dragFrom = null;
                 final at = _controller?.page ?? 0;
                 final unit = at.round() - _base;

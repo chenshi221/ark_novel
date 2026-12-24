@@ -62,6 +62,19 @@ void main() {
     await t.pumpAndSettle();
   }
 
+  testWidgets('滑动模式连续按键从上次目标继续，反向抵消一屏', (t) async {
+    final nav = ReaderNav();
+    await pump(t, width: 1200, dual: true, nav: nav, offsets: []);
+    nav.next!();
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 25));
+    nav.next!();
+    nav.next!();
+    nav.prev!();
+    await t.pumpAndSettle();
+    expect(nav.page.value.$1, 2);
+  });
+
   testWidgets('宽屏双页：一屏两页，键盘翻页一次前进一屏', (t) async {
     final nav = ReaderNav();
     final offsets = <int>[];

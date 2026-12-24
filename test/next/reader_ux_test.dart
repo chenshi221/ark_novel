@@ -690,6 +690,30 @@ void main() {
       await pumpIoUntil(t, () => flushed);
     }
 
+    for (final mode in [1, 2, 3]) {
+      testWidgets('Mac 翻页方式 $mode 的触控板横向手势只翻一屏，纵向手势仍可回翻', (t) async {
+        final aid = 'trackpad-$mode';
+        await openChapters(t, aid, _ChapterClient(), count: 0, mode: mode, animate: true);
+        final nav = paged(t).nav!;
+        final center = t.getCenter(find.byType(PagedBody));
+        Future<void> pan(Offset delta) async {
+          final gesture = await t.createGesture(kind: PointerDeviceKind.trackpad);
+          await gesture.panZoomStart(center);
+          for (var i = 1; i <= 4; i++) {
+            await gesture.panZoomUpdate(center, pan: delta * i.toDouble(), timeStamp: Duration(milliseconds: i * 30));
+            await t.pump(const Duration(milliseconds: 30));
+          }
+          await gesture.panZoomEnd(timeStamp: const Duration(milliseconds: 140));
+          await t.pumpAndSettle();
+        }
+        await pan(const Offset(-66, 0));
+        expect(nav.page.value.$1, 1);
+        await pan(const Offset(0, 45));
+        expect(nav.page.value.$1, 0);
+        await closeChapters(t, aid);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+    }
+
     for (final entry in ['下一章按钮', '目录', '章末翻页']) {
       testWidgets('Mac 关闭全本缓存，停留三分钟后断网从$entry进入下一章不再加载', (t) async {
         final aid = 'stay-$entry';

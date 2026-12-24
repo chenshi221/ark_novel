@@ -5,7 +5,7 @@ import 'dart:ui' show ImageFilter;
 import 'package:battery_plus/battery_plus.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart' show ValueListenable, compute, defaultTargetPlatform, kIsWeb, listEquals;
-import 'package:flutter/gestures.dart' show PointerDeviceKind, PointerPanZoomUpdateEvent, PointerScrollEvent, PointerScrollInertiaCancelEvent, PointerSignalEvent;
+import 'package:flutter/gestures.dart' show DragStartBehavior, PointerDeviceKind, PointerScrollEvent, PointerScrollInertiaCancelEvent, PointerSignalEvent;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -57,6 +57,7 @@ import '../volume_covers.dart';
 import '../volumes.dart';
 import '../widgets.dart';
 import 'auto_scroll.dart';
+import 'page_physics.dart';
 import 'paginator.dart';
 import 'reader_bg.dart';
 import 'jump_history.dart';
@@ -704,7 +705,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   final _wheelFilter = ScrollWheelTurnFilter();
-  Offset _panDelta = Offset.zero;
+  double _panDelta = 0;
   bool _panTurned = false;
 
   /// 分页模式下滚轮 / macOS 触控板双指翻页：经 [ScrollWheelTurnFilter] 去重，单次轻滑最多翻 1 页。
@@ -721,14 +722,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (turn < 0) _nav.prev?.call();
   }
 
-  void _onPanZoomUpdate(PointerPanZoomUpdateEvent e) {
+  void _onTrackpadVerticalDrag(DragUpdateDetails details) {
     if (_bar || _panTurned) return;
-    _panDelta += e.panDelta;
-    if (_panDelta.dx.abs() < 48 && _panDelta.dy.abs() < 56) return;
+    _panDelta += details.delta.dy;
+    if (_panDelta.abs() < 56) return;
     _panTurned = true;
     _autoScroll.pauseByUser();
-    final forward = _panDelta.dx.abs() >= _panDelta.dy.abs() ? _panDelta.dx < 0 : _panDelta.dy < 0;
-    forward ? _nav.next?.call() : _nav.prev?.call();
+    _panDelta < 0 ? _nav.next?.call() : _nav.prev?.call();
   }
 
   void _toggleBar() {
@@ -808,12 +808,14 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   /// [child] 按章节 id 做 key，所以同一章里改字号、跳书签不会触发。
   Widget _chapterSwitch(ReaderPrefs prefs, Widget child) {
     if (!prefs.pageAnim || AppMotion.reduce(context)) return child;
+    final duration = prefs.mode == 0 ? AppMotion.fast : PageMotion.duration(1);
     return ClipRect(
       child: AnimatedSwitcher(
-        duration: _seamless ? Duration.zero : (prefs.mode == 0 ? AppMotion.fast : AppMotion.standard),
-        switchInCurve: AppMotion.decelerate,
-        switchOutCurve: AppMotion.exit,
-        layoutBuilder: (current, previous) => Stack(fit: StackFit.expand, children: [?previous.lastOrNull, ?current]),
+        duration: _seamless ? Duration.zero : duration,
+        reverseDuration: duration,
+        switchInCurve: PageMotion.glide,
+        switchOutCurve: const FlippedCurve(PageMotion.glide),
+        layoutBuilder: (current, previous) => Stack(fit: StackFit.expand, children: [if (!_seamless) ?previous.lastOrNull, ?current]),
         transitionBuilder: (c, a) {
           if (prefs.mode == 0) return FadeTransition(opacity: a, child: c);
           final incoming = c.key == ValueKey(_cid);
@@ -1339,18 +1341,21 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     ref.listen(readerPrefsProvider.select((p) => p.wideSidebar), (_, enabled) {
       if (!enabled && _sidebarOpen && !_macSidebar) unawaited(_setSidebar(false));
     });
-    final readingSurface = Focus(
+    // 与正文的横向手势竞争，由 Flutter 锁定主方向。同一次双指滑动不能既拖动纸面又触发按键式翻页。
+    final readingSurface = GestureDetector(
+      supportedDevices: const {PointerDeviceKind.trackpad},
+      excludeFromSemantics: true,
+      dragStartBehavior: DragStartBehavior.down,
+      onVerticalDragStart: prefs.mode == 0 ? null : (_) {
+        _panDelta = 0;
+        _panTurned = false;
+      },
+      onVerticalDragUpdate: prefs.mode == 0 ? null : _onTrackpadVerticalDrag,
+      child: Focus(
           autofocus: true,
           onKeyEvent: (_, e) => _onKey(e, prev, next, prefs.mode),
           child: Listener(
             onPointerSignal: prefs.mode == 0 ? null : _onWheel,
-            onPointerPanZoomStart: prefs.mode == 0
-                ? null
-                : (_) {
-                    _panDelta = Offset.zero;
-                    _panTurned = false;
-                  },
-            onPointerPanZoomUpdate: prefs.mode == 0 ? null : _onPanZoomUpdate,
             child: Scaffold(
               resizeToAvoidBottomInset: false, // 键盘盖在上面，不把正文压矮（压矮会重新分页、跳页）
               backgroundColor: palette.bg,
@@ -2022,7 +2027,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
               ),
             ),
           ),
-        );
+        ),
+    );
     final extent = _sidebarExtent(prefs);
     final sidebar = extent > 0;
     final characterId = _sidebarCharacterId;
