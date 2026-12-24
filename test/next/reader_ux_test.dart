@@ -22,7 +22,9 @@ import 'package:ark_novel/next/cache.dart';
 import 'package:ark_novel/next/characters.dart';
 import 'package:ark_novel/next/progress.dart';
 import 'package:ark_novel/next/volumes.dart';
-import 'package:ark_novel/next/rules.dart' show Mark, ReplaceRule, ReplaceRules, RuleKind;
+import 'package:ark_novel/next/rules.dart' show Mark, ReplaceRule, ReplaceRules, RuleKind, RuleNotes;
+import 'package:ark_novel/next/highlights.dart' show HighlightStore;
+import 'package:flutter/rendering.dart' show RenderParagraph;
 import 'package:ark_novel/next/hant.dart';
 import 'package:ark_novel/next/image_cache.dart';
 import 'package:ark_novel/next/pages/novel_page.dart';
@@ -881,6 +883,197 @@ void main() {
       expect(find.text('快捷键'), findsOneWidget);
       expect(find.textContaining('Shift+空格'), findsOneWidget);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    const repeated = 'Anna 见到了 Anna。';
+    Future<void> openSelectionReader(WidgetTester t, String aid, {int mode = 2, String text = repeated, bool dual = false}) async {
+      await t.runAsync(() async {
+        await Hive.box('session').putAll({'r.mode': mode, 'r.font': 0, 'r.dual': dual, 'r.theme': 0, 'r.prefetch': 0});
+        await ChapterCache.put(aid, '401', Content(text: text, images: []));
+      });
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          novelProvider(aid).overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: MaterialApp(home: ReaderPage(aid: aid, cid: '401')),
+      ));
+      await pumpIoUntil(t, () => find.textContaining(text, findRichText: true).evaluate().isNotEmpty);
+      await t.pumpAndSettle();
+    }
+
+    final paragraph = find.byWidgetPredicate((w) => w is RichText && w.text.toPlainText().contains(repeated));
+    Future<void> selectLastWord(WidgetTester t) async {
+      final render = t.renderObject<RenderParagraph>(paragraph.first);
+      final offset = render.text.toPlainText().lastIndexOf('Anna');
+      final box = render.getBoxesForSelection(TextSelection(baseOffset: offset, extentOffset: offset + 4)).first.toRect();
+      final cursor = render.localToGlobal(box.center);
+      await t.tapAt(cursor, kind: PointerDeviceKind.mouse, buttons: 2);
+      await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('reader_selection_mac')), findsOneWidget);
+      expect(find.text('Anna'), findsOneWidget);
+    }
+
+    testWidgets('Mac 右键选择常用字色与高亮可以叠加，换色保留高亮，清除只影响本书这一项', (t) async {
+      const aid = 'quick-color';
+      await openSelectionReader(t, aid);
+      Future<void> apply(String action) async {
+        await selectLastWord(t);
+        final revision = ReplaceRules.changes.value;
+        await t.tap(find.byKey(ValueKey(action)), kind: PointerDeviceKind.mouse);
+        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        final container = ProviderScope.containerOf(t.element(find.byType(ReaderPage)));
+        await pumpIoUntil(t, () => !container.read(chapterProvider((aid, '401'))).isLoading);
+        await t.pumpAndSettle();
+        expect(find.byKey(const ValueKey('reader_selection_mac')), findsNothing);
+      }
+
+      await apply('reader_color_0');
+      final first = ReplaceRules.all().single;
+      expect((first.aid, first.kind, first.pattern), (aid, RuleKind.color, 'Anna'));
+      await apply('reader_highlight_1');
+      final highlight = ReplaceRules.all().singleWhere((r) => r.kind == RuleKind.highlight);
+      await apply('reader_color_3');
+      final changed = ReplaceRules.all().singleWhere((r) => r.kind == RuleKind.color);
+      expect(changed.id, first.id);
+      expect(changed.color, isNot(first.color));
+      expect(ReplaceRules.all().length, 2);
+      final marked = t.widget<RichText>(paragraph.first).text as TextSpan;
+      final text = marked.toPlainText();
+      for (final offset in [text.indexOf('Anna'), text.lastIndexOf('Anna')]) {
+        final word = marked.getSpanForPosition(TextPosition(offset: offset + 1));
+        expect(word?.style?.color, Color(changed.color), reason: marked.toStringDeep());
+        expect(word?.style?.backgroundColor, Color(highlight.color).withValues(alpha: 0.11));
+      }
+      await apply('reader_color_clear');
+      expect(ReplaceRules.all().single.id, highlight.id);
+      await closeChapters(t, aid);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 双页直接右键取消全局人名变色仅影响本书，重新着色后也可从调色盘取消', (t) async {
+      const aid = 'local-over-global';
+      const line = '八奈见出门。八奈见回来。';
+      const global = ReplaceRule(pattern: '八奈见', replacement: '', kind: RuleKind.color, color: 0xFF1E88E5, id: 'global');
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(1207, 781);
+      addTearDown(t.view.reset);
+      await t.runAsync(() => ReplaceRules.save([global]));
+      await openSelectionReader(t, aid, text: line, dual: true);
+      final para = find.byWidgetPredicate((w) => w is RichText && w.text.toPlainText().contains(line)).first;
+      Future<void> select({bool drag = false}) async {
+        final render = t.renderObject<RenderParagraph>(para);
+        final start = render.text.toPlainText().lastIndexOf('八奈见');
+        final box = render.getBoxesForSelection(TextSelection(baseOffset: start, extentOffset: start + 3)).first.toRect();
+        if (drag) {
+          final g = await t.startGesture(render.localToGlobal(box.centerLeft + const Offset(1, 0)), kind: PointerDeviceKind.mouse);
+          await g.moveTo(render.localToGlobal(box.centerRight - const Offset(1, 0)));
+          await g.up();
+          await t.pumpAndSettle();
+        }
+        await t.tapAt(render.localToGlobal(box.center), kind: PointerDeviceKind.mouse, buttons: 2);
+        await t.pumpAndSettle();
+        expect(find.byKey(const ValueKey('reader_selection_mac')), findsOneWidget);
+      }
+
+      Future<void> apply(Finder action) async {
+        final revision = ReplaceRules.changes.value;
+        await t.tap(action, kind: PointerDeviceKind.mouse);
+        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pumpAndSettle();
+      }
+
+      void checkCleared() {
+        expect(paged(t).chapter.ink, isEmpty);
+        final span = t.widget<RichText>(para).text;
+        final text = span.toPlainText();
+        for (final i in [text.indexOf('八奈见'), text.lastIndexOf('八奈见')]) {
+          expect(span.getSpanForPosition(TextPosition(offset: i + 1))?.style?.color, isNot(Color(global.color)));
+        }
+        final original = ReplaceRules.all().singleWhere((r) => r.aid.isEmpty);
+        expect((original.id, original.enabled, original.color), (global.id, true, global.color));
+        expect(Chapter.marked(line, const [], 'other').ink, hasLength(2));
+      }
+
+      expect(paged(t).chapter.ink, hasLength(2));
+      await select();
+      final clear = find.byKey(const ValueKey('reader_color_clear'));
+      expect(t.widget<InkWell>(clear).onTap, isNotNull);
+      await apply(clear);
+      checkCleared();
+      await select(drag: true);
+      expect(t.widget<InkWell>(clear).onTap, isNull);
+      await apply(find.byKey(const ValueKey('reader_color_0')));
+      expect(paged(t).chapter.ink, hasLength(2));
+      expect(paged(t).chapter.ink.first.rule.color, isNot(global.color));
+      await select(drag: true);
+      await t.tap(find.byKey(const ValueKey('reader_color_custom')));
+      await t.pumpAndSettle();
+      await apply(find.text('取消变色'));
+      checkCleared();
+      await closeChapters(t, aid);
+      await openSelectionReader(t, aid, text: line, dual: true);
+      checkCleared();
+      await closeChapters(t, aid);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 取消高亮编辑不留下规则，关闭再启用高亮保留备注', (t) async {
+      const aid = 'note-mark';
+      await openSelectionReader(t, aid);
+      Future<void> custom() async {
+        await selectLastWord(t);
+        await t.tap(find.byKey(const ValueKey('reader_highlight_custom')));
+        await t.pumpAndSettle();
+        expect(find.text('高亮与备注'), findsOneWidget);
+        await t.enterText(find.byType(TextFormField), '旅行同伴');
+      }
+
+      await custom();
+      await t.tap(find.text('取消'));
+      await t.pumpAndSettle();
+      expect(ReplaceRules.all(), isEmpty);
+      await custom();
+      await t.tap(find.text('保存'));
+      await pumpIoUntil(t, () => RuleNotes.keysView(aid).isNotEmpty);
+      await t.pumpAndSettle();
+      final id = ReplaceRules.all().single.id;
+      for (final enabled in [false, true]) {
+        await selectLastWord(t);
+        final revision = ReplaceRules.changes.value;
+        await t.tap(find.byKey(ValueKey(enabled ? 'reader_highlight_3' : 'reader_highlight_clear')));
+        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pumpAndSettle();
+        final mark = ReplaceRules.all().single;
+        expect((mark.id, mark.enabled), (id, enabled));
+        expect(RuleNotes.get(aid, id), '旅行同伴');
+      }
+      await closeChapters(t, aid);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    for (final mode in [2, 0]) {
+      testWidgets('Mac 划线摘录命中重复词的第二处，重复操作不新增（模式 $mode）', (t) async {
+        final aid = 'excerpt-$mode';
+        await openSelectionReader(t, aid, mode: mode);
+        await selectLastWord(t);
+        await t.tap(find.text('划线摘录'), kind: PointerDeviceKind.mouse);
+        await pumpIoUntil(t, () => HighlightStore.forChapter(aid, '401').isNotEmpty);
+        await t.pumpAndSettle();
+        final entry = HighlightStore.forChapter(aid, '401').single;
+        final text = t.widget<RichText>(paragraph.first).text.toPlainText();
+        expect(entry.start, text.lastIndexOf('Anna'));
+        expect(entry.end, entry.start + 4);
+        expect(entry.quote, 'Anna');
+        expect(ReplaceRules.all(), isEmpty);
+        await selectLastWord(t);
+        await t.tap(find.text('编辑摘录'), kind: PointerDeviceKind.mouse);
+        await t.pumpAndSettle();
+        expect(HighlightStore.forChapter(aid, '401').single.id, entry.id);
+        expect(find.byType(AlertDialog), findsOneWidget);
+        await t.tap(find.text('取消'));
+        await t.pumpAndSettle();
+        await closeChapters(t, aid);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+    }
 
     for (final platform in [TargetPlatform.android, TargetPlatform.macOS]) {
       testWidgets('选字后先关闭选区，再退出阅读器（$platform）', (t) async {

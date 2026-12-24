@@ -71,6 +71,7 @@ import 'volume_done.dart';
 
 part 'page/reader_data.dart';
 part 'page/reader_mac_menu.dart';
+part 'page/reader_mac_selection.dart';
 part 'page/reader_overlays.dart';
 part 'page/reader_phone_menu.dart';
 
@@ -924,6 +925,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   // ---- 选字菜单与高亮备注 ----
+  void _refreshAnnotations() {
+    if (mounted) setState(() {});
+  }
+
   bool get _hasSelection => (_selected ?? '').isNotEmpty;
 
   bool _dismissSelection() {
@@ -940,15 +945,15 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   /// 选中的文字变成正则：空白（含缩进、换行）都换成 `\s*`，这样跨段选中也能匹配原文。
-  static String _patternOf(String selected) => selected.split(_wsRe).where((e) => e.isNotEmpty).map(RegExp.escape).join(r'\s*');
+  static String _patternOf(String selected) => ReplaceRule.selectionPattern(selected);
 
   /// 只保留我们需要的几项，不带系统自带的全选、分享、搜索、翻译。
-  Widget _selectionMenu(BuildContext context, SelectableRegionState state) => _ReaderSelectionMenu(
+  Widget _selectionMenu(BuildContext context, SelectableRegionState state, ReaderPalette palette, TextStyle style) => _ReaderSelectionMenu(
     onVisibility: (visible) {
       if (!mounted || (!visible && !identical(_menuRegion, state))) return;
       setState(() => _menuRegion = visible ? state : null);
     },
-    child: AdaptiveTextSelectionToolbar.buttonItems(
+    child: _macSidebar ? _macSelectionMenu(state, palette, style) : AdaptiveTextSelectionToolbar.buttonItems(
       anchors: state.contextMenuAnchors,
       buttonItems: [
         ContextMenuButtonItem(
@@ -997,6 +1002,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (text.isEmpty) return;
     final matchRange = _locateSelectionRange(text, selected, _offset);
     if (matchRange == null) return;
+    await _saveExcerpt(text, matchRange);
+  }
+
+  Future<void> _saveExcerpt(String text, (int, int) matchRange, {bool quick = false}) async {
     final entry = await HighlightStore.add(
       aid: widget.aid,
       cid: _cid,
@@ -1005,7 +1014,16 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       end: matchRange.$2,
       quote: text.substring(matchRange.$1, matchRange.$2).trim(),
     );
-    if (mounted) await _editHighlight(entry);
+    if (!mounted) return;
+    if (!quick) return _editHighlight(entry);
+    _refreshAnnotations();
+    ScaffoldMessenger.maybeOf(context)
+      ?..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+        content: const Text('已保存划线摘录'),
+        duration: const Duration(seconds: 2),
+        action: SnackBarAction(label: '编辑', onPressed: () { if (mounted) _editHighlight(entry); }),
+      ));
   }
 
   /// 在章节正文里定位选中文本对应的 `[start, end)`，优先就近匹配当前偏移附近，支持跨段空白归一化。
@@ -1043,7 +1061,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
         ),
       );
     }
-    if (mounted) setState(() {});
+    _refreshAnnotations();
   }
 
   /// 高亮选中的文字：同一本书里相同的文字只有一条高亮规则，所有出现的地方共用一份备注。随后直接打开备注框。
@@ -1102,7 +1120,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   // 正文里鼠标拖动是选字，不滚动不翻页（翻页用滚轮、键盘、点两侧）
-  Widget _selectable(Widget child) => ScrollConfiguration(
+  Widget _selectable(Widget child, ReaderPalette palette, TextStyle style) => ScrollConfiguration(
     behavior: ScrollConfiguration.of(context).copyWith(dragDevices: ScrollConfiguration.of(context).dragDevices.difference({PointerDeviceKind.mouse})),
     child: Builder(builder: (context) {
       final key = GlobalObjectKey<SelectionAreaState>(context);
@@ -1118,7 +1136,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
           _selectedRegion = _hasSelection ? region : null;
           if (wasSelected != _hasSelection) setState(() {});
         },
-        contextMenuBuilder: _selectionMenu,
+        contextMenuBuilder: (context, state) => _selectionMenu(context, state, palette, style),
         child: child,
       );
     }),
@@ -1385,7 +1403,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                             }
                             InlineSpan spanOf(int from, int to) => spanOfHighlight(from, to, _tts.highlight.value);
                             final key = ValueKey((_cid, _epoch, prefs.mode));
-                            void onMark(Mark m) => _onMarkTap(m, palette, accent);
+                            void onMark(Mark m) => _onMarkTap(m, palette, accent, c, style);
                             // 相邻章节：有缓存、或者预加载已经取了才接上，不为这个多联网（预加载关了、不在 Wi-Fi 时就还是原来的换章动画）
                             ChapterPeek? peek(CatChapter? ch) {
                               if (ch == null) return null;
@@ -1429,7 +1447,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                     // 全书最后一章滑到底再往后：这卷刚读完就庆祝一下
                                     onNext: next == null ? (_justFinished() == null ? null : () => _celebrate(_justFinished()!, hasNext: false)) : () => _go(next.cid),
                                     nextLabel: next == null ? '读完了' : '下一章',
-                                    wrap: _selectable,
+                                    wrap: (child) => _selectable(child, palette, style),
                                     onTapZone: _toggleBar,
                                     menuOpen: () => _bar,
                                     tapZone: prefs.tapZone,
@@ -1494,7 +1512,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                     onPrev: prev == null ? null : () => _go(prev.cid, offset: kToEnd),
                                     // 全书最后一章再往后翻：这卷刚读完就庆祝一下
                                     onNext: next == null ? (_justFinished() == null ? null : () => _celebrate(_justFinished()!, hasNext: false)) : () => _go(next.cid),
-                                    wrap: _selectable,
+                                    wrap: (child) => _selectable(child, palette, style),
                                     onTapZone: _toggleBar,
                                     menuOpen: () => _bar,
                                     tapZone: prefs.tapZone,
@@ -2237,9 +2255,14 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   /// 点击正文高亮词：若绑定了人物词典词条优先弹出「角色浮窗底栏」，否则走原备注编辑逻辑。
-  void _onMarkTap(Mark m, ReaderPalette palette, Color accent) async {
+  void _onMarkTap(Mark m, ReaderPalette palette, Color accent, Chapter chapter, TextStyle style) async {
     final char = BookCharacters.byRuleId(widget.aid, m.rule.id);
     if (char == null) {
+      if (_macSidebar && m.rule.aid == widget.aid) {
+        final ink = chapter.ink.where((r) => r.start <= m.start && r.end >= m.end).firstOrNull;
+        await _customMark(m.rule, chapter.text.substring(m.start, m.end), palette, style, ink == null ? null : Color(ink.rule.color));
+        return;
+      }
       await _editNote(m.rule);
       return;
     }

@@ -9,10 +9,11 @@ import 'text.dart';
 /// 变色 / 高亮选颜色：一排预设色、最近自定义过的颜色，点「调色盘」展开自己调（色相、饱和度、亮度、十六进制），
 /// 上面的预览按正文里真实的样子画——变色只染字，高亮带一层淡底色。
 class ColorPickerField extends StatefulWidget {
-  const ColorPickerField({super.key, required this.color, required this.onChanged, this.sample = '润奈', this.highlight = false});
+  const ColorPickerField({super.key, required this.color, required this.onChanged, this.sample = '润奈', this.highlight = false, this.preview});
 
   final int color;
   final ValueChanged<int> onChanged;
+  final Widget? preview;
 
   /// 预览里显示的文字（一般是选中的字）
   final String sample;
@@ -147,7 +148,7 @@ class _ColorPickerFieldState extends State<ColorPickerField> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         // 预览：前后各一段普通文字，中间是染色的样子
-        Container(
+        widget.preview ?? Container(
           width: double.infinity,
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
           decoration: BoxDecoration(color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.5), borderRadius: BorderRadius.circular(10)),
