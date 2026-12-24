@@ -197,6 +197,7 @@ class Shelf3DView extends StatefulWidget {
     required this.heroEnabled,
     required this.coverOf,
     required this.badgeOf,
+    this.infoChangesOf,
     required this.subtitleOf,
     required this.actionOf,
     required this.onOpen,
@@ -221,6 +222,8 @@ class Shelf3DView extends StatefulWidget {
 
   /// 封面右上角的角标（未读数、多选时的勾），没有就返回 null
   final Widget? Function(LibBook book) badgeOf;
+
+  final Listenable Function(LibBook book)? infoChangesOf;
 
   /// 书名下面那一行：连载状态、读到第几卷、未读几章
   final String Function(LibBook book) subtitleOf;
@@ -576,6 +579,8 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
         final canScroll = stageH + infoH > height + 1;
         final pc = _controller((Shelf3DLayout.step(w) / c.maxWidth).clamp(0.15, 0.95));
         final cur = _cur.clamp(0, books.length - 1);
+        final infoChanges = widget.infoChangesOf?.call(books[cur]);
+        Widget info() => _info(books[cur], cur, textScale);
         final widthChanged = (_lastCoverWidth - w).abs() > 8;
         if (widthChanged) {
           _lastCoverWidth = w;
@@ -601,7 +606,11 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     SizedBox(key: const ValueKey('shelf-3d-stage'), height: stageH, child: _stage(pc, w, c.maxWidth, stageH)),
-                    SizedBox(key: const ValueKey('shelf-3d-info'), height: infoH, child: _info(books[cur], cur, textScale)),
+                    SizedBox(
+                      key: const ValueKey('shelf-3d-info'),
+                      height: infoH,
+                      child: infoChanges == null ? info() : ListenableBuilder(listenable: infoChanges, builder: (_, _) => info()),
+                    ),
                   ],
                 ),
               ),

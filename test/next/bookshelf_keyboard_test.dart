@@ -25,8 +25,13 @@ void main() {
 
   tearDown(Hive.close);
 
-  for (final (platform, display) in [(TargetPlatform.macOS, 5), (TargetPlatform.android, 5), (TargetPlatform.macOS, 4)]) {
-    testWidgets('仅桌面书脊按实际续读位置显示章节（布局 $display）', (tester) async {
+  for (final (platform, display) in [(TargetPlatform.macOS, 5), (TargetPlatform.android, 5), (TargetPlatform.macOS, 4), (TargetPlatform.android, 4)]) {
+    testWidgets('书脊按实际续读位置显示章节，立体模式仍显示书籍状态（布局 $display）', (tester) async {
+      final phone = platform == TargetPlatform.android;
+      if (phone) {
+        await tester.binding.setSurfaceSize(const Size(320, 640));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+      }
       await Hive.box('session').putAll({
         'shelfDisplay': display,
         'shelf3d:': '1',
@@ -44,9 +49,8 @@ void main() {
         child: const MaterialApp(home: BookshelfPage()),
       ));
       await tester.pumpAndSettle();
-      final desktopSpine = platform == TargetPlatform.macOS && display == 5;
-      expect(find.text(desktopSpine ? '上次读到 · 第一章 夜航 · 未读 2 章' : '已完结 · 未读 2 章'), findsOneWidget);
-      if (desktopSpine) {
+      expect(find.text(display == 5 ? '上次读到 · 第一章 夜航 · 未读 2 章' : '已完结 · 未读 2 章'), findsOneWidget);
+      if (display == 5) {
         final spine = tester.widget<ShelfSpineView>(find.byWidgetPredicate((w) => w is ShelfSpineView && w.keyboardActive));
         String line(String aid) => spine.subtitleOf(spine.books.singleWhere((b) => b.aid == aid));
         expect(line('2'), '连载中');
@@ -55,13 +59,14 @@ void main() {
         final more = find.byTooltip('书籍操作').hitTestable();
         final read = find.bySubtype<FilledButton>().hitTestable();
         expect(tester.getSize(more).height, tester.getSize(read).height);
+        if (phone) expect(tester.getSize(more).shortestSide, greaterThanOrEqualTo(kMinInteractiveDimension));
         await tester.tap(more);
         await tester.pumpAndSettle();
         expect(find.text('选择多本'), findsOneWidget);
         await tester.tapAt(const Offset(10, 10));
         await tester.pumpAndSettle();
 
-        // 桌面打开阅读历史时书架仍会保留，删除记录后不能再显示旧章名。
+        // 书架仍挂载时，删除记录后不能再显示旧章名。
         await ReadingHistory.remove('1');
         await tester.pumpAndSettle();
         expect(find.text('已完结 · 未读 2 章'), findsOneWidget);
