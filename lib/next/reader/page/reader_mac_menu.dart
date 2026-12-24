@@ -245,6 +245,7 @@ extension _MacReaderMenu on _ReaderPageState {
     required Color accent,
     required List<CatVolume> catalogue,
     bool phone = false,
+    NovelPage? novel,
   }) {
     final fg = palette.fg;
     final autoActive = _autoScroll.isActive;
@@ -273,6 +274,7 @@ extension _MacReaderMenu on _ReaderPageState {
         item(Icons.people_outline, '人物词典', _openCharactersPage),
         item(autoActive ? Icons.stop_circle_outlined : Icons.slow_motion_video_rounded, autoActive ? '停止自动阅读' : '自动阅读', () => _toggleAutoScroll(prefs)),
         item(Icons.record_voice_over_outlined, '朗读设置', () => _openTtsSheet(palette, accent)),
+        if (phone) item(Icons.data_usage_rounded, '阅读统计', () => _openReaderStats(palette, accent, novel), key: const ValueKey('reader_phone_more_stats')),
         // 平板宽屏的停靠侧栏
         if (phone && _allowsSidebar(prefs))
           item(_sidebarOpen ? Icons.chevron_right : Icons.chevron_left, _sidebarOpen ? '收起侧栏' : '展开侧栏', _toggleSidebar, key: const ValueKey('reader_sidebar_toggle')),
@@ -334,7 +336,7 @@ extension _MacReaderMenu on _ReaderPageState {
               listenable: _autoScroll,
               builder: (_, _) {
                 if (!speaking && !_autoScroll.isActive) {
-                  return const SizedBox.shrink();
+                  return phone ? Padding(padding: const EdgeInsets.only(bottom: 10), child: SizedBox(width: boxWidth, child: _phoneTtsButton(palette, content))) : const SizedBox.shrink();
                 }
                 return Padding(
                   padding: const EdgeInsets.only(bottom: 10),
@@ -462,6 +464,7 @@ extension _MacReaderMenu on _ReaderPageState {
                     },
                   ),
                 ),
+                if (phone) _phoneActions(prefs: prefs, palette: palette, basePalette: basePalette ?? palette, accent: accent, novel: novel),
                 ]),
               ),
             ),

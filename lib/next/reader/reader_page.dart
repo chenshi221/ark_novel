@@ -71,6 +71,7 @@ import 'volume_done.dart';
 part 'page/reader_data.dart';
 part 'page/reader_mac_menu.dart';
 part 'page/reader_overlays.dart';
+part 'page/reader_phone_menu.dart';
 
 /// 仅记录当前窗口的需求。真正的活跃请求由 ImageStore 持有，在预取完成时自动摘除。
 class ReaderImageWindow {
@@ -177,6 +178,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   late final _sidebarSlide = AnimationController(vsync: this, duration: AppMotion.standard);
   static const _windowChannel = MethodChannel('ark/reader_window');
   bool get _macSidebar => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
+  /// 手机（含平板）：菜单也是浮在正文上的圆角块，常用按钮在底部卡片里。
+  bool get _phoneMenu => !kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS);
   String? _sidebarCharacterId;
 
   /// Mac 的侧栏是悬浮的，不占正文宽度，窗口多窄都能开。
@@ -1599,8 +1602,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                         ),
                       ),
                     ),
-                    // Mac：浮在正文上的圆角胶囊菜单，代替下面的上下实心栏
-                    if (_macSidebar) ...[
+                    // Mac 和手机：浮在正文上的圆角胶囊菜单，代替下面的上下实心栏
+                    if (_macSidebar || _phoneMenu) ...[
                       Positioned(
                         key: const ValueKey('reader_mac_top'),
                         top: 0,
@@ -1611,7 +1614,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                           hiddenOffset: const Offset(0, -0.6),
                           builder: (context) => Theme(
                             data: readerTheme,
-                            child: _macTopMenu(
+                            child: _phoneMenu
+                                ? _phoneTopMenu(prefs: prefs, palette: palette, accent: accent, novel: novel, content: content, title: title, incognito: incognito)
+                                : _macTopMenu(
                               prefs: prefs,
                               palette: palette,
                               basePalette: basePalette,
@@ -1643,6 +1648,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                               next: next,
                               title: title,
                               bottomPad: bottomPad,
+                              phone: _phoneMenu,
                               basePalette: basePalette,
                               novel: novel,
                             ),
@@ -1651,7 +1657,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                       ),
                     ],
                     // 顶部菜单栏：滑动 + 渐隐过渡，退场完成后彻底卸载子节点
-                    if (!_macSidebar)
+                    if (!_macSidebar && !_phoneMenu)
                     Positioned(
                       key: const ValueKey('reader_top_bar'),
                       top: 0,
@@ -1727,7 +1733,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                       ),
                     ),
                     // 底部菜单栏：滑动 + 渐隐过渡，退场完成后彻底卸载（避免日常翻页时屏幕外 Slider 重建）
-                    if (!_macSidebar)
+                    if (!_macSidebar && !_phoneMenu)
                     Positioned(
                       key: const ValueKey('reader_bottom_bar'),
                       bottom: 0,
@@ -2164,11 +2170,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       if (await _setSidebar(true) || !mounted) return;
     }
     final panel = ++_bookmarkPanel;
+    final novel = ref.read(readerNovelProvider(widget.aid)).value;
     await showReaderCatalogueSheet(
       context,
       palette,
       accent,
-      (scroll) => _cataloguePanel(volumes, scroll, panel, initialTab: tab),
+      (scroll) => _cataloguePanel(volumes, scroll, panel, floatingHeader: _phoneMenu ? _macBookCard(palette, novel) : null, initialTab: tab),
     ).whenComplete(() {
       if (panel == _bookmarkPanel) _bookmarkPanel++;
     });

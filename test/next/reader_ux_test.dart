@@ -680,7 +680,9 @@ void main() {
       final originalPage = body().nav!.page.value;
       await t.tapAt(t.getCenter(find.byType(PagedBody)));
       await t.pumpAndSettle();
-      await t.tap(find.byTooltip('全书插图'));
+      await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+      await t.pumpAndSettle();
+      await t.tap(find.text('全书插图'));
       await t.pumpAndSettle();
       await t.tap(find.bySemanticsLabel('插图 10'));
       await t.pumpAndSettle();
@@ -729,7 +731,9 @@ void main() {
       final originalTime = ReadingProgress.lastRead(aid);
       final originalOffset = ReadingProgress.of(aid)!.offset;
       Future<void> view() async {
-        await t.tap(find.byTooltip('全书插图'));
+        await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+        await t.pumpAndSettle();
+        await t.tap(find.text('全书插图'));
         await t.pumpAndSettle();
         await t.tap(find.bySemanticsLabel('插图 2'));
         await t.pumpAndSettle();
@@ -871,6 +875,96 @@ void main() {
         expect(find.byType(ReaderStatsDialog), findsNothing);
       }, variant: TargetPlatformVariant.only(platform));
     }
+
+    testWidgets('手机菜单改成悬浮圆角块：顶部返回和书名、加书签、搜索和更多，朗读按钮浮在底部卡片上，底部卡片里是进度和目录书签夜间设置', (t) async {
+      t.view.devicePixelRatio = 1;
+      t.view.physicalSize = const Size(400, 860);
+      t.view.padding = const FakeViewPadding(top: 32, bottom: 24);
+      addTearDown(t.view.reset);
+      await t.runAsync(() => Hive.box('session').putAll({'r.mode': 1, 'r.dual': false, 'r.font': 0, 'r.wideSidebar': false}));
+      final chapter = Chapter(text: List.generate(80, (i) => '第$i段的旅行日记。').join('\n'), images: const [], marks: const []);
+      await t.pumpWidget(ProviderScope(
+        overrides: [
+          chapterProvider(('1', '407')).overrideWith((_) async => chapter),
+          novelProvider('1').overrideWith((_) => const Stream.empty()),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: const MaterialApp(home: ReaderPage(aid: '1', cid: '407')),
+      ));
+      await t.pumpAndSettle();
+      await t.tapAt(const Offset(200, 430));
+      await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('reader_top_bar')), findsNothing);
+      expect(find.byKey(const ValueKey('reader_bottom_bar')), findsNothing);
+      // 顶部：返回和标题在左，加书签、搜索和更多在右，都在状态栏下面
+      final titlePill = t.getRect(find.byKey(const ValueKey('reader_mac_title')));
+      expect(titlePill.top, greaterThanOrEqualTo(32));
+      expect(titlePill.left, lessThan(20));
+      final more = t.getRect(find.byKey(const ValueKey('reader_mac_more')));
+      expect(more.right, greaterThan(360));
+      expect(more.width, greaterThanOrEqualTo(44), reason: '手机按钮至少 44，手指好点');
+      expect(find.byKey(const ValueKey('reader_mac_stats')), findsNothing, reason: '统计收进更多');
+      expect(find.byKey(const ValueKey('reader_mac_settings')), findsNothing, reason: '设置在底部');
+      for (final key in ['reader_phone_bookmark', 'reader_phone_search']) {
+        final rect = t.getRect(find.byKey(ValueKey(key)));
+        expect(rect.top, lessThan(titlePill.bottom), reason: key);
+        expect(rect.left, greaterThan(200), reason: key);
+      }
+      // 底部卡片：留出手势条，里面是进度和四个常用按钮，不再有章数、页数那行小字
+      final card = t.getRect(find.byKey(const ValueKey('reader_mac_progress')));
+      expect(card.bottom, lessThanOrEqualTo(860 - 24));
+      expect(card.width, lessThan(400));
+      expect(find.textContaining('全书 '), findsNothing);
+      expect(find.textContaining('本章 '), findsNothing);
+      for (final label in ['目录', '书签', '夜间', '设置']) {
+        expect(t.getRect(find.text(label)).top, greaterThan(card.top), reason: label);
+      }
+      // 朗读：浮在底部卡片右上方的圆形按钮
+      final tts = t.getRect(find.byKey(const ValueKey('reader_mac_tts')));
+      expect(tts.bottom, lessThanOrEqualTo(card.top));
+      expect(tts.right, greaterThan(card.right - 60));
+      // 顶部的书签按钮加当前页书签，再点取消
+      await t.runAsync(() async {
+        await t.tap(find.byKey(const ValueKey('reader_phone_bookmark')));
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      });
+      await t.pumpAndSettle();
+      expect(Bookmarks.all('1'), hasLength(1));
+      expect(find.byIcon(Icons.bookmark), findsOneWidget);
+      // 更多：插图、人物、自动阅读、阅读统计；搜索已经放到顶部
+      await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+      await t.pumpAndSettle();
+      for (final label in ['全书插图', '人物词典', '自动阅读', '阅读统计', '更多设置']) {
+        expect(find.text(label), findsOneWidget, reason: label);
+      }
+      expect(find.text('书内搜索'), findsNothing);
+      expect(find.text('快捷键'), findsNothing);
+      await t.tap(find.text('阅读统计'));
+      await t.pumpAndSettle();
+      expect(find.byType(ReaderStatsDialog), findsOneWidget);
+      await t.tap(find.byTooltip('关闭'));
+      await t.pumpAndSettle();
+      // 目录弹窗：图标切换和书本卡片，没有文字标签页
+      await t.tap(find.text('目录'));
+      await t.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(t.widget<ReaderCataloguePanel>(find.byType(ReaderCataloguePanel)).floatingHeader, isNotNull);
+      expect(find.byType(TabBar), findsNothing);
+      expect(find.byTooltip('收起侧栏'), findsNothing, reason: '弹窗下拉关闭，不放关闭按钮');
+      await t.tap(find.byKey(const ValueKey('reader_sidebar_tab_1')));
+      await t.pumpAndSettle();
+      expect(find.text('第0段的旅行日记。'), findsWidgets, reason: '书签页列出刚加的书签');
+      Navigator.of(t.element(find.byType(ReaderCataloguePanel))).pop();
+      await t.pumpAndSettle();
+      // 底部「书签」直接打开书签页
+      await t.tap(find.text('书签'));
+      await t.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsOneWidget);
+      expect(t.widget<ReaderCataloguePanel>(find.byType(ReaderCataloguePanel)).initialTab, 1);
+      expect(find.textContaining('第0段的旅行日记'), findsWidgets);
+    });
 
     Future<List<bool>> pumpMacReader(WidgetTester t, {String cid = '403'}) async {
       t.view.devicePixelRatio = 1;
@@ -1101,9 +1195,9 @@ void main() {
       // 加载态左上角常驻返回按钮可见
       expect(find.byIcon(Icons.arrow_back), findsWidgets);
 
-      // 菜单收起时：顶栏与底栏彻底卸载，不保留屏幕外 SlideTransition / Slider
-      expect(find.descendant(of: find.byKey(const ValueKey('reader_top_bar')), matching: find.byType(SlideTransition)), findsNothing);
-      expect(find.descendant(of: find.byKey(const ValueKey('reader_bottom_bar')), matching: find.byType(SlideTransition)), findsNothing);
+      // 菜单收起时：顶部和底部的悬浮菜单彻底卸载，不保留屏幕外 SlideTransition / Slider
+      expect(find.descendant(of: find.byKey(const ValueKey('reader_mac_top')), matching: find.byType(SlideTransition)), findsNothing);
+      expect(find.descendant(of: find.byKey(const ValueKey('reader_mac_bottom')), matching: find.byType(SlideTransition)), findsNothing);
       expect(find.byType(Slider), findsNothing);
 
       // 轻触中央唤出菜单栏（加载中含无限旋转指示器，不能用 pumpAndSettle；需先起帧再推进 300ms 完成滑入）
@@ -1111,8 +1205,8 @@ void main() {
       await t.pump();
       // 滑入动画中途：顶栏应从上方滑下（dy < 0），底栏应从下方滑上（dy > 0），不可错位复用状态
       await t.pump(const Duration(milliseconds: 60));
-      final topSlideBox = t.widget<SlideTransition>(find.descendant(of: find.byKey(const ValueKey('reader_top_bar')), matching: find.byType(SlideTransition)));
-      final bottomSlideBox = t.widget<SlideTransition>(find.descendant(of: find.byKey(const ValueKey('reader_bottom_bar')), matching: find.byType(SlideTransition)));
+      final topSlideBox = t.widget<SlideTransition>(find.descendant(of: find.byKey(const ValueKey('reader_mac_top')), matching: find.byType(SlideTransition)).first);
+      final bottomSlideBox = t.widget<SlideTransition>(find.descendant(of: find.byKey(const ValueKey('reader_mac_bottom')), matching: find.byType(SlideTransition)).first);
       expect(topSlideBox.position.value.dy, lessThan(0));
       expect(bottomSlideBox.position.value.dy, greaterThan(0));
 
@@ -1124,8 +1218,8 @@ void main() {
       await t.tap(find.text('正在加载章节…'));
       await t.pump();
       await t.pump(const Duration(milliseconds: 300));
-      expect(find.descendant(of: find.byKey(const ValueKey('reader_top_bar')), matching: find.byType(SlideTransition)), findsNothing);
-      expect(find.descendant(of: find.byKey(const ValueKey('reader_bottom_bar')), matching: find.byType(SlideTransition)), findsNothing);
+      expect(find.descendant(of: find.byKey(const ValueKey('reader_mac_top')), matching: find.byType(SlideTransition)), findsNothing);
+      expect(find.descendant(of: find.byKey(const ValueKey('reader_mac_bottom')), matching: find.byType(SlideTransition)), findsNothing);
       expect(find.text('目录'), findsNothing);
 
       // 点击加载态左上角返回：无上层路由时不崩，安全回到书架
@@ -1167,6 +1261,8 @@ void main() {
           final footer = t.widgetList<material.Text>(find.byType(material.Text)).map((w) => w.data ?? '')
               .firstWhere((line) => RegExp(r'^\d+ / \d+$').hasMatch(line));
           expect(footer, startsWith(dual ? '2 / ' : '1 / '), reason: '页脚右边默认只显示页码');
+          // 手机菜单里不再显示「本章 x / y 页」那行小字
+          expect(find.textContaining('本章 1'), findsNothing);
         }
         final slider = t.widget<Slider>(find.byType(Slider));
         final target = mode == 0 ? 51.0 : (slider.max / 2).roundToDouble();
@@ -1272,9 +1368,16 @@ void main() {
       await t.tap(find.text('正在加载章节…'));
       await t.pump();
       await t.pump(const Duration(milliseconds: 350));
+      // 平板宽屏：侧栏开关在右上角「更多」里
       final arrow = find.byKey(const ValueKey('reader_sidebar_toggle'));
-      expect(t.getCenter(arrow).dx, lessThan(t.getCenter(find.text('目录')).dx));
+      expect(arrow, findsNothing);
+      await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
       expect(find.descendant(of: arrow, matching: find.byIcon(Icons.chevron_left)), findsOneWidget);
+      await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
       await t.tap(find.text('设置'));
       await t.pump();
       await t.pump(const Duration(milliseconds: 350));
@@ -1286,6 +1389,9 @@ void main() {
       await t.pump(const Duration(milliseconds: 350));
       expect(t.getTopLeft(panel).dx, 0);
       expect(t.widget<ReaderCataloguePanel>(panel).docked, isTrue);
+      await t.tap(find.byKey(const ValueKey('reader_mac_more')));
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 350));
       expect(find.descendant(of: arrow, matching: find.byIcon(Icons.chevron_right)), findsOneWidget);
       await t.tap(arrow);
       await t.pump();
