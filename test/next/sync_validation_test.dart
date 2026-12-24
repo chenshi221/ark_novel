@@ -62,8 +62,8 @@ void main() {
       expect(syncPreference(k, 0), 0, reason: k);
       expect(syncPreference(k, 6), 6, reason: k);
       expect(syncPreference(k, -1), isNull, reason: k);
-      expect(syncPreference(k, 7), 7, reason: k);
-      expect(syncPreference(k, 8), isNull, reason: k);
+      expect(syncPreference(k, 9), 9, reason: k);
+      expect(syncPreference(k, 10), isNull, reason: k);
       expect(syncPreference(k, '1'), isNull, reason: k);
     }
 

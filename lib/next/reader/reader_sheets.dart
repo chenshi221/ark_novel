@@ -42,7 +42,7 @@ const readerSkyAccent = (Color(0xFFA8452F), Color(0xFFD9A03F));
 ReaderPalette readerPaletteOf(ReaderPrefs prefs, ColorScheme scheme) => switch (prefs.theme) {
   0 => const ReaderPalette(Color(0xFFF6F1E7), Color(0xFF2B2A27)),
   1 => const ReaderPalette(Color(0xFFCFE6D0), Color(0xFF263A27)),
-  2 => const ReaderPalette(Color(0xFF1C1C1A), Color(0xFFBDBBB2)),
+  2 => const ReaderPalette(Color(0xFF141517), Color(0xFFBDBBB2)),
   4 => const ReaderPalette(Colors.black, Color(0xFF9E9C94)), // AMOLED 纯黑，字再暗一点免得刺眼
   5 => const ReaderPalette(Color(0xFFF4ECDC), Color(0xFF3B2C20)), // 晴空：云朵的米白底、深褐字，章节标题赭红带旗
   _ => ReaderPalette(scheme.surface, scheme.onSurface),
@@ -1187,8 +1187,8 @@ Future<void> _showChromeFieldsSheet(BuildContext context, ThemeData sheetTheme) 
         final isDefault = prefs.headerCenter == ReaderChromeField.empty && prefs.footerCenter == ReaderChromeField.empty &&
             prefs.headerLeft == ReaderChromeField.chapterTitle &&
             prefs.headerRight == ReaderChromeField.empty &&
-            prefs.footerLeft == ReaderChromeField.timeAndBattery &&
-            prefs.footerRight == ReaderChromeField.pageOrProgress;
+            prefs.footerLeft == ReaderChromeField.time &&
+            prefs.footerRight == ReaderChromeField.pageNumber;
         return SafeArea(
           child: SingleChildScrollView(
             padding: const EdgeInsets.only(bottom: 16),
@@ -1211,9 +1211,9 @@ Future<void> _showChromeFieldsSheet(BuildContext context, ThemeData sheetTheme) 
                               headerLeft: ReaderChromeField.chapterTitle,
                               headerCenter: ReaderChromeField.empty,
                               headerRight: ReaderChromeField.empty,
-                              footerLeft: ReaderChromeField.timeAndBattery,
+                              footerLeft: ReaderChromeField.time,
                               footerCenter: ReaderChromeField.empty,
-                              footerRight: ReaderChromeField.pageOrProgress,
+                              footerRight: ReaderChromeField.pageNumber,
                             ),
                           ),
                           child: const Text('恢复默认'),

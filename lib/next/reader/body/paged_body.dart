@@ -439,7 +439,6 @@ class _PagedBodyState extends State<PagedBody> {
 
   Widget _pageContent(BuildContext context, int unit, bool live, EdgeInsets pad) {
     if (_cols == 1) return _slot(context, unit, live, pad);
-    final line = widget.color.withValues(alpha: 0.12);
     // 页眉、页脚一屏只显示一份：两边都是正文页时，左页放章节名和时间电量，右页放页码进度；
     // 只有一边是正文页（另一边是插图、封面或空着）时，那一页显示完整的一份
     final left = unit * _cols, right = left + 1;
@@ -450,17 +449,14 @@ class _PagedBodyState extends State<PagedBody> {
       if (mixed) return _at(slot)!.$3 ? _Chrome.full : _Chrome.none;
       return slot == left ? _Chrome.left : _Chrome.right;
     }
-    return Stack(fit: StackFit.expand, children: [
-      Row(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          for (var k = 0; k < _cols; k++)
-            Expanded(child: _slot(context, left + k, live, pad, chrome: chromeFor(left + k))),
-        ],
-      ),
-      // 分隔线叠在书脊上，两页正文的宽度均与分页器使用的半屏宽一致。
-      IgnorePointer(child: Center(child: VerticalDivider(width: 1, thickness: 1, indent: 24, endIndent: 24, color: line))),
-    ]);
+    // 两页中间不画分隔线，两页正文的宽度均与分页器使用的半屏宽一致。
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        for (var k = 0; k < _cols; k++)
+          Expanded(child: _slot(context, left + k, live, pad, chrome: chromeFor(left + k))),
+      ],
+    );
   }
 
   /// 第 [slot] 个位置是哪一章的第几页（含封面）；相邻章节没加载好、超出范围时为 null。
@@ -588,6 +584,7 @@ class _PagedBodyState extends State<PagedBody> {
               bookTitle: cfg.bookTitle,
               status: widget.status,
               pageProgress: pageProgress,
+              pageNumber: '${i + 1} / ${f.total}',
               volumeEta: etaText,
               chapterEta: chapterEta,
               volumeProgressText: volProgressText,
@@ -607,6 +604,7 @@ class _PagedBodyState extends State<PagedBody> {
               bookTitle: cfg.bookTitle,
               status: widget.status,
               pageProgress: pageProgress,
+              pageNumber: '${i + 1} / ${f.total}',
               volumeEta: etaText,
               chapterEta: chapterEta,
               volumeProgressText: volProgressText,

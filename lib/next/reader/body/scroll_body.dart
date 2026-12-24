@@ -457,8 +457,9 @@ class _ScrollBodyState extends State<ScrollBody> {
       final ro = _paragraphForKey(entry.key);
       if (ro == null) continue;
       final pTop = ro.localToGlobal(Offset.zero).dy;
-      if (pTop + ro.size.height < top) continue;
-      final y = top - pTop;
+      // 顶上只露出不到 1 像素的那一行看不见，从下一行算起；不然切排版后会往回多出一行
+      if (pTop + ro.size.height <= top + 1) continue;
+      final y = top - pTop + 1;
       return y <= 0 ? entry.start : entry.start + ro.getPositionForOffset(Offset(0, y)).offset;
     }
     return _mountedBlocks[indices.last]!.end;

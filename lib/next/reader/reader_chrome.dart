@@ -24,8 +24,12 @@ class ReaderChromeField {
 
   static const int chapterEta = 7;
 
+  /// 只显示时间（不带电量），和只显示本章页码「2 / 13」
+  static const int time = 8;
+  static const int pageNumber = 9;
+
   static const int minValue = 0;
-  static const int maxValue = chapterEta;
+  static const int maxValue = pageNumber;
 
   static const Map<int, String> labels = {
     empty: '留空',
@@ -36,19 +40,21 @@ class ReaderChromeField {
     volumeEta: '本卷剩余时间',
     volumeProgress: '本卷进度',
     chapterEta: '本章剩余时间',
+    time: '时间',
+    pageNumber: '页码',
   };
 }
 
 /// 阅读器页眉/页脚配置（传入 [PagedBody] / 滚动模式页眉页脚）。
-/// 默认配置 `(headerLeft: 1, headerRight: 0, footerLeft: 3, footerRight: 4)` 与既有体验完全一致。
+/// 默认配置：页眉左边章节名，页脚左边时间、右边页码。
 class ReaderChromeConfig {
   const ReaderChromeConfig({
     this.headerCenter = ReaderChromeField.empty,
     this.headerLeft = ReaderChromeField.chapterTitle,
     this.headerRight = ReaderChromeField.empty,
     this.footerCenter = ReaderChromeField.empty,
-    this.footerLeft = ReaderChromeField.timeAndBattery,
-    this.footerRight = ReaderChromeField.pageOrProgress,
+    this.footerLeft = ReaderChromeField.time,
+    this.footerRight = ReaderChromeField.pageNumber,
     this.bookTitle = '',
     this.volumeEta,
     this.chapterPace,
@@ -319,6 +325,9 @@ String resolveVolumeEtaText({
   return formatVolumeEta(sec, fallbackVolumeProgress: volumeProgress);
 }
 
+/// 从页脚状态文字（「05:01  电量 81%  无痕」）里去掉电量，只留时间（和无痕标记）。
+String readerStatusTime(String status) => status.replaceAll(RegExp(r'\s*电量 \d+%'), '');
+
 /// 可自定义的页眉 / 页脚单行组件（支持左、中、右三个字段槽位）。
 ///
 /// 章节名与书名使用 `material.Text` 绕开界面繁简转换（保持正文设置一致）；
@@ -334,6 +343,7 @@ class ReaderChromeRow extends StatelessWidget {
     this.bookTitle = '',
     this.status,
     this.pageProgress = '',
+    this.pageNumber = '',
     this.volumeEta = '',
     this.chapterEta = '',
     this.volumeProgressText = '',
@@ -347,6 +357,7 @@ class ReaderChromeRow extends StatelessWidget {
   final String bookTitle;
   final ValueListenable<String>? status;
   final String pageProgress;
+  final String pageNumber;
   final String volumeEta;
   final String chapterEta;
   final String volumeProgressText;
@@ -367,6 +378,15 @@ class ReaderChromeRow extends StatelessWidget {
           valueListenable: status!,
           builder: (_, v, _) => Text(v, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: align, style: style),
         );
+      case ReaderChromeField.time:
+        if (status == null) return null;
+        return ValueListenableBuilder<String>(
+          valueListenable: status!,
+          builder: (_, v, _) => Text(readerStatusTime(v), maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: align, style: style),
+        );
+      case ReaderChromeField.pageNumber:
+        if (pageNumber.isEmpty) return null;
+        return Text(pageNumber, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: align, style: style);
       case ReaderChromeField.pageOrProgress:
         if (pageProgress.isEmpty) return null;
         return Text(pageProgress, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: align, style: style);

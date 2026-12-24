@@ -329,6 +329,30 @@ void main() {
       expect(find.text('第一章'), findsNothing);
     });
 
+    testWidgets('页脚「时间」只显示时间不带电量，「页码」只显示本章页码', (t) async {
+      final status = ValueNotifier<String>('21:30  电量 88%  无痕');
+      addTearDown(status.dispose);
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ReaderChromeRow(
+              leftField: ReaderChromeField.time,
+              rightField: ReaderChromeField.pageNumber,
+              style: const TextStyle(fontSize: 11),
+              status: status,
+              pageProgress: '3/10 · 本卷 40%',
+              pageNumber: '3 / 10',
+            ),
+          ),
+        ),
+      );
+      expect(find.text('21:30  无痕'), findsOneWidget);
+      expect(find.text('3 / 10'), findsOneWidget);
+      expect(const ReaderChromeConfig().footerLeft, ReaderChromeField.time);
+      expect(const ReaderChromeConfig().footerRight, ReaderChromeField.pageNumber);
+      expect(readerStatusTime('09:05'), '09:05');
+    });
+
     test('readableHighlightColor：浅色纸面压暗浅黄/黄绿，深色背景提亮深色字', () {
       const paleLime = Color(0xFFC0CA33);
       final onLight = readableHighlightColor(paleLime, darkSurface: false);

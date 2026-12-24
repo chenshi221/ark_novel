@@ -90,7 +90,7 @@ class _VolumesPageState extends ConsumerState<VolumesPage> with SingleTickerProv
   Color _readerBg(ReaderPrefs prefs, ColorScheme scheme) => switch (prefs.theme) {
     0 => const Color(0xFFF6F1E7),
     1 => const Color(0xFFCFE6D0),
-    2 => const Color(0xFF1C1C1A),
+    2 => const Color(0xFF141517),
     4 => Colors.black,
     5 => const Color(0xFFF4ECDC),
     _ => scheme.surface,

@@ -945,9 +945,8 @@ void main() {
         expect(find.text('本章 0%'), findsWidgets);
         if (mode != 0) {
           final footer = t.widgetList<material.Text>(find.byType(material.Text)).map((w) => w.data ?? '')
-              .firstWhere((line) => RegExp(r'^\d+/\d+ · 本卷 ').hasMatch(line));
-          final total = footer.split('/')[1].split(' ').first;
-          expect(find.text(dual ? '1–2 / $total' : '1 / $total'), findsOneWidget);
+              .firstWhere((line) => RegExp(r'^\d+ / \d+$').hasMatch(line));
+          expect(footer, startsWith(dual ? '2 / ' : '1 / '), reason: '页脚右边默认只显示页码');
         }
         final slider = t.widget<Slider>(find.byType(Slider));
         final target = mode == 0 ? 51.0 : (slider.max / 2).roundToDouble();

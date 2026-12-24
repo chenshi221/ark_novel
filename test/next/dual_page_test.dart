@@ -66,21 +66,22 @@ void main() {
     final nav = ReaderNav();
     final offsets = <int>[];
     await pump(t, width: 1200, dual: true, nav: nav, offsets: offsets);
+    expect(find.byType(VerticalDivider), findsNothing, reason: '两页中间不画分隔线');
     // 页脚一屏一份：页码进度只在右页
-    expect(find.textContaining('1/'), findsNothing);
-    expect(find.textContaining('2/'), findsOneWidget);
+    expect(find.textContaining('1 / '), findsNothing);
+    expect(find.textContaining('2 / '), findsOneWidget);
     nav.next!();
     await t.pumpAndSettle();
-    expect(find.textContaining('3/'), findsNothing);
-    expect(find.textContaining('4/'), findsOneWidget);
+    expect(find.textContaining('3 / '), findsNothing);
+    expect(find.textContaining('4 / '), findsOneWidget);
     // 页眉的章节名只在左页
     expect(find.text('标题'), findsOneWidget);
     expect(t.getTopLeft(find.text('标题')).dx, lessThan(600));
-    expect(t.getTopLeft(find.textContaining('4/')).dx, greaterThan(600));
+    expect(t.getTopLeft(find.textContaining('4 / ')).dx, greaterThan(600));
     expect(offsets.last, greaterThan(0));
     nav.prev!();
     await t.pumpAndSettle();
-    expect(find.textContaining('2/'), findsOneWidget);
+    expect(find.textContaining('2 / '), findsOneWidget);
   });
 
   Widget body(Chapter c, int start, List<int> offsets) {
@@ -140,9 +141,9 @@ void main() {
 
   testWidgets('窄屏或关闭双页时仍是单页', (t) async {
     await pump(t, width: 600, dual: true, nav: ReaderNav(), offsets: []);
-    expect(find.textContaining('2/'), findsNothing);
+    expect(find.textContaining('2 / '), findsNothing);
     await pump(t, width: 1200, dual: false, nav: ReaderNav(), offsets: []);
-    expect(find.textContaining('2/'), findsNothing);
+    expect(find.textContaining('2 / '), findsNothing);
   });
 }
 
@@ -254,7 +255,7 @@ void flowTests() {
       final (nav, _, _) = await pump(t, c);
       final units = nav.page.value.$2;
       await toEnd(t, nav);
-      if (find.textContaining('${units * 2 - 1}/${units * 2 - 1}').evaluate().isNotEmpty) odd = c;
+      if (find.textContaining('${units * 2 - 1} / ${units * 2 - 1}').evaluate().isNotEmpty) odd = c;
     }
     expect(odd, isNotNull);
     final next = chapter('乙', 60);
@@ -262,7 +263,7 @@ void flowTests() {
     await toEnd(t, nav);
     final lastPage = nav.page.value.totalPages;
     expect(nav.pageLabel(nav.page.value.$1, withTotal: true), '$lastPage / $lastPage');
-    expect(find.textContaining('$lastPage/$lastPage · 本卷'), findsOneWidget);
+    expect(find.textContaining('$lastPage / $lastPage'), findsOneWidget);
     expect(find.textContaining('乙第0段'), findsOneWidget); // 右页接上了
     nav.next!();
     await t.pumpAndSettle();
@@ -293,8 +294,8 @@ void flowTests() {
     final c = chapter('甲', 60);
     await pump(t, c, cover: 'cover.png');
     expect(find.byType(NetImage), findsOneWidget);
-    expect(find.textContaining('1/'), findsOneWidget);
-    expect(find.textContaining('2/'), findsNothing);
+    expect(find.textContaining('1 / '), findsOneWidget);
+    expect(find.textContaining('2 / '), findsNothing);
     await pump(t, c, cover: 'cover.png', width: 600);
     expect(find.byType(NetImage), findsNothing);
   });
