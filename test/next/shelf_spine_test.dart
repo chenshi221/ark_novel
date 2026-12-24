@@ -13,6 +13,7 @@ import 'package:ark_novel/next/widgets.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -82,26 +83,29 @@ void main() {
   }) => ProviderScope(
     child: MaterialApp(
       home: Scaffold(
-        body: SizedBox(
-          width: width,
-          height: height,
-          child: ShelfSpineView(
-            key: viewKey,
-            books: list,
-            initialAid: initial,
-            onFocusChanged: onFocus,
-            selected: selected,
-            heroEnabled: hero,
-            preloadEnabled: preloadEnabled,
-            coverOf: coverOf ?? (_) => '',
-            badgeOf: (_) => null,
-            subtitleOf: (b) => 'sub-${b.aid}',
-            actionOf: (b) => b.aid == '1' ? (label: '继续读', cid: '101') : (label: '开始读', cid: null),
-            unreadOf: (b) => b.aid == '2' ? 3 : 0,
-            volumeCountOf: volumeCountOf,
-            onOpen: (b) => log?.call('open ${b.aid}'),
-            onRead: (b, cid) => log?.call('read ${b.aid} $cid'),
-            onToggleSelect: (b) => log?.call('toggle ${b.aid}'),
+        body: RepaintBoundary(
+          key: const ValueKey('shelf-capture'),
+          child: SizedBox(
+            width: width,
+            height: height,
+            child: ShelfSpineView(
+              key: viewKey,
+              books: list,
+              initialAid: initial,
+              onFocusChanged: onFocus,
+              selected: selected,
+              heroEnabled: hero,
+              preloadEnabled: preloadEnabled,
+              coverOf: coverOf ?? (_) => '',
+              badgeOf: (_) => null,
+              subtitleOf: (b) => 'sub-${b.aid}',
+              actionOf: (b) => b.aid == '1' ? (label: '继续读', cid: '101') : (label: '开始读', cid: null),
+              unreadOf: (b) => b.aid == '2' ? 3 : 0,
+              volumeCountOf: volumeCountOf,
+              onOpen: (b) => log?.call('open ${b.aid}'),
+              onRead: (b, cid) => log?.call('read ${b.aid} $cid'),
+              onToggleSelect: (b) => log?.call('toggle ${b.aid}'),
+            ),
           ),
         ),
       ),
@@ -158,12 +162,17 @@ void main() {
     expect(store.peeks, greaterThan(0));
   });
 
-  testWidgets('多选的正面和窄书脊都显示实心勾选标记', (tester) async {
+  testWidgets('选中的书在竖插、翻转和展开时都只显示一个勾选标记', (tester) async {
     await tester.pumpWidget(shelf(books, width: 800, initial: '2', selected: {'1', '2', '3'}));
     await tester.pumpAndSettle();
-    for (final b in books) {
-      final marks = find.descendant(of: find.byKey(ValueKey('spine-book-${b.aid}')), matching: find.byIcon(Icons.check_rounded));
-      expect(marks, b.aid == '4' ? findsNothing : findsOneWidget);
+    final pc = tester.widget<PageView>(find.byType(PageView)).controller!;
+    for (final page in [1.0, 1.4, 1.5, 1.6, 2.0]) {
+      pc.jumpTo(page * pc.position.viewportDimension * pc.viewportFraction);
+      await tester.pump();
+      for (final b in books) {
+        final marks = find.descendant(of: find.byKey(ValueKey('spine-book-${b.aid}')), matching: find.byIcon(Icons.check_rounded));
+        expect(marks, b.aid == '4' ? findsNothing : findsOneWidget);
+      }
     }
   });
 
@@ -200,6 +209,124 @@ void main() {
     }
   });
 
+  Finder activeHero() => find.descendant(
+    of: find.byWidgetPredicate((w) => w is HeroMode && w.enabled),
+    matching: find.byType(Hero),
+  );
+
+  testWidgets('两侧都保留书脊遮挡，封面从窄边连续展开', (tester) async {
+    await tester.pumpWidget(shelf(books, width: 390, initial: '2'));
+    await tester.pumpAndSettle();
+    final pc = tester.widget<PageView>(find.byType(PageView)).controller!;
+    final step = pc.position.viewportDimension * pc.viewportFraction;
+    final cover = find.descendant(of: find.byKey(const ValueKey('spine-book-2')), matching: find.byType(CoverImage));
+    Future<double> widthAt(double page) async {
+      pc.jumpTo(page * step);
+      await tester.pump();
+      if (cover.evaluate().isEmpty) return 0;
+      final box = tester.renderObject<RenderBox>(cover);
+      return box.localToGlobal(box.size.centerRight(Offset.zero)).dx - box.localToGlobal(box.size.centerLeft(Offset.zero)).dx;
+    }
+
+    expect(await widthAt(.1), 0);
+    var previous = 0.0;
+    for (final fraction in [for (int i = 21; i <= 50; i++) i / 200, .35, .5, .7, .9, 1.0]) {
+      final fromLeft = await widthAt(2 - fraction);
+      final fromRight = await widthAt(fraction);
+      expect(fromLeft, closeTo(fromRight, .1), reason: '展开进度 $fraction');
+      expect(fromRight, greaterThanOrEqualTo(previous));
+      if (fraction <= .25) expect(fromRight - previous, lessThan(3), reason: '展开进度 $fraction');
+      if (fraction == .25) expect(fromRight, greaterThan(0));
+      previous = fromRight;
+    }
+  });
+
+  testWidgets('翻转全程按四角投影给相邻书留空，命中位置与看到的书一致', (tester) async {
+    await tester.pumpWidget(shelf(books, width: 800, initial: '2'));
+    await tester.pumpAndSettle();
+    final pc = tester.widget<PageView>(find.byType(PageView)).controller!;
+    final step = pc.position.viewportDimension * pc.viewportFraction;
+    final stage = tester.getRect(find.byKey(const ValueKey('shelf-spine-stage')));
+    final m = ShelfSpineLayout.metrics(stage.width, stage.height);
+    for (int n = 0; n <= 32; n++) {
+      final page = 1 + n / 32;
+      pc.jumpTo(page * step);
+      await tester.pump();
+      var right = double.negativeInfinity;
+      for (final (i, book) in books.indexed) {
+        final faces = find.descendant(
+          of: find.byKey(ValueKey('spine-book-${book.aid}')),
+          matching: find.byWidgetPredicate((w) => w is IllustratedSpine || w is CoverImage),
+        );
+        final xs = <double>[];
+        for (final box in tester.renderObjectList<RenderBox>(faces)) {
+          final rect = Offset.zero & box.size;
+          for (final corner in [rect.topLeft, rect.bottomLeft, rect.topRight, rect.bottomRight]) {
+            xs.add(box.localToGlobal(corner).dx - stage.center.dx);
+          }
+        }
+        final left = xs.reduce(math.min);
+        expect(left - right, greaterThan(2), reason: '进度 $page，第 ${i + 1} 本');
+        right = xs.reduce(math.max);
+        for (final dx in [left + 1, right - 1]) {
+          expect(ShelfSpineLayout.hitTest(localDx: dx, page: page, count: books.length, stageW: stage.width, ws: m.ws, d: m.d, gap: m.gap), i);
+        }
+      }
+    }
+  });
+
+  testWidgets('翻到不同角度时装订边从顶到底不透底，外侧保留圆角', (tester) async {
+    await tester.pumpWidget(shelf(books));
+    await tester.pumpAndSettle();
+    final pc = tester.widget<PageView>(find.byType(PageView)).controller!;
+    final step = pc.position.viewportDimension * pc.viewportFraction;
+    final book = find.byKey(const ValueKey('spine-book-1'));
+    final boundary = tester.renderObject<RenderRepaintBoundary>(find.byKey(const ValueKey('shelf-capture')));
+    const scale = 3.0;
+    for (final page in [.38, .5, .62]) {
+      pc.jumpTo(page * step);
+      await tester.pump();
+      RenderBox face(Type type) => tester.renderObject(find.descendant(of: book, matching: find.byType(type)));
+      final cover = face(CoverImage), spine = face(IllustratedSpine);
+      await tester.runAsync(() async {
+        final image = await boundary.toImage(pixelRatio: scale);
+        final pixels = (await image.toByteData())!;
+        final stride = image.width;
+        image.dispose();
+        int alpha(RenderBox face, double x, double y) {
+          final p = face.localToGlobal(Offset(x, y), ancestor: boundary) * scale;
+          return pixels.getUint8((p.dy.floor() * stride + p.dx.floor()) * 4 + 3);
+        }
+
+        final h = cover.size.height;
+        for (final y in [.75, h / 4, h / 2, h * .75, h - .75]) {
+          expect(alpha(cover, 0, y), greaterThanOrEqualTo(245), reason: '进度 $page，装订边高度 $y');
+        }
+        expect(alpha(spine, .3, .3), lessThan(100));
+        expect(alpha(cover, cover.size.width - .3, .3), lessThan(100));
+      });
+    }
+  });
+
+  testWidgets('翻过中点和原路拖回时，封面与书脊保持挂载', (tester) async {
+    await tester.pumpWidget(shelf(books, width: 390));
+    await tester.pumpAndSettle();
+    final pc = tester.widget<PageView>(find.byType(PageView)).controller!;
+    final step = pc.position.viewportDimension * pc.viewportFraction;
+    final book = find.byKey(const ValueKey('spine-book-1'));
+    Element face(Type type) => tester.element(find.descendant(of: book, matching: find.byType(type)));
+    pc.jumpTo(.47 * step);
+    await tester.pump();
+    final image = face(NetImage), spine = face(IllustratedSpine);
+    for (final fraction in [.51, .66, .49]) {
+      pc.jumpTo(fraction * step);
+      await tester.pump();
+      expect(tester.widget<Hero>(activeHero()).tag, fraction > .5 ? 'vols:2' : 'vols:1');
+      expect(face(NetImage), same(image));
+      expect(face(IllustratedSpine), same(spine));
+    }
+  });
+
   testWidgets('书脊方向键按住连续切书，松开后停在最后一本目标书', (tester) async {
     await tester.pumpWidget(shelf(books, width: 800));
     await tester.pumpAndSettle();
@@ -209,7 +336,7 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
     expect(pc.page!, inExclusiveRange(0.1, 0.5));
-    expect(tester.widget<Hero>(find.byType(Hero)).tag, 'vols:1');
+    expect(tester.widget<Hero>(activeHero()).tag, 'vols:1');
     await tester.pump(const Duration(milliseconds: 205));
     await tester.pump();
     expect(pc.page, 1);
@@ -217,7 +344,7 @@ void main() {
     await tester.sendKeyRepeatEvent(key);
     await tester.pump(const Duration(milliseconds: 200));
     expect(pc.page!, inExclusiveRange(1.5, 2.0));
-    expect(tester.widget<Hero>(find.byType(Hero)).tag, 'vols:3');
+    expect(tester.widget<Hero>(activeHero()).tag, 'vols:3');
     final nearest = pc.page!.round();
     await tester.sendKeyUpEvent(key);
     await tester.pumpAndSettle();
@@ -254,14 +381,14 @@ void main() {
     await tester.pumpAndSettle();
     final stage = tester.getRect(find.byKey(const ValueKey('shelf-spine-stage')));
     final m = ShelfSpineLayout.metrics(800, 620 - ShelfSpineLayout.infoHeight(1));
-    final face = find.descendant(of: find.byKey(const ValueKey('spine-book-1')), matching: find.byType(Transform));
+    final face = find.descendant(of: find.byKey(const ValueKey('spine-book-1')), matching: find.byKey(const ValueKey('cover')));
     await tester.tapAt(stage.center + Offset(ShelfSpineLayout.centerX(3, m.ws, m.d, m.gap), 0));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 65));
-    final matrix = tester.widget<Transform>(face.first).transform.clone();
+    final matrix = tester.widget<Transform>(face).transform.clone();
     final finger = await tester.startGesture(stage.center);
     await tester.pump(const Duration(milliseconds: 300));
-    expect(tester.widget<Transform>(face.first).transform, matrix);
+    expect(tester.widget<Transform>(face).transform, matrix);
     await finger.cancel();
     await tester.pumpAndSettle();
     expect(tester.widget<PageView>(find.byType(PageView)).controller!.page, 0);
@@ -294,7 +421,7 @@ void main() {
         await finger.moveBy(const Offset(65, 0));
         await tester.pump(const Duration(milliseconds: 150));
         expect(pc.page, lessThan(before));
-        expect(find.byType(Hero), findsOneWidget);
+        expect(activeHero(), findsOneWidget);
       }
       await finger.up();
       await tester.pumpAndSettle();

@@ -21,7 +21,7 @@ import 'widgets.dart';
 /// 书脊书架的几何布局与 3D 翻出模型。
 ///
 /// 未选中的书紧凑竖插在架子上（书脊朝外），当前选中的书向前抽出、微倾并旋转 90° 展示完整封面，
-/// 同时用平滑阶跃函数 [smoothStepB] 将左右相邻书脊自然推开，形成实体书架穿插感。
+/// 相邻书脊按翻转中两本书的投影边界让位。
 abstract final class ShelfSpineLayout {
   // 触屏的翻书键和操作按钮均保留至少 48px 的点击范围。
   static double get arrowSize => isDesktop ? 32 : kMinInteractiveDimension;
@@ -62,7 +62,7 @@ abstract final class ShelfSpineLayout {
     return t * t * (3.0 - 2.0 * t);
   }
 
-  /// 相对中心偏移 [r] 本书的水平中心坐标：书脊紧凑等距排列，中央展开封面紧贴推开两侧邻书。
+  /// 相对中心偏移 [r] 的透视参考位置，用于计算角度和预裁剪。实际排布按投影宽度确定。
   static double centerX(double r, double ws, double d, double gap, {double reveal = 1}) =>
       r * (ws + gap) + (d - ws + 2.0 * gap + 12.0) * smoothStepB(r) * math.sin(reveal * math.pi / 2);
 
@@ -113,7 +113,82 @@ abstract final class ShelfSpineLayout {
     return out;
   }
 
-  /// 根据舞台相对中心的横坐标 [localDx]，从前到后精确命中对应的书（兼顾宽封面与窄书脊）。
+  /// 两个面的局部坐标原点都在自身中心。投影后右边在左边之前时，看到的是背面。
+  /// 按实际投影裁掉背面，不能用固定转角切掉一整条仍然可见的封面。
+  static Rect? _faceBounds(Matrix4 matrix, double width, double height) {
+    final left = MatrixUtils.transformPoint(matrix, Offset(-width / 2, 0));
+    final right = MatrixUtils.transformPoint(matrix, Offset(width / 2, 0));
+    if (right.dx - left.dx < .25) return null;
+    return MatrixUtils.transformRect(matrix, Rect.fromCenter(center: Offset.zero, width: width, height: height));
+  }
+
+  /// 只对正在翻转的两本书做透视。两侧都沿用右侧书的视角，先投影再平移到书架上，
+  /// 否则同一转角下，左边已经露出封面、右边却还在书脊背后。
+  static List<_SpineSlot> _layout({
+    required double page,
+    required int count,
+    required double stageW,
+    required double ws,
+    required double d,
+    required double gap,
+    double reveal = 1,
+    double tiltX = 0,
+    double tiltY = 0,
+    bool reduceMotion = false,
+    Map<int, double> lifts = const {},
+  }) {
+    final h = d / kCoverAspect;
+    _ProjectedBook project(int i) {
+      final lift = lifts[i] ?? 0;
+      final p = pose(i - page, h, ws, d, gap, reveal: reveal, tiltY: tiltY * reveal, lift: lift, reduceMotion: reduceMotion);
+      if (p.o == 0) {
+        return (spine: Matrix4.translationValues(0, p.dy, 0), cover: null, left: -ws / 2, width: ws, o: 0.0, spineShade: 0.0, coverShade: 0.0);
+      }
+      final box = Matrix4.identity()
+        ..setEntry(3, 2, 1 / (h * 3.8))
+        ..multiply(Matrix4.translationValues(p.x.abs(), p.dy, p.z))
+        ..rotateZ(p.rotZ)
+        ..rotateX(reduceMotion ? 0.0 : tiltX * p.o)
+        ..rotateY(p.rotY);
+      final spine = box.clone()..multiply(Matrix4.translationValues(0, 0, -d / 2));
+      final cover = box
+        ..multiply(Matrix4.translationValues(ws / 2, 0, 0))
+        ..rotateY(-math.pi / 2);
+      final spineRect = _faceBounds(spine, ws, h);
+      final coverRect = _faceBounds(cover, d, h);
+      final bounds = spineRect == null ? coverRect! : coverRect == null ? spineRect : spineRect.expandToInclude(coverRect);
+      return (
+        spine: spineRect == null ? null : spine,
+        cover: coverRect == null ? null : cover,
+        left: bounds.left,
+        width: bounds.width,
+        o: p.o,
+        spineShade: p.spineShade,
+        coverShade: p.coverShade,
+      );
+    }
+
+    // 每翻一页，整排书移动一个书脊的距离。两本书在转动中变宽时，
+    // 从组合的中心向两侧让位，避免把宽度的变化也算进滑动距离。
+    final first = page.floor();
+    final a = project(first), b = project(first + 1);
+    final step = ws + gap;
+    final pairCenter = (0.5 - (page - first)) * step;
+    final x0 = pairCenter - (b.width + gap) / 2;
+    final x1 = pairCenter + (a.width + gap) / 2;
+    double center(int i) {
+      if (i < first) return x0 - (a.width - ws) / 2 - (first - i) * step;
+      if (i > first + 1) return x1 + (b.width - ws) / 2 + (i - first - 1) * step;
+      return i == first ? x0 : x1;
+    }
+
+    final shown = visibleIndices(page, count, stageW, ws, d, gap, reveal: reveal);
+    return [
+      for (final i in shown) (index: i, book: i == first ? a : i == first + 1 ? b : project(i), x: center(i)),
+    ];
+  }
+
+  /// 绘制和命中使用同一份投影宽度，半途按住也能选中指尖下的书。
   static int? hitTest({
     double reveal = 1,
     required double localDx,
@@ -123,20 +198,24 @@ abstract final class ShelfSpineLayout {
     required double ws,
     required double d,
     required double gap,
+    double tiltX = 0,
+    double tiltY = 0,
+    bool reduceMotion = false,
+    Map<int, double> lifts = const {},
   }) {
-    final visible = visibleIndices(page, count, stageW, ws, d, gap, reveal: reveal);
-    for (var idx = visible.length - 1; idx >= 0; idx--) {
-      final i = visible[idx];
-      final r = i - page;
-      final o = openness(r) * reveal;
-      final cx = centerX(r, ws, d, gap, reveal: reveal);
-      final rotY = (math.pi / 2) * o;
-      final halfW = (ws * math.cos(rotY).abs() + d * math.sin(rotY).abs()) / 2 + gap * 0.5;
-      if ((localDx - cx).abs() <= halfW) return i;
+    final slots = _layout(
+      page: page, count: count, stageW: stageW, ws: ws, d: d, gap: gap,
+      reveal: reveal, tiltX: tiltX, tiltY: tiltY, reduceMotion: reduceMotion, lifts: lifts,
+    );
+    for (final slot in slots.reversed) {
+      if ((localDx - slot.x).abs() <= (slot.book.width + gap) / 2) return slot.index;
     }
     return null;
   }
 }
+
+typedef _ProjectedBook = ({Matrix4? spine, Matrix4? cover, double left, double width, double o, double spineShade, double coverShade});
+typedef _SpineSlot = ({int index, double x, _ProjectedBook book});
 
 /// 书架的「书脊」显示方式：成排日系文库本书脊紧凑竖插在架上，当前书物理抽出并 3D 旋转展示完整封面。
 class ShelfSpineView extends StatefulWidget {
@@ -250,12 +329,17 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     if (_tiltX != 0 || _tiltY != 0 || _lifts.isNotEmpty) _ensureTicking();
   }
 
+  int? _hit(double dx, double width) => ShelfSpineLayout.hitTest(
+    localDx: dx, page: _page, count: widget.books.length, stageW: width, ws: _ws, d: _d, gap: _gap,
+    reveal: _reveal.value, tiltX: _tiltX, tiltY: _tiltY, reduceMotion: _reduceMotion, lifts: _lifts,
+  );
+
   void _onStageHover(PointerHoverEvent e, double stageW, double stageH) {
     if (e.kind != PointerDeviceKind.mouse) return;
     final dx = e.localPosition.dx - stageW / 2;
     final dy = e.localPosition.dy - stageH / 2;
     final inVert = dy.abs() <= _h * 0.56;
-    final hit = inVert ? ShelfSpineLayout.hitTest(reveal: _reveal.value, localDx: dx, page: _page, count: widget.books.length, stageW: stageW, ws: _ws, d: _d, gap: _gap) : null;
+    final hit = inVert ? _hit(dx, stageW) : null;
     final overBook = hit != null;
     if (overBook != _pointerOverBook) setState(() => _pointerOverBook = overBook);
 
@@ -503,7 +587,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     final box = _stageKey.currentContext?.findRenderObject() as RenderBox?;
     if (box == null || !box.hasSize) return null;
     final local = box.globalToLocal(globalPos);
-    return ShelfSpineLayout.hitTest(reveal: _reveal.value, localDx: local.dx - box.size.width / 2, page: _page, count: widget.books.length, stageW: box.size.width, ws: _ws, d: _d, gap: _gap);
+    return _hit(local.dx - box.size.width / 2, box.size.width);
   }
 
   void _interruptAt(PointerDownEvent event) {
@@ -755,7 +839,6 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     final books = widget.books;
     final cur = _cur.clamp(0, books.length - 1);
     final curBook = books[cur];
-    final persp = 1 / (_h * 3.8);
     // 在 AnimatedBuilder 外预计算未读数、卷数、角标与静态书脊体，避免滑动/悬停每帧重复计算与重建书脊印刷体
     final approxSpan = ((stageW / 2 + _d * 1.1) / math.max(_ws + _gap, 1.0)).ceil() + 3;
     final preLo = math.max(0, cur - approxSpan);
@@ -822,11 +905,14 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
                         animation: Listenable.merge([pc, _motion, _reveal]),
                         builder: (context, _) {
                           final p = _page;
-                          final shown = ShelfSpineLayout.visibleIndices(p, books.length, stageW, _ws, _d, _gap, reveal: _reveal.value);
+                          final slots = ShelfSpineLayout._layout(
+                            page: p, count: books.length, stageW: stageW, ws: _ws, d: _d, gap: _gap,
+                            reveal: _reveal.value, tiltX: _tiltX, tiltY: _tiltY, reduceMotion: _reduceMotion, lifts: _lifts,
+                          );
                           return Stack(
                             alignment: Alignment.center,
                             clipBehavior: Clip.none,
-                            children: [for (final i in shown) _cuboidBook(i, i - p, persp, spineBodyFor, badgeFor)],
+                            children: [for (final slot in slots) _cuboidBook(slot, p.round(), spineBodyFor, badgeFor)],
                           );
                         },
                       ),
@@ -872,67 +958,61 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     );
   }
 
+  // 只有更朝向读者的一面投影，换面时两者都平滑淡到零，避免窄面把阴影压成黑线。
+  static double _shadowStrength(double facing) {
+    final t = (2 * facing - 1).clamp(0.0, 1.0);
+    return t * t * (3 - 2 * t);
+  }
+
   /// 一本书的双面 3D 盒子：书脊面在正面（z = -d/2），封面在右侧面（x = +ws/2 绕 Y 轴转 -90°）。
   /// 整盒绕 Y 轴旋转 `0 -> +90°` 时，书脊平滑隐去，封面沿同一条折脊边自然转到正面面向读者。
   Widget _cuboidBook(
-    int i,
-    double r,
-    double persp,
+    _SpineSlot slot,
+    int focused,
     Widget Function(LibBook) spineBodyFor,
     Widget? Function(LibBook) badgeFor,
   ) {
+    final i = slot.index;
     final book = widget.books[i];
-    final lift = _reduceMotion ? 0.0 : (_lifts[i] ?? 0.0);
-    final pose = ShelfSpineLayout.pose(r, _h, _ws, _d, _gap, reveal: _reveal.value, lift: lift, tiltY: _tiltY * _reveal.value, reduceMotion: _reduceMotion);
-    final effTiltX = _reduceMotion ? 0.0 : _tiltX * pose.o;
-    final front = r.abs() < 0.5;
+    final pose = slot.book;
+    final joined = pose.spine != null && pose.cover != null;
+    final coverInFront = pose.o >= .5;
     final selected = widget.selected.contains(book.aid);
-
-    final box = Matrix4.identity()
-      ..setEntry(3, 2, persp)
-      ..multiply(Matrix4.translationValues(pose.x, pose.dy, pose.z))
-      ..rotateZ(pose.rotZ)
-      ..rotateX(effTiltX)
-      ..rotateY(pose.rotY);
-
-    // 避开接近 0°/90° 的极窄亚像素边缘，消除 3D 翻出首帧的细黑条闪烁
-    final showSpine = math.cos(pose.rotY) > 0.035;
-    final showCover = math.sin(pose.rotY) > 0.04;
+    final dx = slot.x - pose.left - pose.width / 2;
+    Matrix4 placed(Matrix4 face) => Matrix4.translationValues(dx, 0, 0)..multiply(face);
     final badge = !selected && pose.o > 0.65 ? badgeFor(book) : null;
 
     Widget? spineFace;
-    if (showSpine) {
-      final spineM = box.clone()..multiply(Matrix4.translationValues(0, 0, -_d / 2));
+    if (pose.spine case final spineM?) {
       spineFace = Transform(
+        key: const ValueKey('spine'),
         alignment: Alignment.center,
-        transform: spineM,
+        transform: placed(spineM),
         child: SizedBox(
           width: _ws,
           height: _h,
           child: _BookSpine(
             body: spineBodyFor(book),
+            join: joined ? BookJoin.right : BookJoin.none,
             shade: pose.spineShade,
             selected: selected,
-            lifted: lift > 0.05,
-            standingFactor: (1.0 - pose.o).clamp(0.0, 1.0),
+            showMark: selected && !coverInFront,
+            lifted: (_lifts[i] ?? 0) > 0.05,
+            standingFactor: _shadowStrength(1 - pose.o),
           ),
         ),
       );
     }
 
     Widget? coverFace;
-    if (showCover) {
-      final coverM = box.clone()
-        ..multiply(Matrix4.translationValues(_ws / 2, 0, 0))
-        ..rotateY(-math.pi / 2);
-      // 投影仅在书真正抽出面对读者后（o > 0.4）柔和浮现，避免侧转途中投影被透视压扁闪黑
-      final sT = ((pose.o - 0.4) / 0.6).clamp(0.0, 1.0);
-      final shadowFactor = sT * sT * (3.0 - 2.0 * sT);
-      Widget cover = Consumer(
+    if (pose.cover case final coverM?) {
+      final shadowFactor = _shadowStrength(pose.o);
+      final cover = Consumer(
         builder: (context, ref, _) {
           ref.watch(volumeChangeForProvider(book.aid));
           return ShelfCoverCard(
             url: widget.coverOf(book),
+            join: joined ? BookJoin.left : BookJoin.none,
             decodeSize: Size(_d, _h),
             shade: pose.coverShade,
             selected: selected,
@@ -940,15 +1020,10 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
           );
         },
       );
-      if (front) {
-        cover = HeroMode(
-          enabled: widget.heroEnabled,
-          child: Hero(tag: 'vols:${book.aid}', flightShuttleBuilder: volumeHeroShuttle, child: cover),
-        );
-      }
       coverFace = Transform(
+        key: const ValueKey('cover'),
         alignment: Alignment.center,
-        transform: coverM,
+        transform: placed(coverM),
         child: SizedBox(
           width: _d,
           height: _h,
@@ -956,8 +1031,12 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
             fit: StackFit.expand,
             clipBehavior: Clip.none,
             children: [
-              cover,
-              if (selected)
+              // 过中点只切换 Hero 的启用状态，避免拆掉并重新加载两本书的封面。
+              HeroMode(
+                enabled: widget.heroEnabled && i == focused,
+                child: Hero(tag: 'vols:${book.aid}', flightShuttleBuilder: volumeHeroShuttle, child: cover),
+              ),
+              if (selected && coverInFront)
                 const Positioned(top: 8, right: 8, child: _SpineSelectionMark(size: 26))
               else if (badge != null)
                 Positioned(top: 8, right: 8, child: badge),
@@ -973,7 +1052,21 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
         alignment: Alignment.center,
         clipBehavior: Clip.none,
         children: [
-          if (pose.o < 0.5) ...[?coverFace, ?spineFace] else ...[?spineFace, ?coverFace],
+          // 两个面独立抗锯齿，共边像素可能都只有部分覆盖。沿夹角平分面垫两物理像素，
+          // 衬条与书共用投影和装订轴，转动时只填底色，不在表面另画一条线。
+          if (joined)
+            Transform(
+              alignment: Alignment.center,
+              transform: placed(pose.spine!)
+                ..multiply(Matrix4.translationValues(_ws / 2, 0, 0))
+                ..rotateY(-math.pi / 4),
+              child: SizedBox(
+                width: 2 / MediaQuery.devicePixelRatioOf(context),
+                height: _h,
+                child: const ColoredBox(color: Color(0xFF625951)),
+              ),
+            ),
+          if (coverInFront) ...[?spineFace, ?coverFace] else ...[?coverFace, ?spineFace],
         ],
       ),
     );
@@ -1132,15 +1225,19 @@ class _SpineSelectionMark extends StatelessWidget {
 class _BookSpine extends StatelessWidget {
   const _BookSpine({
     required this.body,
+    required this.join,
     required this.shade,
     required this.selected,
+    required this.showMark,
     required this.lifted,
     required this.standingFactor,
   });
 
   final Widget body;
+  final BookJoin join;
   final double shade;
   final bool selected;
+  final bool showMark;
   final bool lifted;
   final double standingFactor;
 
@@ -1148,12 +1245,11 @@ class _BookSpine extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final dark = theme.brightness == Brightness.dark;
-    final primary = theme.colorScheme.primary;
-    const radius = BorderRadius.all(Radius.circular(2.5));
+    final radius = join.corners(2.5);
     return DecoratedBox(
       decoration: BoxDecoration(
         borderRadius: radius,
-        boxShadow: standingFactor > 0.2
+        boxShadow: standingFactor > 0
             ? [
                 BoxShadow(
                   color: Colors.black.withValues(alpha: (dark ? 0.34 : 0.16) * standingFactor * (lifted ? 1.4 : 1.0)),
@@ -1166,22 +1262,23 @@ class _BookSpine extends StatelessWidget {
       child: Stack(
         fit: StackFit.expand,
         children: [
-          body,
+          ClipRRect(borderRadius: radius, child: body),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              border: join.outline(const Color(0x24000000), .5),
+              borderRadius: radius,
+              // 书脊转向封面的窄弧面，亮部紧邻封面的压槽。
+              gradient: join == BookJoin.right
+                  ? const LinearGradient(colors: [Colors.transparent, Color(0x26FFFFFF), Color(0x10000000)], stops: [.86, .966, 1])
+                  : null,
+            ),
+          ),
           if (shade > 0.005)
             DecoratedBox(
               decoration: BoxDecoration(borderRadius: radius, color: Colors.black.withValues(alpha: shade)),
             ),
-          IgnorePointer(
-            child: AnimatedContainer(
-              duration: AppMotion.dur(context, AppMotion.fast),
-              curve: AppMotion.curve,
-              decoration: BoxDecoration(
-                borderRadius: radius,
-                border: Border.all(color: selected ? primary : primary.withValues(alpha: 0), width: 2.5),
-              ),
-            ),
-          ),
-          if (selected) const Positioned(top: 7, left: 0, right: 0, child: Center(child: _SpineSelectionMark(size: 22))),
+          ShelfSelectionOutline(selected: selected, radius: radius, join: join, width: join == BookJoin.none ? 2.5 : 3),
+          if (showMark) const Positioned(top: 7, left: 0, right: 0, child: Center(child: _SpineSelectionMark(size: 22))),
         ],
       ),
     );
