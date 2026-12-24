@@ -4,7 +4,7 @@ import 'dart:ui' show ImageFilter;
 
 import 'package:battery_plus/battery_plus.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/foundation.dart' show ValueListenable, compute, defaultTargetPlatform, kIsWeb;
+import 'package:flutter/foundation.dart' show ValueListenable, compute, defaultTargetPlatform, kIsWeb, listEquals;
 import 'package:flutter/gestures.dart' show PointerDeviceKind, PointerPanZoomUpdateEvent, PointerScrollEvent, PointerScrollInertiaCancelEvent, PointerSignalEvent;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart';
@@ -13,6 +13,7 @@ import 'package:go_router/go_router.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../../data/wenku8/wenku8_client.dart' show Wenku8Client, runInBackground;
+import '../../data/wenku8/wenku8_exceptions.dart' show Wenku8Exception, Wenku8HttpException;
 import '../../data/wenku8/wenku8_parser.dart';
 import '../../data/wenku8/wenku8_urls.dart';
 import '../../models/cat_chapter.dart';
@@ -288,8 +289,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   // ---- 网络预取与取消 ----
   final _preloadCancel = CancelToken();
-  final _preloaded = <String>{};
-  final _inFlightPrefetch = <String>{};
+  List<String> _ahead = const [];
+  bool _wifiOnly = false;
+  bool _privatePrefetch = false;
+  Timer? _prefetchRetry;
   final _imageWindow = ReaderImageWindow();
   ImageStore? _imageStore;
   VolumeCoverQueue? _coverQueue;
@@ -530,7 +533,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     final prefs = ref.read(readerPrefsProvider);
     _useCatalogue(ref.read(readerNovelProvider(widget.aid)).value?.catalogue);
     final chapters = _chapters;
-    final next = _nextIn(chapters, _chapterIndex[_cid] ?? -1, prefs);
+    final next = _following(chapters, _chapterIndex[_cid] ?? -1, prefs).firstOrNull;
     if (next == null) return null;
     _nextChapter = next;
     _go(next.cid, keepTts: true);
@@ -577,6 +580,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     NextApp.markReaderActive(false);
     _routeAnim?.removeStatusListener(_onRouteStatus);
     _routeAnim = null;
+    _prefetchRetry?.cancel();
     if (!_preloadCancel.isCancelled) _preloadCancel.cancel('reader disposed');
     if (_imageStore case final store?) _imageWindow.update(store, const [], null, null);
     if (_compactCacheEntered) {
@@ -628,11 +632,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   /// 下一章；开了"跳过已读章节"时是后面第一个没读过的（全读过就没有下一章）
-  CatChapter? _nextIn(List<CatChapter> chapters, int index, ReaderPrefs prefs) {
-    if (index < 0) return null;
-    if (!prefs.skipRead) return index < chapters.length - 1 ? chapters[index + 1] : null;
+  Iterable<CatChapter> _following(List<CatChapter> chapters, int index, ReaderPrefs prefs) {
+    if (index < 0) return const [];
+    final rest = chapters.skip(index + 1);
+    if (!prefs.skipRead) return rest;
     final readSet = ReadState.readView(widget.aid);
-    return chapters.skip(index + 1).where((c) => !readSet.contains(c.cid)).firstOrNull;
+    return rest.where((c) => !readSet.contains(c.cid));
   }
 
   /// 记下读到了这一章：阅读历史、章节统计（每章只记一次，正文显示时也走这里）。
@@ -1193,7 +1198,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     final chapters = _chapters;
     final index = _chapterIndex[_cid] ?? -1;
     final prev = index > 0 ? chapters[index - 1] : null;
-    final next = _nextIn(chapters, index, prefs);
+    final following = _following(chapters, index, prefs);
+    final next = following.firstOrNull;
     _nextChapter = next;
     final content = ref.watch(chapterProvider((widget.aid, _cid)));
     // 插图章：一加载好就把整章的图排进下载队列，翻页时不用一张一张现取（网页预览不走图片缓存）
@@ -1241,17 +1247,30 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       systemNavigationBarIconBrightness: isDarkBg ? Brightness.light : Brightness.dark,
     );
 
-    // 章节一加载好就预加载后面几章（后台低优队列，跳过已在途/已缓存网络拉取）
-    if (index >= 0 && content.hasValue) {
-      for (final ahead in chapters.skip(index + 1).take(prefs.prefetch)) {
-        if (_preloaded.add(ahead.cid)) {
-          Future.microtask(() => _prefetchAhead(ahead.cid, prefs.prefetchWifi));
-        }
+    // 只保留当前阅读位置的预取窗口。原来排在第二位的章成为下一章时，也要准备好正文。
+    final count = incognito ? math.min(1, prefs.prefetch) : prefs.prefetch;
+    final ahead = content.hasValue ? following.take(count).map((c) => c.cid).toList() : const <String>[];
+    if (!listEquals(_ahead, ahead) || _wifiOnly != prefs.prefetchWifi || _privatePrefetch != incognito) {
+      _prefetchRetry?.cancel();
+      _ahead = ahead;
+      _wifiOnly = prefs.prefetchWifi;
+      _privatePrefetch = incognito;
+      for (final cid in ahead) {
+        Future.microtask(() => _prefetchAhead(cid, ahead));
       }
-      if (prefs.prefetch > 0 && prefs.prefetchBook && !_bookQueued && !isWebPreview) {
-        _bookQueued = true;
-        Future.microtask(() => _cacheBook(chapters, index));
-      }
+    }
+    // 在阅读页持有已准备好的下一章，和分页组件、侧栏与菜单的生命周期解耦。
+    // 切章时直接复用这一份数据，即使已经超过普通章节的 90 秒保活期。
+    Chapter? preparedNext;
+    if (next != null) {
+      final provider = chapterProvider((widget.aid, next.cid));
+      if (ChapterCache.has(widget.aid, next.cid) || ref.exists(provider)) preparedNext = ref.watch(provider).value;
+    }
+    // 可直接翻入下一章后再让全本任务排队，避免慢请求挡住眼前的阅读。
+    final ready = next == null || preparedNext != null;
+    if (ready && index >= 0 && content.hasValue && prefs.prefetch > 0 && prefs.prefetchBook && !_bookQueued && !incognito && !isWebPreview) {
+      _bookQueued = true;
+      Future.microtask(() => _cacheBook(chapters, index));
     }
 
     final title = index >= 0 ? chapters[index].title : '';
@@ -1330,6 +1349,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                       KeyedSubtree(
                         key: ValueKey(_cid),
                         child: content.when(
+                          skipLoadingOnReload: true,
                           loading: () => _loadingState(palette, title),
                           error: (e, _) => Theme(
                             data: readerTheme,
@@ -1371,7 +1391,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                               if (ch == null) return null;
                               final p = chapterProvider((widget.aid, ch.cid));
                               if (!ChapterCache.has(widget.aid, ch.cid) && !ref.exists(p)) return null;
-                              final v = ref.watch(p).value;
+                              final v = ch == next ? preparedNext : ref.watch(p).value;
                               if (v == null) return null;
                               final peekHighlights = placeHighlights(v.text, HighlightStore.forChapter(widget.aid, ch.cid));
                               return ChapterPeek(
@@ -2068,55 +2088,69 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     return ColorFiltered(colorFilter: ColorFilter.matrix(matrix), child: child);
   }
 
-  /// 预加载后续单章：走后台低优队列，跳过已在途请求，退出阅读器自动取消。
-  /// 全程关闭 Cloudflare 过盾弹窗（含无痕模式预热下一章），避免后台预取突然弹盾。
-  Future<void> _prefetchAhead(String cid, bool wifiOnly) async {
-    if (!mounted || _preloadCancel.isCancelled) return;
-    if (wifiOnly && !await onWifi()) {
-      _preloaded.remove(cid);
-      return;
-    }
-    if (!mounted || _preloadCancel.isCancelled) return;
-    if (!_inFlightPrefetch.add(cid)) return;
+  /// 只有当前窗口中紧邻的下一章会在短暂失败后重试一次。切章、改设置或退出使旧任务失效。
+  Future<void> _prefetchAhead(String cid, List<String> window, {bool retry = true}) async {
+    if (!mounted || window != _ahead || ChapterCache.has(widget.aid, cid)) return;
+    if (_wifiOnly && !await onWifi()) return;
+    if (!mounted || window != _ahead) return;
     try {
-      if (Incognito.on) {
-        if (cid == _nextChapter?.cid) {
-          await runInBackground(() => prefetchChapterSilent(ref, widget.aid, cid));
-          if (mounted && !_preloadCancel.isCancelled) setState(() {});
+      await _downloadChapter(cid);
+    } catch (e) {
+      if (!retry || !mounted || _ahead.firstOrNull != cid || needsHumanVerification(e) || accessDenied(e)) return;
+      if (e is Wenku8Exception && (e is! Wenku8HttpException || e.status < 500)) return;
+      if (e is DioException && CancelToken.isCancel(e)) return;
+      _prefetchRetry?.cancel();
+      final current = _ahead;
+      _prefetchRetry = Timer(const Duration(seconds: 2), () => _prefetchAhead(cid, current, retry: false));
+    }
+  }
+
+  /// 下载原文时不弹验证框。只在拿到有效正文后才预热下一章，避免后台失败污染前台的加载状态。
+  Future<void> _downloadChapter(String cid) async {
+    final key = (widget.aid, cid);
+    final downloads = ref.read(_chapterDownloads);
+    final provider = chapterProvider(key);
+    if (ChapterCache.has(widget.aid, cid) || (ref.exists(provider) && !ref.read(provider).hasError)) return;
+    // 原文可能已经下载、正在写盘。这时第二顺位变成了下一章，直接用在途结果排版。
+    final pending = downloads[key];
+    if (pending != null && cid != _nextChapter?.cid) return;
+    final private = Incognito.on;
+    final ticket = ChapterCache.ticket(widget.aid, cid);
+    final download = downloads[key] ??= runInBackground(
+      () => _fetchChapterRaw(
+        ref.read(wenku8ClientProvider),
+        ref.read(wenku8UrlsProvider),
+        ref.read(unlockServiceProvider),
+        (cancel) => ref.read(apiProvider).catalogue(widget.aid, cancelToken: cancel),
+        widget.aid,
+        cid,
+        cancelToken: _preloadCancel,
+        // 即将翻入的正文沿用正常阅读的取页方式，但不触发前台验证提示。
+        // 无痕、远处的预取和批量缓存只走静默请求。
+        allowChallengeFallback: !private && cid == _nextChapter?.cid,
+      ),
+    );
+    try {
+      final raw = await download;
+      if (!mounted || _preloadCancel.isCancelled || isLockedContent(raw) || (Wenku8Parser.isCopyrightLockedText(raw.text) && raw.images.isEmpty)) return;
+      if (cid == _nextChapter?.cid && downloads[key] == download && (!ref.exists(provider) || ref.read(provider).hasError)) {
+        if (ref.exists(provider)) ref.invalidate(provider);
+        // 订阅到转换、替换规则和高亮处理完成，避免 autoDispose 在异步处理中释放章节。
+        final sub = ref.listenManual(provider.future, (_, _) {});
+        try {
+          await sub.read();
+        } finally {
+          sub.close();
         }
-        return;
+        if (mounted) setState(() {});
       }
-      if (!ChapterCache.has(widget.aid, cid)) {
-        final ticket = ChapterCache.ticket(widget.aid, cid);
-        final raw = await runInBackground(
-          () => _fetchChapterRaw(
-            ref.read(wenku8ClientProvider),
-            ref.read(wenku8UrlsProvider),
-            ref.read(unlockServiceProvider),
-            (c) => ref.read(apiProvider).catalogue(widget.aid, cancelToken: c),
-            widget.aid,
-            cid,
-            cancelToken: _preloadCancel,
-            allowChallengeFallback: false,
-          ),
-        );
-        if (!mounted || _preloadCancel.isCancelled || Incognito.on) return;
-        if (!Wenku8Parser.isCopyrightLockedText(raw.text) || raw.images.isNotEmpty) {
-          try {
-            await ChapterCache.put(widget.aid, cid, raw, ticket: ticket);
-          } catch (_) {}
-        }
+      if (pending == null && mounted && !private && !Incognito.on) {
+        await ChapterCache.put(widget.aid, cid, raw, ticket: ticket);
       }
-      if (!mounted || _preloadCancel.isCancelled) return;
-      // 仅紧邻的下一章需要预热进内存 chapterProvider 以便无缝翻章秒接；更远章节落盘即可，且不提前下载未来章插图集
-      if (cid == _nextChapter?.cid) {
-        await runInBackground(() => prefetchChapterSilent(ref, widget.aid, cid));
-        if (mounted && !_preloadCancel.isCancelled) setState(() {});
-      }
-    } catch (_) {
-      // 真翻到这章时会再报错
+    } on ChapterLockedException {
+      // 取不到的受限章节留到前台打开时处理。
     } finally {
-      _inFlightPrefetch.remove(cid);
+      if (pending == null) unawaited(downloads.remove(key));
     }
   }
 
@@ -2125,7 +2159,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   Future<void> _cacheBook(List<CatChapter> chapters, int index) async {
     for (final c in [...chapters.skip(index + 1), ...chapters.take(index)]) {
       if (!mounted || _preloadCancel.isCancelled || Incognito.on) return;
-      if (ChapterCache.has(widget.aid, c.cid) || _inFlightPrefetch.contains(c.cid)) continue;
+      if (ChapterCache.has(widget.aid, c.cid) || _ahead.contains(c.cid)) continue;
       final prefs = ref.read(readerPrefsProvider);
       if (prefs.prefetch <= 0 || !prefs.prefetchBook) {
         _bookQueued = false; // 开关关掉了：重新打开时 build 会再排一次（已缓存的章直接跳过）
@@ -2133,30 +2167,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       }
       if (prefs.prefetchWifi && !await onWifi()) return; // 不在 Wi-Fi：下次打开阅读器再说
       if (!mounted || _preloadCancel.isCancelled) return;
-      if (!_inFlightPrefetch.add(c.cid)) continue;
-      final ticket = ChapterCache.ticket(widget.aid, c.cid);
       try {
-        final raw = await runInBackground(
-          () => _fetchChapterRaw(
-            ref.read(wenku8ClientProvider),
-            ref.read(wenku8UrlsProvider),
-            ref.read(unlockServiceProvider),
-            (cancel) => ref.read(apiProvider).catalogue(widget.aid, cancelToken: cancel),
-            widget.aid,
-            c.cid,
-            cancelToken: _preloadCancel,
-            allowChallengeFallback: false,
-          ),
-        );
-        if (!mounted || _preloadCancel.isCancelled || Incognito.on) return;
-        if (Wenku8Parser.isCopyrightLockedText(raw.text) && raw.images.isEmpty) continue;
-        await ChapterCache.put(widget.aid, c.cid, raw, ticket: ticket);
-      } on ChapterLockedException {
-        continue; // 受限书取不到的章（插图），跳过
+        await _downloadChapter(c.cid);
       } catch (_) {
         return; // 断网、取消或被限流：不重试，下次打开再说
-      } finally {
-        _inFlightPrefetch.remove(c.cid);
       }
     }
   }

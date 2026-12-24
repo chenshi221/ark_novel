@@ -294,7 +294,7 @@ class _PagedBodyState extends State<PagedBody> {
   (String?, String?)? _covers; // 上次提前解码过的相邻章节卷封面
 
   bool get _wantPrev => widget.prevChapter != null && (_page <= 1 || (_cols == 2 && _lead > 0 && _page == 0));
-  bool get _wantNext => widget.nextChapter != null && (_page >= _units - 2 || (_cols == 2 && _trailing && _page >= _units - 1));
+  bool get _wantNext => widget.nextChapter != null;
   bool get _needPrevSync => _cols == 2 && _lead > 0 && _page == 0;
   bool get _needNextSync => _cols == 2 && _trailing && _page >= _units - 1;
 
@@ -320,7 +320,7 @@ class _PagedBodyState extends State<PagedBody> {
     return FlowPages(chapter: p.chapter, title: p.title, spanOf: p.spanOf, starts: starts, head: head, cover: _cols == 2 ? p.cover : null, volumeProgress: p.volumeProgress);
   }
 
-  /// 将相邻章节分页推迟到帧后且仅在翻近章首/章末时执行，避免切章/改字号/转屏时同帧 3 倍排版峰值。
+  /// 本帧先显示当前章。空闲时提前排好下一章，上一章只在靠近章首时准备。
   void _schedulePeek() {
     if (_peekScheduled || _scrolling || _layoutSize.isEmpty) return;
     final needPrev = _wantPrev && _flowIfCached(widget.prevChapter) == null;

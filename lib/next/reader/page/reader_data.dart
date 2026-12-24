@@ -154,23 +154,16 @@ Future<Content> _fetchChapterRaw(
 const _maxKeptChapters = 4;
 const _chapterKeepAliveDuration = Duration(seconds: 90);
 final _keptChapters = <(String, String), ({Object link, VoidCallback close, Timer timer})>{};
-final _silentPrefetchKeys = <(String, String), int>{};
 
-/// 后台静默预热章节进内存 `chapterProvider`（禁用 Cloudflare 过盾弹窗，供常规及无痕预取复用）。
-Future<Chapter> prefetchChapterSilent(WidgetRef ref, String aid, String cid) async {
-  final key = (aid, cid);
-  _silentPrefetchKeys[key] = (_silentPrefetchKeys[key] ?? 0) + 1;
-  try {
-    return await ref.read(chapterProvider(key).future);
-  } finally {
-    final left = (_silentPrefetchKeys[key] ?? 1) - 1;
-    if (left <= 0) {
-      _silentPrefetchKeys.remove(key);
-    } else {
-      _silentPrefetchKeys[key] = left;
-    }
-  }
+/// 当前 ProviderScope 中正在静默下载的原文。读者在下载途中翻入时也使用这份结果。
+final _chapterDownloads = Provider((ref) => <(String, String), Future<Content>>{});
+
+/// 跟随已打开的章节释放，供繁简或规则变化时重新排版。无痕阅读也不必为了换色再请求一次。
+class _ChapterSource {
+  Content? raw;
 }
+
+final _chapterSource = Provider.autoDispose.family<_ChapterSource, (String, String)>((ref, key) => _ChapterSource());
 
 /// 收缩章节内存保活队列：[clearAll] 为 true（如内存压力告警）时关闭全部保活章节；
 /// 为 false（如退出阅读器）时仅保留最新 1 章，其余立即关闭释放。
@@ -203,11 +196,22 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
   });
   final hantOn = ref.watch(readerPrefsProvider.select((p) => p.hant));
   ref.watch(replaceRulesChangesProvider);
-  Content? raw = await ChapterCache.get(key.$1, key.$2);
+  final source = ref.watch(_chapterSource(key));
+  Content? raw = ref.isReload ? source.raw : null;
+  final download = ref.read(_chapterDownloads)[key];
+  if (raw == null && download != null) {
+    try {
+      raw = await download;
+    } catch (_) {
+      // 静默请求没有验证弹窗，失败时由前台按正常流程检查缓存、请求或验证。
+    }
+    if (cancel.cancelError case final error?) throw error;
+  }
+  raw ??= await ChapterCache.get(key.$1, key.$2);
+  if (cancel.cancelError case final error?) throw error;
   if (raw != null && isLockedContent(raw)) raw = null; // 以前存下的「因版权问题…」，重新取
   if (raw == null) {
     final ticket = ChapterCache.ticket(key.$1, key.$2);
-    final allowChallenge = (_silentPrefetchKeys[key] ?? 0) == 0;
     try {
       raw = await _fetchChapterRaw(
         ref.read(wenku8ClientProvider),
@@ -217,8 +221,7 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
         key.$1,
         key.$2,
         cancelToken: cancel,
-        allowChallengeFallback: allowChallenge,
-        onCloudflare: allowChallenge ? () => ref.read(sessionProvider.notifier).markNeedsVerify() : null,
+        onCloudflare: () => ref.read(sessionProvider.notifier).markNeedsVerify(),
       );
       if (Wenku8Parser.isCopyrightLockedText(raw.text) && raw.images.isEmpty) {
         final text = formatChapter(raw.text);
@@ -246,6 +249,7 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
       await writes.cancel();
     }
   }
+  source.raw = raw;
   // 请求完成后加入有界保活队列（上限 4 章、每章 90 秒）：加载中若用户切章或退出，autoDispose 会立刻触发上面的 CancelToken 取消网络请求
   if (!cancel.isCancelled) {
     final prev = _keptChapters.remove(key);

@@ -11,6 +11,11 @@ import 'package:ark_novel/models/cat_chapter.dart';
 import 'package:ark_novel/models/cat_volume.dart';
 import 'package:ark_novel/models/common/wenku8_node.dart';
 import 'package:ark_novel/next/app.dart';
+import 'package:ark_novel/data/wenku8/wenku8_parser.dart' show Wenku8NovelDetail;
+import 'package:ark_novel/next/data.dart' show NovelPage;
+import 'package:ark_novel/next/net_state.dart';
+import 'package:ark_novel/next/reader/paginator.dart' show PaginateCache;
+import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/bookmarks.dart';
 import 'package:ark_novel/next/cache.dart';
@@ -42,6 +47,33 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hive_ce/hive.dart';
+
+class _ChapterClient extends Fake implements Wenku8Client {
+  final requests = <String>[];
+  final interactive = <bool>[];
+  int failures = 0;
+  bool denied = false;
+  bool needsReaderTransport = false;
+  Completer<void>? pending;
+
+  @override
+  Future<String> getPage(
+    String url, {
+    bool charsetParam = true, String? referer, CancelToken? cancelToken, bool retryTransient = true,
+    bool allowChallengeFallback = true, bool deduplicate = true,
+  }) async {
+    final cid = Uri.parse(url).queryParameters['cid']!;
+    requests.add(cid);
+    interactive.add(allowChallengeFallback);
+    if (denied || (needsReaderTransport && !allowChallengeFallback)) throw const Wenku8HttpException(403);
+    if (failures > 0) {
+      failures--;
+      throw const SocketException('临时断网');
+    }
+    if (pending != null) await pending!.future;
+    return '<div id="content">${'这是第$cid章。' * 260}</div>';
+  }
+}
 
 class _DeniedChapterClient extends Fake implements Wenku8Client {
   final started = Completer<void>();
@@ -246,6 +278,8 @@ void main() {
     Hive.init(tempDir.path);
     await Hive.openBox('session');
     await ChapterCache.open();
+    // 在真实事件循环初始化共享的缓存队列，避免队列绑定到某一用例的 fakeAsync。
+    await ChapterCache.get('startup', '0');
   });
 
   setUp(() async {
@@ -580,6 +614,237 @@ void main() {
         (_) async => const StandardMessageCodec().encodeMessage([null]),
       );
       return Hive.box('session').put('incognito', true);
+    });
+
+    Future<void> openChapters(WidgetTester t, String aid, _ChapterClient client, {
+      int count = 2, bool skip = false, bool wifi = false, bool private = true, bool book = false, int mode = 3, bool animate = false,
+    }) async {
+      const detail = Wenku8NovelDetail(
+        title: '旅行', author: '作者', status: '连载中', lastUpdate: '', imgUrl: '', introduce: '', tags: [], heat: '', trending: '', isAnimated: false,
+      );
+      final novel = NovelPage(detail, [
+        CatVolume(title: '第一卷', chapters: [for (var i = 1; i <= 5; i++) CatChapter(cid: '$i', title: '第$i章')]),
+      ]);
+      await t.runAsync(() => Hive.box('session').putAll({
+        'incognito': private, 'r.mode': mode, 'r.pageAnim': animate, 'r.font': 0, 'r.prefetch': count, 'r.prefetchWifi': wifi, 'r.prefetchBook': book,
+        if (skip) ...{'r.skipRead': true, 'read:$aid': ['2', '3']},
+      }));
+      final first = Chapter(text: '起点。' * 2400, images: const [], marks: const []);
+      await t.pumpWidget(ProviderScope(
+        retry: (_, _) => null,
+        overrides: [
+          chapterProvider((aid, '1')).overrideWith((_) async => first),
+          readerNovelProvider(aid).overrideWith((_) async => novel),
+          wenku8ClientProvider.overrideWithValue(client),
+          wenku8UrlsProvider.overrideWithValue(Wenku8Urls('https://example.test', CharsetType.gbk)),
+          imageStoreProvider.overrideWithValue(_StubImageStore()),
+          sessionProvider.overrideWith(_StubSession.new),
+          nodeProvider.overrideWith(_StubNode.new),
+        ],
+        child: MaterialApp(home: ReaderPage(aid: aid, cid: '1')),
+      ));
+      await t.pumpAndSettle();
+    }
+
+    PagedBody paged(WidgetTester t) => t.widget<PagedBody>(find.byType(PagedBody));
+
+    // Hive 在真实事件循环读写，完成回调则由测试帧推进。
+    Future<void> pumpIoUntil(WidgetTester t, bool Function() ready) async {
+      for (var i = 0; i < 200 && !ready(); i++) {
+        await t.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+        await t.pump();
+      }
+      expect(ready(), isTrue);
+    }
+
+    Future<void> closeChapters(WidgetTester t, String aid) async {
+      await t.pumpWidget(const SizedBox());
+      var flushed = false;
+      await t.runAsync(() async {
+        unawaited(Future.wait([Hive.flush(), ChapterCache.putBatch(aid, {})]).then((_) => flushed = true));
+      });
+      await pumpIoUntil(t, () => flushed);
+    }
+
+    for (final entry in ['下一章按钮', '目录', '章末翻页']) {
+      testWidgets('Mac 关闭全本缓存，停留三分钟后断网从$entry进入下一章不再加载', (t) async {
+        final aid = 'stay-$entry';
+        t.view.devicePixelRatio = 1;
+        t.view.physicalSize = const Size(1100, 760);
+        addTearDown(t.view.reset);
+        final client = _ChapterClient()..needsReaderTransport = true;
+        await openChapters(t, aid, client, private: false, mode: 2, animate: true);
+        await t.pump(const Duration(minutes: 3));
+        await t.pumpAndSettle();
+        expect(paged(t).nextChapter?.title, '第2章');
+        await pumpIoUntil(t, () => ChapterCache.has(aid, '2'));
+        client.denied = true;
+        if (entry == '章末翻页') {
+          final nav = paged(t).nav!;
+          nav.toPage!(nav.page.value.$2 - 1);
+          await t.pumpAndSettle();
+          await t.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+        } else {
+          await t.tapAt(t.getCenter(find.byType(PagedBody)));
+          await t.pumpAndSettle();
+          if (entry == '目录') {
+            await t.tap(find.byKey(const ValueKey('reader_sidebar_toggle')));
+            await t.pumpAndSettle();
+            await t.tap(find.descendant(of: find.byType(ReaderCataloguePanel), matching: find.text('第2章')));
+          } else {
+            await t.tap(find.text('下一章'));
+          }
+        }
+        for (var i = 0; i < 35; i++) {
+          await t.pump(const Duration(milliseconds: 16));
+          expect(find.text('正在加载章节…'), findsNothing);
+        }
+        await t.pumpAndSettle();
+        expect(paged(t).title, '第2章');
+        expect(client.requests.where((id) => id == '2'), hasLength(1));
+        await closeChapters(t, aid);
+      }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+    }
+
+    testWidgets('预加载后两章时连续翻章，每次都能接到下一章且无痕不落盘', (t) async {
+      final client = _ChapterClient();
+      await openChapters(t, 'continuous', client);
+      for (final i in [2, 3, 4, 5]) {
+        expect(paged(t).nextChapter?.title, '第$i章');
+        paged(t).onNext!();
+        await t.pump();
+        expect(paged(t).title, '第$i章');
+        await t.pumpAndSettle();
+      }
+      expect(client.requests, ['2', '3', '4', '5']);
+      expect(ChapterCache.count('continuous'), 0);
+    });
+
+    testWidgets('长章开头就准备好下一章排版，无需等到最后两页', (t) async {
+      await openChapters(t, 'layout', _ChapterClient());
+      final body = paged(t);
+      expect(body.nav!.page.value.$2, greaterThan(2));
+      final next = body.nextChapter!;
+      expect(PaginateCache.peek(
+        text: next.chapter.text, title: next.title, style: body.style, size: PagedBody.lastLayout!.$1,
+        options: body.titleOptions, paragraphSpacing: body.paragraphSpacing, indent: body.indent, textAlign: body.textAlign,
+      ), isNotNull);
+    });
+
+    testWidgets('自动跳过已读时预取真正要翻到的正文', (t) async {
+      final client = _ChapterClient();
+      await openChapters(t, 'skip', client, skip: true);
+      expect(paged(t).nextChapter?.title, '第4章');
+      expect(client.requests, ['4']);
+    });
+
+    testWidgets('预取短暂失败后，可在本章内重新准备下一章且不会无限重试', (t) async {
+      final client = _ChapterClient()..failures = 1;
+      await openChapters(t, 'retry', client);
+      await t.pump(const Duration(seconds: 4));
+      await t.pumpAndSettle();
+      expect(paged(t).nextChapter?.title, '第2章');
+      expect(client.requests, ['2', '2']);
+    });
+
+    testWidgets('断网时预取只重试一次，手动翻入后仍能正常请求', (t) async {
+      final client = _ChapterClient()..failures = 2;
+      await openChapters(t, 'offline', client);
+      for (var i = 0; i < 3; i++) {
+        await t.pump(const Duration(seconds: 5));
+      }
+      expect(client.requests, ['2', '2']);
+      paged(t).onNext!();
+      await pumpIoUntil(t, () => client.requests.length >= 3);
+      await t.pumpAndSettle();
+      expect(paged(t).title, '第2章');
+      expect(client.requests.where((cid) => cid == '2'), hasLength(3));
+    });
+
+    testWidgets('普通模式预取后两章，第二章翻入时第三章已经准备好', (t) async {
+      final client = _ChapterClient();
+      await openChapters(t, 'regular', client, private: false);
+      expect(client.requests, ['2', '3']);
+      // 立即翻入第二章，此时第三章已下载，但尚未写完缓存。
+      expect(paged(t).nextChapter?.title, '第2章');
+      paged(t).onNext!();
+      await t.pumpAndSettle();
+      expect(paged(t).title, '第2章');
+      final prepared = paged(t).nextChapter?.title;
+      await pumpIoUntil(t, () => ChapterCache.count('regular') == 3);
+      await closeChapters(t, 'regular');
+      expect(prepared, '第3章');
+      expect(client.requests, ['2', '3', '4']);
+    });
+
+    testWidgets('全本缓存先让下一章可读，再逐章补齐，关闭预加载或无痕时不启动', (t) async {
+      final client = _ChapterClient()..pending = Completer<void>();
+      await openChapters(t, 'book', client, private: false, book: true, count: 1);
+      expect(client.requests, ['2']);
+      client.pending!.complete();
+      await pumpIoUntil(t, () => ChapterCache.count('book') == 4);
+      expect(paged(t).nextChapter?.title, '第2章');
+      expect(client.requests, ['2', '3', '4', '5']);
+      await closeChapters(t, 'book');
+
+      final disabled = _ChapterClient();
+      await openChapters(t, 'no-window', disabled, private: false, book: true, count: 0);
+      expect(disabled.requests, isEmpty);
+      await closeChapters(t, 'no-window');
+
+      final incognito = _ChapterClient();
+      await openChapters(t, 'private-book', incognito, book: true);
+      expect(incognito.requests, ['2']);
+      expect(ChapterCache.count('private-book'), 0);
+      await closeChapters(t, 'private-book');
+    });
+
+    testWidgets('章节下载途中翻入会接手同一份请求', (t) async {
+      final client = _ChapterClient()..pending = Completer<void>();
+      await openChapters(t, 'share', client, count: 1);
+      expect(client.requests, ['2']);
+      paged(t).onNext!();
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 100));
+      client.pending!.complete();
+      await t.pumpAndSettle();
+      expect(paged(t).title, '第2章');
+      expect(client.requests.where((cid) => cid == '2'), hasLength(1));
+    });
+
+    testWidgets('预加载遇到访问限制不重复请求，退出后取消尚未执行的重试', (t) async {
+      final client = _ChapterClient()..denied = true;
+      await openChapters(t, 'denied', client);
+      await t.pump(const Duration(seconds: 5));
+      expect(client.interactive, [false]);
+      await t.pumpWidget(const SizedBox());
+      final disconnected = _ChapterClient()..failures = 1;
+      await openChapters(t, 'disposed', disconnected);
+      await t.pumpWidget(const SizedBox());
+      await t.pump(const Duration(seconds: 5));
+      expect(disconnected.requests, ['2']);
+    });
+
+    testWidgets('关闭预加载或仅限 Wi-Fi 且使用移动网络时不请求未打开的章节', (t) async {
+      final client = _ChapterClient();
+      resetNetStateCache(check: () async => [ConnectivityResult.mobile]);
+      addTearDown(resetNetStateCache);
+      await openChapters(t, 'off', client, count: 0);
+      expect(client.requests, isEmpty);
+      await t.pumpWidget(const SizedBox());
+      await openChapters(t, 'wifi', client, wifi: true, private: false, book: true);
+      expect(client.requests, isEmpty);
+      await closeChapters(t, 'wifi');
+    });
+
+    testWidgets('普通模式下一章明确拒绝访问时不反复请求，也不启动全本缓存', (t) async {
+      final client = _ChapterClient()..denied = true;
+      await openChapters(t, 'forbidden', client, count: 1, private: false, book: true);
+      await t.pump(const Duration(minutes: 3));
+      expect(client.requests, ['2']);
+      expect(ChapterCache.count('forbidden'), 0);
+      expect(paged(t).nextChapter, isNull);
+      await closeChapters(t, 'forbidden');
     });
 
     testWidgets('阅读器外也能从帮助菜单打开阅读快捷键', (t) async {
