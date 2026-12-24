@@ -954,8 +954,15 @@ class ShelfPageIndicator extends StatelessWidget {
         ],
       );
     }
-    return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 340),
+    return LayoutBuilder(builder: (context, bounds) => _slider(context, math.min(340, bounds.maxWidth)));
+  }
+
+  Widget _slider(BuildContext context, double width) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    const gap = 6.0;
+    return SizedBox(
+      width: width,
       child: Row(
         children: [
           Expanded(
@@ -981,14 +988,21 @@ class ShelfPageIndicator extends StatelessWidget {
               ),
             ),
           ),
-          const SizedBox(width: 6),
-          Text(
-            '${index + 1} / $count',
-            style: theme.textTheme.labelSmall?.copyWith(
-              fontSize: 11.5,
-              color: scheme.onSurfaceVariant.withValues(alpha: 0.72),
-              letterSpacing: 0.3,
-              fontFeatures: const [FontFeature.tabularFigures()],
+          const SizedBox(width: gap),
+          // 窄屏大字号时仅缩小页码，保留滑块的最小可拖动宽度。
+          ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: math.max(0, width - gap - kMinInteractiveDimension)),
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Text(
+                '${index + 1} / $count',
+                style: theme.textTheme.labelSmall?.copyWith(
+                  fontSize: 11.5,
+                  color: scheme.onSurfaceVariant.withValues(alpha: 0.72),
+                  letterSpacing: 0.3,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
             ),
           ),
         ],

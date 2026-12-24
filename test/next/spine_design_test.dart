@@ -26,7 +26,7 @@ void main() {
         child: MaterialApp(home: Scaffold(body: SizedBox(
           width: 38,
           height: 160,
-          child: DesktopSpine(book: item, cover: null, volumeCount: 0, unread: false),
+          child: BookSpineJacket(book: item, coverOf: (book) => book.img, volumeCount: 0, unread: false),
         ))),
       ));
       await tester.pumpAndSettle();

@@ -7,6 +7,8 @@ import 'package:ark_novel/next/image_cache.dart';
 
 import 'package:ark_novel/next/library.dart';
 import 'package:ark_novel/next/shelf_spine.dart';
+import 'package:ark_novel/next/spine/design.dart';
+import 'package:ark_novel/next/spine/jacket.dart';
 import 'package:ark_novel/next/widgets.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform;
 import 'package:flutter/gestures.dart';
@@ -379,9 +381,11 @@ void main() {
     expect(log.last, 'toggle 2');
   });
 
-  testWidgets('桌面书脊轻微倾斜，翻书键紧邻指示点，切换后仍能续读和打开书籍', (tester) async {
+  const platforms = TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.android, TargetPlatform.iOS});
+  testWidgets('书脊轻微倾斜，翻书键紧邻指示点，切换后仍能续读和打开书籍', (tester) async {
     final log = <String>[];
-    await tester.pumpWidget(shelf(books, width: 800, log: log.add));
+    final touch = defaultTargetPlatform != TargetPlatform.macOS;
+    await tester.pumpWidget(shelf(books, width: touch ? 320 : 800, log: log.add));
     await tester.pumpAndSettle();
     final prev = find.byKey(const ValueKey('shelf-spine-prev'));
     final next = find.byKey(const ValueKey('shelf-spine-next'));
@@ -393,6 +397,7 @@ void main() {
     expect(dots.left - left.right, inInclusiveRange(0, 24));
     expect(right.left - dots.right, inInclusiveRange(0, 24));
     expect(tester.widget<IconButton>(prev).onPressed, isNull);
+    if (touch) expect(right.shortestSide, greaterThanOrEqualTo(kMinInteractiveDimension));
 
     final hero = find.byType(Hero);
     final topEdge = tester.getTopRight(hero) - tester.getTopLeft(hero);
@@ -407,22 +412,24 @@ void main() {
     await tester.tap(prev);
     await tester.pumpAndSettle();
     expect(find.text('狼与香辛料'), findsOneWidget);
-  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+  }, variant: platforms);
 
-  testWidgets('桌面书脊使用本地插画，不再把封面缩略图贴到书脊上，手机仍显示缩略图', (tester) async {
+  testWidgets('手机和桌面书脊均使用本地插画及封面配色，不加载额外缩略图', (tester) async {
     const url = 'https://example.com/snow.jpg';
     await tester.pumpWidget(ProviderScope(
       overrides: [coverColorProvider(url).overrideWith((_) async => Colors.blue)],
-      child: shelf(books.take(2).toList(), width: 800, coverOf: (b) => b.aid == '2' ? url : ''),
+      child: shelf(books.take(2).toList(), coverOf: (b) => b.aid == '2' ? url : ''),
     ));
     await tester.pumpAndSettle();
     final spine = find.byKey(const ValueKey('spine-book-2'));
     expect(spine, findsOneWidget);
-    final thumbnails = find.descendant(of: spine, matching: find.byWidgetPredicate((w) => w is CoverImage && w.thumbnail));
-    expect(thumbnails, defaultTargetPlatform == TargetPlatform.android ? findsOneWidget : findsNothing);
-  }, variant: const TargetPlatformVariant({TargetPlatform.macOS, TargetPlatform.android}));
+    expect(find.descendant(of: spine, matching: find.byType(CoverImage)), findsNothing);
+    final jacket = tester.widget<IllustratedSpine>(find.descendant(of: spine, matching: find.byType(IllustratedSpine)));
+    expect(jacket.design, spineDesign(aid: '2', title: books[1].title, cover: Colors.blue));
+    expect(jacket.unread, isTrue);
+  }, variant: platforms);
 
-  testWidgets('桌面书脊放大文字时卷标对齐，多选时保持书架位置', (tester) async {
+  testWidgets('放大文字时卷标对齐，多选时保持书架位置', (tester) async {
     tester.platformDispatcher.textScaleFactorTestValue = 1.4;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     Widget scaledShelf(Set<String> selected) =>
@@ -439,7 +446,7 @@ void main() {
     expect(find.text('已选中'), findsOneWidget);
     expect(tester.getRect(info), before);
     expect(tester.takeException(), isNull);
-  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+  }, variant: platforms);
 
   testWidgets('桌面小窗扣除工具栏后只剩 320 高度时，保留书本高度且可直接续读', (tester) async {
     final log = <String>[];
@@ -452,7 +459,48 @@ void main() {
     expect(log, ['read 1 101']);
   }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 
-  testWidgets('桌面书脊在窄窗下保留滑块和首尾状态，单本书隐藏导航', (tester) async {
+  testWidgets('手机窄屏可点满排页码，横屏能滑动切书、滚动到续读按钮', (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 1.4;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final log = <String>[];
+    final nine = [...books, for (var i = 5; i <= 9; i++) LibBook(aid: '$i', title: '书 $i', img: '')];
+    await tester.pumpWidget(shelf(nine, width: 280, height: 480, log: log.add));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('shelf-spine-dot-1')));
+    await tester.pumpAndSettle();
+    expect(find.text('sub-2'), findsOneWidget);
+
+    await tester.pumpWidget(shelf(nine, width: 640, height: 240, log: log.add));
+    await tester.pumpAndSettle();
+    expect(find.text('sub-2'), findsOneWidget);
+    final stage = find.byKey(const ValueKey('shelf-spine-stage'));
+    await tester.timedDrag(stage, const Offset(75, 0), const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    expect(find.text('sub-1'), findsOneWidget);
+    await tester.drag(stage, const Offset(0, -160));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('继续读'));
+    expect(log, ['read 1 101']);
+    expect(tester.takeException(), isNull);
+  }, variant: const TargetPlatformVariant({TargetPlatform.android, TargetPlatform.iOS}));
+
+  testWidgets('手机使用大字体查看数百本书时，页码旁保留可拖动的滑块', (tester) async {
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    final many = [for (var i = 0; i < 500; i++) LibBook(aid: 'm$i', title: '书 $i', img: '')];
+    await tester.pumpWidget(shelf(many, width: 320, height: 560, initial: 'm499'));
+    await tester.pumpAndSettle();
+    final slider = find.byKey(const ValueKey('shelf-spine-slider'));
+    expect(find.text('500 / 500'), findsOneWidget);
+    expect(tester.getSize(find.text('书 499')).height, greaterThanOrEqualTo(48));
+    expect(tester.getSize(slider).width, greaterThanOrEqualTo(kMinInteractiveDimension));
+    await tester.tapAt(tester.getCenter(slider));
+    await tester.pumpAndSettle();
+    expect(find.text('500 / 500'), findsNothing);
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+  testWidgets('书脊在窄窗下保留滑块和首尾状态，单本书隐藏导航', (tester) async {
     final many = [for (var i = 0; i < 20; i++) LibBook(aid: 'm$i', title: '书 $i', img: '')];
     await tester.pumpWidget(shelf(many, width: 360, height: 390, initial: 'm19'));
     await tester.pumpAndSettle();
@@ -470,7 +518,7 @@ void main() {
     expect(slider, findsNothing);
     expect(find.text('继续读'), findsOneWidget);
     expect(tester.takeException(), isNull);
-  }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+  }, variant: platforms);
 
   testWidgets('ShelfSpineView：宽屏显示左右箭头，支持桌面悬停抬升与封面倾转、停稳自动停帧', (tester) async {
     await tester.pumpWidget(shelf(books, width: 1080, height: 720));

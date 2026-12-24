@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 
 import 'design.dart';
 
-const verticalPunct = <String, String>{
+const _verticalPunct = <String, String>{
   '（': '︵',
   '）': '︶',
   '(': '︵',
@@ -42,7 +42,7 @@ List<List<String>> spineTitleColumns(String title) {
       word.write(char);
     } else {
       flush();
-      if (char.trim().isNotEmpty) units.add(verticalPunct[char] ?? char);
+      if (char.trim().isNotEmpty) units.add(_verticalPunct[char] ?? char);
     }
     if (units.length > 39) break;
   }

@@ -618,7 +618,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
                           onOpen: (b) => _openAndRefresh(Routes.volumes(b.aid), b.aid),
                           onRead: (b, cid) => _openAndRefresh(Routes.reader(b.aid, cid), b.aid),
                           onToggleSelect: (b) => _toggle(b.aid),
-                          menuButtonOf: (b) => _bookMenuButton(b, subtle: isDesktop),
+                          menuButtonOf: (b) => _bookMenuButton(b, subtle: true),
                           onContextMenu: _bookContextMenu,
                         )
                       : Shelf3DView(
