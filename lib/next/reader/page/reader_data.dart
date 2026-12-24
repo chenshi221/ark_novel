@@ -225,7 +225,7 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
       );
       if (Wenku8Parser.isCopyrightLockedText(raw.text) && raw.images.isEmpty) {
         final text = formatChapter(raw.text);
-        return Chapter(text: text, images: const [], marks: ReplaceRules.marks(text, null, key.$1), locked: true);
+        return Chapter.marked(text, const [], key.$1, locked: true);
       }
       // 读过的章节顺手存下来，断网也能再看；写失败不影响阅读。取的这会儿刚好清了缓存、或者开启了无痕阅读时不写回去
       if (!Incognito.on) {
@@ -236,7 +236,7 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
     } on ChapterLockedException catch (e) {
       // 受限书里取不到的章（多半是插图）：给一句说明照常往后翻；不存缓存，下次还会再试
       final text = formatChapter(e.message);
-      return Chapter(text: text, images: const [], marks: ReplaceRules.marks(text, null, key.$1), locked: true);
+      return Chapter.marked(text, const [], key.$1, locked: true);
     } catch (error) {
       if (!accessDenied(error) || !ref.mounted) rethrow;
       // 预取和前台读取可以同时进行。只响应这一章实际落盘，避免重复向网站请求。
@@ -279,7 +279,7 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
   final hant = hantOn ? await Hant.load() : null;
   final rules = hant == null ? null : ReplaceRules.traditionalView(hant);
   final text = formatChapter(ReplaceRules.apply(hant?.convert(raw.text) ?? raw.text, rules));
-  return Chapter(text: text, images: raw.images, marks: ReplaceRules.marks(text, rules, key.$1));
+  return Chapter.marked(text, raw.images, key.$1, rules: rules);
 });
 
 /// 书签在本章第几屏：按现在的阅读设置（字号、行距、边距、字体、双页）重新排版算出来，所以改了设置页码也跟着对。

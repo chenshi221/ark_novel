@@ -3,7 +3,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart' as material show Text;
 import 'package:flutter/material.dart' hide Text;
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/gestures.dart' show GestureArenaEntry, GestureArenaMember, GestureBinding, GestureDisposition, PointerDeviceKind, kPrimaryButton;
 import 'package:flutter/physics.dart' show SpringSimulation;
 import 'package:flutter/rendering.dart';
@@ -34,7 +34,16 @@ part 'body/page_decoration.dart';
 
 /// 章节：正文（已套用替换规则、统一缩进）、插图地址、高亮位置。
 class Chapter {
-  const Chapter({required this.text, required this.images, required this.marks, this.locked = false});
+  const Chapter({required this.text, required this.images, required this.marks, this.ink = const [], this.locked = false});
+
+  /// 同类规则按原顺序匹配；字色和高亮独立，人物备注仍由原高亮规则处理。
+  factory Chapter.marked(String text, List<String> images, String aid, {List<ReplaceRule>? rules, bool locked = false}) => Chapter(
+    text: text,
+    images: images,
+    marks: ReplaceRules.marks(text, rules, aid, RuleKind.highlight),
+    ink: ReplaceRules.marks(text, rules, aid, RuleKind.color),
+    locked: locked,
+  );
 
   // 兼容 const Chapter；弱键不会延长章节的生命周期。
   static final _bodyText = Expando<bool>();
@@ -43,6 +52,7 @@ class Chapter {
   final String text;
   final List<String> images;
   final List<Mark> marks;
+  final List<Mark> ink;
 
   /// 只截取目标附近的文字，拖动长章节时避免复制整章。插图页仅显示原有页码。
   String excerptAt(int offset) {
@@ -128,6 +138,22 @@ typedef ReaderPagePosition = (int, int, {int columns, int leadingSlots, int tota
 /// 键盘（和其他外部操作）驱动翻页 / 滚动：正文组件把自己的动作挂到这里。
 class ReaderNav {
   Object? _owner;
+  final _selectionBlocks = <SelectionListenerNotifier, int>{};
+
+  /// 一次选择可能跨段、跨栏，或从后往前拖。每段把本地偏移换算成同一章的 UTF-16 偏移。
+  (int, int)? get selectionRange {
+    int? start, end;
+    for (final block in _selectionBlocks.entries) {
+      if (!block.key.registered) continue;
+      final range = block.key.selection.range;
+      if (range == null || range.startOffset == range.endOffset) continue;
+      final a = block.value + math.min<int>(range.startOffset, range.endOffset);
+      final b = block.value + math.max<int>(range.startOffset, range.endOffset);
+      if (start == null || a < start) start = a;
+      if (end == null || b > end) end = b;
+    }
+    return start == null || end == null ? null : (start, end);
+  }
 
   void bind(Object owner, {VoidCallback? next, VoidCallback? prev, void Function(double)? scrollBy,
     bool? Function(double)? autoScrollStep, VoidCallback? reportAutoOffset, void Function(int)? toPage, void Function(double)? toFraction,
@@ -183,6 +209,48 @@ class ReaderNav {
   double? Function()? scrollFraction;
 }
 
+Widget _trackSelection(ReaderNav? nav, int start, Widget child) {
+  if (nav == null || kIsWeb || defaultTargetPlatform != TargetPlatform.macOS) return child;
+  return _SelectionBlock(nav: nav, start: start, child: child);
+}
+
+class _SelectionBlock extends StatefulWidget {
+  const _SelectionBlock({required this.nav, required this.start, required this.child});
+  final ReaderNav nav;
+  final int start;
+  final Widget child;
+
+  @override
+  State<_SelectionBlock> createState() => _SelectionBlockState();
+}
+
+class _SelectionBlockState extends State<_SelectionBlock> {
+  final _notifier = SelectionListenerNotifier();
+
+  @override
+  void initState() {
+    super.initState();
+    widget.nav._selectionBlocks[_notifier] = widget.start;
+  }
+
+  @override
+  void didUpdateWidget(_SelectionBlock oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.nav != widget.nav) oldWidget.nav._selectionBlocks.remove(_notifier);
+    widget.nav._selectionBlocks[_notifier] = widget.start;
+  }
+
+  @override
+  void dispose() {
+    widget.nav._selectionBlocks.remove(_notifier);
+    _notifier.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SelectionListener(selectionNotifier: _notifier, child: widget.child);
+}
+
 final _hlColorCache = <(int, bool), Color>{};
 
 /// 按浅色/深色背景自动校正高亮字色，避免浅黄、浅黄绿在浅色纸面发虚，或深紫、深蓝在暗色背景看不清。
@@ -203,6 +271,19 @@ Color readableHighlightColor(Color raw, {required bool darkSurface}) {
   }
   if (_hlColorCache.length >= 128) _hlColorCache.clear();
   return _hlColorCache[key] = out;
+}
+
+/// 正文、快捷菜单和自定义调色板共用。显式选的字色原样保留，只有自动生成的高亮字色需要校正。
+TextStyle readerMarkStyle({required bool darkSurface, Color? ink, Color? highlight, bool noted = false}) {
+  if (highlight == null) return TextStyle(color: ink);
+  final fg = ink ?? readableHighlightColor(highlight, darkSurface: darkSurface);
+  return TextStyle(
+    color: fg,
+    backgroundColor: highlight.withValues(alpha: darkSurface ? 0.18 : 0.11),
+    decoration: noted ? TextDecoration.underline : null,
+    decorationStyle: TextDecorationStyle.dotted,
+    decorationColor: fg,
+  );
 }
 
 /// 在按 `start` 升序排列的列表里二分定位第一个 `end > target` 的下标。
@@ -250,23 +331,27 @@ InlineSpan buildSpan(
 ]) {
   if (from >= to) return TextSpan(style: base, text: '');
   final firstMark = c.marks.isEmpty ? 0 : _firstMarkOverlapping(c.marks, from);
+  final firstInk = c.ink.isEmpty ? 0 : _firstMarkOverlapping(c.ink, from);
   final firstUser = userHighlights.isEmpty ? 0 : _firstHighlightOverlapping(userHighlights, from);
   final hasMark = firstMark < c.marks.length && c.marks[firstMark].start < to;
+  final hasInk = firstInk < c.ink.length && c.ink[firstInk].start < to;
   final hasUser = firstUser < userHighlights.length && userHighlights[firstUser].start < to;
   final hasReading = hl != null && hl.$2 > from && hl.$1 < to;
-  if (!hasMark && !hasUser && !hasReading) {
+  if (!hasMark && !hasInk && !hasUser && !hasReading) {
     return readerIndentSpan(c.text, from, to, base, indent, style: base, justify: justify);
   }
 
   final cuts = <int>{from, to};
-  if (hasMark) {
-    for (var i = firstMark; i < c.marks.length; i++) {
-      final m = c.marks[i];
+  void addCuts(List<Mark> marks, int first) {
+    for (var i = first; i < marks.length; i++) {
+      final m = marks[i];
       if (m.start >= to) break;
       if (m.end <= from) continue;
       cuts..add(math.max(m.start, from))..add(math.min(m.end, to));
     }
   }
+  if (hasMark) addCuts(c.marks, firstMark);
+  if (hasInk) addCuts(c.ink, firstInk);
   if (hasUser) {
     for (var i = firstUser; i < userHighlights.length; i++) {
       final h = userHighlights[i];
@@ -283,6 +368,7 @@ InlineSpan buildSpan(
   final darkSurface = (base.color?.computeLuminance() ?? 0) > 0.45;
   final children = <InlineSpan>[];
   var j = firstMark;
+  var inkIndex = firstInk;
   var k = firstUser;
   for (var i = 0; i + 1 < pts.length; i++) {
     final a = pts[i], b = pts[i + 1];
@@ -290,24 +376,23 @@ InlineSpan buildSpan(
       j++;
     }
     final m = j < c.marks.length && c.marks[j].start <= a ? c.marks[j] : null;
+    while (inkIndex < c.ink.length && c.ink[inkIndex].end <= a) {
+      inkIndex++;
+    }
+    final ink = inkIndex < c.ink.length && c.ink[inkIndex].start <= a ? c.ink[inkIndex].rule : null;
     while (k < userHighlights.length && userHighlights[k].end <= a) {
       k++;
     }
     final uh = k < userHighlights.length && userHighlights[k].start <= a ? userHighlights[k] : null;
     final reading = hasReading && a >= hl.$1 && b <= hl.$2;
     TextStyle? style;
-    if (m != null) {
-      final rawColor = Color(m.rule.color);
-      final fg = readableHighlightColor(rawColor, darkSurface: darkSurface);
-      style = m.rule.kind == RuleKind.color
-          ? TextStyle(color: fg)
-          : TextStyle(
-              color: fg,
-              backgroundColor: rawColor.withValues(alpha: darkSurface ? 0.18 : 0.11),
-              decoration: noted.contains(m.rule.id) ? TextDecoration.underline : null,
-              decorationStyle: TextDecorationStyle.dotted,
-              decorationColor: fg,
-            );
+    if (m != null || ink != null) {
+      style = readerMarkStyle(
+        darkSurface: darkSurface,
+        ink: ink != null ? Color(ink.color) : m?.rule.kind == RuleKind.color ? Color(m!.rule.color) : null,
+        highlight: m?.rule.kind == RuleKind.highlight ? Color(m!.rule.color) : null,
+        noted: m != null && noted.contains(m.rule.id),
+      );
     }
     if (uh != null) {
       final uc = Color(uh.colorValue);

@@ -581,7 +581,7 @@ class _ScrollBodyState extends State<ScrollBody> {
                       itemBuilder: (context, idx) {
                         final (start, end) = _blocks[idx];
                         final gap = spacing > 0 && idx + 1 < _blocks.length ? spacing : 0.0;
-                        return _ScrollTextBlock(
+                        final block = _ScrollTextBlock(
                           index: idx,
                           start: start,
                           end: end,
@@ -596,6 +596,7 @@ class _ScrollBodyState extends State<ScrollBody> {
                           onMount: _onBlockMount,
                           onUnmount: _onBlockUnmount,
                         );
+                        return _trackSelection(widget.nav, start, block);
                       },
                     ),
                   ),

@@ -538,7 +538,7 @@ class _PagedBodyState extends State<PagedBody> {
             : spanBuilder(start, end);
         final text = !live || !identical(c, _c)
             ? material.Text.rich(span, textAlign: widget.textAlign, textScaler: TextScaler.noScaling, strutStyle: strut)
-            : _PageText(page: i, start: start, span: span, strut: strut, textAlign: widget.textAlign, registry: _mountedText);
+            : _trackSelection(widget.nav, start, _PageText(page: i, start: start, span: span, strut: strut, textAlign: widget.textAlign, registry: _mountedText));
         return _RuledText(style: widget.ruleStyle, color: widget.color.withValues(alpha: widget.color.a * widget.ruleOpacity), child: text);
       }
       if (widget.paragraphSpacing <= 0) return textAt(f.starts[i], end);
@@ -760,7 +760,7 @@ class _PagedBodyState extends State<PagedBody> {
               widget.headingAccent?.$1,
               _prev?.starts.length,
               _next?.starts.length,
-              _c.marks.length,
+              (_c.marks, _c.ink, _prev?.chapter.marks, _prev?.chapter.ink, _next?.chapter.marks, _next?.chapter.ink),
               Object.hashAll(widget.userHighlights.map((h) => Object.hash(h.id, h.at, h.color))),
             ),
             cacheInvalidator: widget.status,

@@ -22,7 +22,7 @@ import 'package:ark_novel/next/cache.dart';
 import 'package:ark_novel/next/characters.dart';
 import 'package:ark_novel/next/progress.dart';
 import 'package:ark_novel/next/volumes.dart';
-import 'package:ark_novel/next/rules.dart' show Mark, ReplaceRules;
+import 'package:ark_novel/next/rules.dart' show Mark, ReplaceRule, ReplaceRules, RuleKind;
 import 'package:ark_novel/next/hant.dart';
 import 'package:ark_novel/next/image_cache.dart';
 import 'package:ark_novel/next/pages/novel_page.dart';
@@ -373,6 +373,28 @@ void main() {
     await t.pumpAndSettle();
     expect(saves, [(cid: 'body', imageIndex: 1, offset: text.length + 2)]);
     expect(find.text('打开'), findsOneWidget);
+  });
+
+  test('无痕阅读更新标记时复用已打开的正文，不再联网，不落盘', () async {
+    await Hive.box('session').put('incognito', true);
+    final client = _ChapterClient();
+    final c = ProviderContainer(retry: (_, _) => null, overrides: [
+      wenku8ClientProvider.overrideWithValue(client),
+      wenku8UrlsProvider.overrideWithValue(Wenku8Urls('https://example.test', CharsetType.gbk)),
+    ]);
+    addTearDown(c.dispose);
+    final provider = chapterProvider(('current-ink', '1'));
+    final sub = c.listen(provider, (_, _) {});
+    addTearDown(sub.close);
+    final original = await c.read(provider.future);
+    client.denied = true;
+    await ReplaceRules.save([const ReplaceRule(pattern: '这是', replacement: '', kind: RuleKind.color, aid: 'current-ink')]);
+    await c.pump();
+    final updated = await c.read(provider.future);
+    expect(updated.text, original.text);
+    expect(updated.ink, isNotEmpty);
+    expect(client.requests, ['1']);
+    expect(ChapterCache.count('current-ink'), 0);
   });
 
   for (final cachedFirst in [true, false]) {
