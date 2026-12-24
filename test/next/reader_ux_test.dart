@@ -1014,6 +1014,50 @@ void main() {
       await closeChapters(t, aid);
       await openSelectionReader(t, aid, text: line, dual: true);
       checkCleared();
+      await select();
+      expect(find.text('全局变色 · 八奈见'), findsOneWidget);
+      await t.tap(find.byKey(const ValueKey('reader_global_color')));
+      await t.pumpAndSettle();
+      expect(find.text('停用全局变色？'), findsOneWidget);
+      await t.tap(find.text('取消'));
+      await t.pumpAndSettle();
+      checkCleared();
+      await closeChapters(t, aid);
+    }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
+
+    testWidgets('Mac 本书已取消后仍可切换全局变色，先确认所有匹配词，保留各书例外和高亮', (t) async {
+      const aid = 'global-toggle';
+      const global = ReplaceRule(pattern: 'Anna|Anne', replacement: '', kind: RuleKind.color, id: 'global');
+      const local = ReplaceRule(pattern: 'Anna', replacement: '', kind: RuleKind.color, aid: aid, id: 'local', enabled: false);
+      const note = ReplaceRule(pattern: 'Anna', replacement: '', kind: RuleKind.highlight, id: 'note');
+      await t.runAsync(() => ReplaceRules.save([local, note, global]));
+      await openSelectionReader(t, aid);
+      Future<void> open() async {
+        await selectLastWord(t);
+        await t.tap(find.byKey(const ValueKey('reader_global_color')));
+        await t.pumpAndSettle();
+        expect(find.textContaining('所有书籍'), findsOneWidget);
+        expect(find.textContaining(global.pattern), findsOneWidget);
+      }
+      Future<void> confirm(String action) async {
+        final revision = ReplaceRules.changes.value;
+        await t.tap(find.widgetWithText(FilledButton, action));
+        await pumpIoUntil(t, () => ReplaceRules.changes.value != revision);
+        await t.pumpAndSettle();
+        expect(paged(t).chapter.ink, isEmpty);
+        expect(paged(t).chapter.marks, hasLength(2));
+        expect(ReplaceRules.all().first.enabled, isFalse);
+      }
+      await open();
+      await t.tap(find.text('取消'));
+      await t.pumpAndSettle();
+      expect(ReplaceRules.all().last.enabled, isTrue);
+      await open();
+      await confirm('停用');
+      expect(Chapter.marked('Anna Anne', const [], 'other').ink, isEmpty);
+      await open();
+      await confirm('启用');
+      expect(Chapter.marked('Anna Anne', const [], 'other').ink, hasLength(2));
       await closeChapters(t, aid);
     }, variant: TargetPlatformVariant.only(TargetPlatform.macOS));
 

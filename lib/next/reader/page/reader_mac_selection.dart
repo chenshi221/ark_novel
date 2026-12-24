@@ -44,6 +44,56 @@ extension _MacSelection on _ReaderPageState {
     }
   }
 
+  Future<void> _toggleGlobalColor(ReplaceRule rule, ReaderPalette palette) async {
+    final action = rule.enabled ? '停用' : '启用';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => Theme(
+        data: readerThemeData(Theme.of(context), palette, null),
+        child: AlertDialog(
+          constraints: const BoxConstraints(maxWidth: 370),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 0),
+          contentPadding: const EdgeInsets.fromLTRB(20, 12, 20, 8),
+          actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+          title: Text('$action全局变色？', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: palette.fg)),
+          content: SingleChildScrollView(child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Text('此操作影响所有书籍中匹配这条规则的文字。'),
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+                decoration: BoxDecoration(color: palette.bg, borderRadius: BorderRadius.circular(8)),
+                child: Row(children: [
+                  Icon(Icons.circle, size: 12, color: Color(rule.color)),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text(rule.pattern, style: TextStyle(color: palette.fg, fontWeight: FontWeight.w600))),
+                ]),
+              ),
+              const SizedBox(height: 10),
+              Text('各书单独设置的字色、取消记录和高亮都会保留。', style: TextStyle(fontSize: 13, color: palette.fg.withValues(alpha: 0.75))),
+            ],
+          )),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
+            FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(action)),
+          ],
+        ),
+      ),
+    );
+    if (!mounted || confirmed != true) return;
+    // 确认期间可能发生同步。只更新确认过的那条规则，绝不覆盖新的匹配范围。
+    final rules = ReplaceRules.all();
+    final i = rules.indexWhere((r) => r.id == rule.id && r.kind == RuleKind.color && r.aid.isEmpty && r.pattern == rule.pattern);
+    if (i < 0) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('规则已变更，请重新选择文字')));
+    } else if (rules[i].enabled == rule.enabled) {
+      await ReplaceRules.save(rules..[i] = rules[i].copyWith(enabled: !rule.enabled));
+    }
+  }
+
   Widget _macSelectionMenu(SelectableRegionState region, ReaderPalette palette, TextStyle style) {
     final raw = _selected ?? '';
     final chapter = ref.read(chapterProvider((widget.aid, _cid))).value;
@@ -70,6 +120,7 @@ extension _MacSelection on _ReaderPageState {
     final global = inkMark != null && inkMark.rule.aid.isEmpty
         ? inkMark
         : range == null ? null : ReplaceRules.globalColorAt(body, range.$1, range.$2, hant == null ? rules : ReplaceRules.traditionalView(hant));
+    final original = global == null ? null : rules.where((r) => r.id == global.rule.id && r.kind == RuleKind.color && r.aid.isEmpty).firstOrNull;
     // 本书已取消后仍沿用原来的人名，避免再次点颜色时只把中间一个字染色。
     final target = inkMark ?? (global?.rule.enabled == true ? global : null);
     final inkWord = target == null ? selected : body.substring(target.start, target.end);
@@ -105,6 +156,12 @@ extension _MacSelection on _ReaderPageState {
           child: _MacSelectionPanel(
             palette: palette, style: style, selected: selected, inkWord: inkWord,
             ink: visibleInk, highlight: visibleHighlight,
+            global: original,
+            globalWord: global == null ? '' : body.substring(global.start, global.end),
+            onGlobal: () {
+              close();
+              if (original != null) _toggleGlobalColor(original, palette);
+            },
             canClearHighlight: highlight?.enabled == true,
             noted: visibleHighlight != null && RuleNotes.get(widget.aid, visibleHighlight.id).isNotEmpty,
             onPick: (kind, color) {
@@ -242,6 +299,7 @@ class _MarkPreview extends StatelessWidget {
 class _MacSelectionPanel extends StatefulWidget {
   const _MacSelectionPanel({
     required this.palette, required this.style, required this.selected, this.ink, this.highlight, required this.noted,
+    required this.global, required this.globalWord, required this.onGlobal,
     required this.inkWord, required this.canClearHighlight,
     required this.onPick, required this.onCustom, required this.onCopy, required this.hasExcerpt,
     required this.onExcerpt, required this.onBookmark, required this.onReplace,
@@ -252,6 +310,9 @@ class _MacSelectionPanel extends StatefulWidget {
   final String selected;
   final String inkWord;
   final ReplaceRule? ink, highlight;
+  final ReplaceRule? global;
+  final String globalWord;
+  final VoidCallback onGlobal;
   final bool canClearHighlight;
   final bool noted;
   final void Function(RuleKind, Color?) onPick;
@@ -367,6 +428,28 @@ class _MacSelectionPanelState extends State<_MacSelectionPanel> {
             const SizedBox(height: 6),
             _row(RuleKind.color),
             _row(RuleKind.highlight),
+            if (widget.global case final rule?) ...[
+              Divider(height: 9, indent: 7, endIndent: 7, color: _fg.withValues(alpha: 0.12)),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 9),
+                child: Row(children: [
+                  Icon(Icons.public_rounded, size: 16, color: _fg.withValues(alpha: 0.72)),
+                  const SizedBox(width: 8),
+                  Expanded(child: Text('全局变色 · ${widget.globalWord}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 13, color: _fg))),
+                  Tooltip(
+                    message: hz(context, rule.enabled ? '停用全局变色' : '启用全局变色'),
+                    child: Transform.scale(
+                      scale: 0.76, alignment: Alignment.centerRight,
+                      child: Switch.adaptive(
+                        key: const ValueKey('reader_global_color'), value: rule.enabled,
+                        activeTrackColor: Theme.of(context).colorScheme.primary,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap, onChanged: (_) => widget.onGlobal(),
+                      ),
+                    ),
+                  ),
+                ]),
+              ),
+            ],
             Divider(height: 13, indent: 7, endIndent: 7, color: _fg.withValues(alpha: 0.12)),
             Row(children: [
               _action(Icons.format_underlined_rounded, widget.hasExcerpt ? '编辑摘录' : '划线摘录', widget.onExcerpt),

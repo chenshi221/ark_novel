@@ -71,7 +71,7 @@ class _RulesPageState extends ConsumerState<RulesPage> {
     final scheme = Theme.of(context).colorScheme;
     final replace = r.kind == RuleKind.replace;
     final bookTitle = r.aid.isEmpty ? '' : LibraryStore.shown(r.aid, ReadingStats.info(r.aid).title);
-    final scope = r.aid.isNotEmpty ? (bookTitle.isNotEmpty && !bookTitle.startsWith('#') ? ' · 仅《$bookTitle》' : ' · 仅本书') : '';
+    final scope = r.aid.isNotEmpty ? (bookTitle.isNotEmpty && !bookTitle.startsWith('#') ? ' · 仅《$bookTitle》' : ' · 仅本书') : ' · 全局';
     return Dismissible(
       key: ValueKey('${r.id}_$i'),
       direction: DismissDirection.endToStart,
