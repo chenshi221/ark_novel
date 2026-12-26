@@ -118,7 +118,10 @@ class P {
   static const discoverTagSort = 'discover.tagSort'; // String 上次的分类排序
   static const hideShelved = 'discover.hideShelved'; // bool 排行、分类里不显示已在书架上的书
 
-  // 自动更新
+  // 应用版本检查属于本机，不进入书架的 upd.* 同步组。
+  static const appUpdateAuto = 'appUpdate.auto';
+
+  // 章节自动更新
   static const updInterval = 'upd.interval'; // int 小时，0 不自动
   static const updWifi = 'upd.wifi'; // bool 只在 Wi-Fi 下自动更新
   static const updCharging = 'upd.charging'; // bool 只在充电时自动更新

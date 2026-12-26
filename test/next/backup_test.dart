@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:archive/archive_io.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive_ce/hive.dart';
+import 'package:ark_novel/next/app_prefs.dart';
 import 'package:ark_novel/next/backup.dart';
 import 'package:ark_novel/next/rules.dart';
 import 'package:ark_novel/next/sync.dart';
@@ -113,6 +114,42 @@ void main() {
     files.forEach((k, v) => z.addArchiveFile(ArchiveFile.string(k, v)));
     await z.close();
   }
+
+  const autoKey = 'p.${P.appUpdateAuto}';
+  for (final incoming in [null, true, 'invalid']) {
+    test('应用更新开关不进备份，旧 ZIP 中的值为 $incoming 时保留本机关闭状态', () async {
+      final box = await Hive.openBox('session');
+      await AppPrefs.write(P.appUpdateAuto, false);
+      expect(Backup.makeData()['box'], isNot(contains(autoKey)));
+      await box.close();
+      final saved = {'palette': 2, autoKey: ?incoming};
+      await writeZip({'data.json': jsonEncode({'backup': 3, 'box': saved})});
+      await Backup.unpack(zip, support);
+      await Backup.apply(support);
+      final restored = await Hive.openBox('session');
+      expect(restored.get('palette'), 2);
+      expect(AppPrefs.read(P.appUpdateAuto, true), isFalse);
+    });
+  }
+
+  test('旧版本已发布 ready 后重试恢复，也要重新读取本机应用更新开关', () async {
+    final box = await Hive.openBox('session');
+    await AppPrefs.write(P.appUpdateAuto, true);
+    await box.close();
+    final obstruction = await File(p.join(support, 'avatar')).writeAsString('模拟切换失败');
+    await writeZip({'data.json': '{"backup":3,"box":{"palette":2}}'});
+    await Backup.unpack(zip, support);
+    await expectLater(Backup.apply(support), throwsA(isA<FileSystemException>()));
+    expect(await File(p.join(support, 'restore_pending', 'ready')).exists(), isTrue);
+    await obstruction.delete();
+    final live = await Hive.openBox('session');
+    await AppPrefs.write(P.appUpdateAuto, false);
+    await live.close();
+    await Backup.apply(support);
+    final restored = await Hive.openBox('session');
+    expect(restored.get('palette'), 2);
+    expect(AppPrefs.read(P.appUpdateAuto, true), isFalse);
+  });
 
   test('快照引用的头像被清理或替换时导出失败，不得用其他文件顶替，也不留残缺 ZIP', () async {
     final box = await Hive.openBox('session');

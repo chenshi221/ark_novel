@@ -9,6 +9,7 @@ import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
+import 'app_prefs.dart';
 import 'avatar.dart';
 import 'bookmarks.dart';
 import 'chapter_list.dart';
@@ -34,7 +35,8 @@ class Backup {
   static const _pending = 'restore_pending';
   static const _dirs = ['avatar', 'font', 'reader_bg', 'char_avatar'];
   static const _fileKeys = [('avatar', 'avatar'), ('font:path', 'font'), ('reader_bg:path', 'reader_bg')];
-  static const _securityKeys = {'p.sec.lock', 'p.sec.lockAfter', 'p.sec.secure'};
+  // 旧版本已经发布 ready 时，暂存库也可能带着备份里的这些偏好。
+  static const _localPrefs = {'p.sec.lock', 'p.sec.lockAfter', 'p.sec.secure', 'p.${P.appUpdateAuto}'};
 
   /// 登录信息、代理、WebDAV 账号和这台设备的同步身份留在本机：不进备份，恢复时也不动。
   /// `sync:device` 跟着备份走的话，恢复到另一台设备后两台用同一个 ID，同步时互相覆盖、也不再合并对方。
@@ -50,7 +52,7 @@ class Backup {
     'sync:viaProxy',
     'keepSeconds',
     'orientation',
-    ..._securityKeys,
+    ..._localPrefs,
     'sync:url',
     'sync:user',
     'sync:pass',
@@ -244,7 +246,7 @@ class Backup {
     final Map<dynamic, dynamic> local;
     try {
       local = {
-        for (final k in prepared ? _securityKeys : live.keys)
+        for (final k in prepared ? _localPrefs : live.keys)
           if ((k is! String || _isLocal(k)) && live.containsKey(k)) k: live.get(k),
       };
     } finally {
@@ -272,8 +274,8 @@ class Backup {
     if (await staged.exists()) {
       final dirs = _attachmentDirs(await ready.readAsString());
       try {
-        // 上一版本可能在发布 ready 后退出。重试也要按当前规则复核，并沿用正式库的安全设置。
-        if (prepared) attachments = await _checkDatabase(stage, supportDir, security: local);
+        // 上一版本可能在发布 ready 后退出。重试也要按当前规则复核，并沿用正式库的本机偏好。
+        if (prepared) attachments = await _checkDatabase(stage, supportDir, localPrefs: local);
         // ready 已指向转码文件，重试不再依赖原件。只清理暂存目录里被转码替换的那一份。
         await attachments.originalAvatar?.delete();
         await Directory(p.join(pending.path, 'previous')).create(recursive: true);
@@ -346,12 +348,12 @@ class Backup {
     }
   }
 
-  static Future<({List<String> paths, File? originalAvatar})> _checkDatabase(Directory stage, String supportDir, {Map<dynamic, dynamic>? security}) async {
+  static Future<({List<String> paths, File? originalAvatar})> _checkDatabase(Directory stage, String supportDir, {Map<dynamic, dynamic>? localPrefs}) async {
     final checked = await Hive.openBox('session', path: stage.path, crashRecovery: false);
     try {
-      if (security != null) {
-        await checked.deleteAll(_securityKeys.where((key) => !security.containsKey(key)));
-        await checked.putAll(security);
+      if (localPrefs != null) {
+        await checked.deleteAll(_localPrefs.where((key) => !localPrefs.containsKey(key)));
+        await checked.putAll(localPrefs);
       }
       for (final key in checked.keys.whereType<String>()) {
         if (key.startsWith('noteMeta:')) {
