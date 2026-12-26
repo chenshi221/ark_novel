@@ -90,34 +90,71 @@ class Text extends StatelessWidget {
 /// 把一段 TextSpan 里的文字都转成繁体；WidgetSpan 原样保留（里面的 Text 自己会转）。
 InlineSpan hantSpan(InlineSpan span, Hant h) {
   if (span is! TextSpan) return span;
-  final text = span.text == null ? null : h.convert(span.text!);
-  final label = span.semanticsLabel == null ? null : h.convert(span.semanticsLabel!);
-  List<InlineSpan>? children;
-  var childChanged = false;
-  if (span.children != null) {
-    children = [
-      for (final c in span.children!)
-        () {
-          final next = hantSpan(c, h);
-          if (!identical(next, c)) childChanged = true;
-          return next;
-        }(),
-    ];
+  // 按出现次序记录片段，同一个 const TextSpan 在不同位置可能有不同释义。
+  final pieces = <String>[];
+  var first = 0;
+  void flush() {
+    if (first == pieces.length) return;
+    if (first + 1 == pieces.length) {
+      pieces[first] = h.convert(pieces[first]);
+      first++;
+      return;
+    }
+    final raw = pieces.getRange(first, pieces.length).join();
+    final converted = h.convert(raw);
+    var offset = 0;
+    if (converted != raw) {
+      for (var i = first; i < pieces.length; i++) {
+        final end = offset + pieces[i].length;
+        // 词典只收 UTF-16 等长映射。若将来放宽约束，则逐片转换以免切错样式。
+        pieces[i] = converted.length == raw.length ? converted.substring(offset, end) : h.convert(pieces[i]);
+        offset = end;
+      }
+    }
+    first = pieces.length;
   }
-  if (text == span.text && label == span.semanticsLabel && !childChanged) return span;
-  return TextSpan(
-    text: text,
-    children: children,
-    style: span.style,
-    recognizer: span.recognizer,
-    mouseCursor: span.mouseCursor,
-    onEnter: span.onEnter,
-    onExit: span.onExit,
-    semanticsLabel: label,
-    semanticsIdentifier: span.semanticsIdentifier,
-    locale: span.locale,
-    spellOut: span.spellOut,
-  );
+
+  void collect(InlineSpan node) {
+    if (node is! TextSpan) return flush();
+    if (node.text != null) pieces.add(node.text!);
+    node.children?.forEach(collect);
+  }
+
+  collect(span);
+  flush();
+  var index = 0;
+  InlineSpan rebuild(InlineSpan node) {
+    if (node is! TextSpan) return node;
+    final text = node.text == null ? null : pieces[index++];
+    final label = node.semanticsLabel == null ? null : h.convert(node.semanticsLabel!);
+    final children = node.children;
+    List<InlineSpan>? changed;
+    if (children != null) {
+      for (var i = 0; i < children.length; i++) {
+        final next = rebuild(children[i]);
+        if (!identical(next, children[i])) {
+          changed ??= children.toList();
+          changed[i] = next;
+        }
+      }
+    }
+    if (text == node.text && label == node.semanticsLabel && changed == null) return node;
+    return TextSpan(
+      text: text,
+      children: changed ?? children,
+      style: node.style,
+      recognizer: node.recognizer,
+      mouseCursor: node.mouseCursor,
+      onEnter: node.onEnter,
+      onExit: node.onExit,
+      semanticsLabel: label,
+      semanticsIdentifier: node.semanticsIdentifier,
+      locale: node.locale,
+      spellOut: node.spellOut,
+    );
+  }
+
+  return rebuild(span);
 }
 
 /// 只收字符串的地方（底栏标签、tooltip、选中文字菜单）用这个转。

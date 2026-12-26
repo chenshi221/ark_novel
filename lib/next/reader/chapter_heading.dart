@@ -61,22 +61,24 @@ class _Heading {
   TextStyle get numberStyle => body.copyWith(fontSize: em * (id == 5 ? 1.95 : .8), height: 1.25, fontWeight: id == 5 ? FontWeight.w300 : FontWeight.w600);
 
   double _measure(String text, TextStyle style, double maxWidth) {
+    if (!maxWidth.isFinite || maxWidth <= 0) return 0;
     final painter = TextPainter(text: TextSpan(text: text, style: style), textDirection: TextDirection.ltr)..layout(maxWidth: maxWidth);
     final result = painter.height;
     painter.dispose();
     return result;
   }
 
-  double get height => top + inset.vertical + _measure(parts.$2, nameStyle, innerWidth) + gap + bottom +
+  double get height => innerWidth <= 0 ? 0 : top + inset.vertical + _measure(parts.$2, nameStyle, innerWidth) + gap + bottom +
       (numbered ? _measure(number, numberStyle, numberWidth) + (id == 4 ? badgeY * 2 : 0) : 0);
 }
 
 double headingHeight(String title, TextStyle body, double width, {TitleOptions options = defaultTitleOptions}) =>
-    title.trim().isEmpty ? 0 : _Heading(title, body, width, options).height;
+    !width.isFinite || width <= 0 || title.trim().isEmpty ? 0 : _Heading(title, body, width, options).height;
 
 Widget chapterHeading(String title, TextStyle body, double width, {double? height, (Color, Widget Function(double))? accent, TitleOptions options = defaultTitleOptions}) {
-  if (title.trim().isEmpty) return const SizedBox.shrink();
+  if (!width.isFinite || width <= 0 || (height != null && (!height.isFinite || height <= 0)) || title.trim().isEmpty) return const SizedBox.shrink();
   final h = _Heading(title, body, width, options);
+  if (h.innerWidth <= 0) return const SizedBox.shrink();
   final ink = accent?.$1 ?? body.color ?? Colors.black;
   final align = h.centered ? Alignment.center : Alignment.centerLeft;
   Widget label(String text, TextStyle style) => RichText(
@@ -103,16 +105,18 @@ Widget chapterHeading(String title, TextStyle body, double width, {double? heigh
   final name = h.id == 0
       ? Text(title, style: h.nameStyle.copyWith(color: accent?.$1), textAlign: h.centered ? TextAlign.center : TextAlign.left, textScaler: TextScaler.noScaling)
       : label(h.parts.$2, h.nameStyle);
+  Widget fit(Widget content, double reserved) => SizedBox(
+    width: width, height: reserved, child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment(align.x, -1), child: content),
+  );
   if (options == defaultTitleOptions) {
-    return SizedBox(
+    return fit(SizedBox(
       width: width,
-      height: height ?? h.height,
       child: Align(alignment: Alignment.topLeft, child: accent == null ? name : Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [name, SizedBox(height: h.em * .35), accent.$2(math.min(width * .45, 160))],
       )),
-    );
+    ), height ?? h.height);
   }
   Widget? themeRule;
   if (h.id == 0 && accent != null && h.bottom > 0) {
@@ -143,9 +147,7 @@ Widget chapterHeading(String title, TextStyle body, double width, {double? heigh
       SizedBox(height: h.bottom, child: themeRule),
     ]),
   ));
-  // 新预置超出分页可用高度时等比缩小。默认样式即使微调过间距，也保持原字号。
-  if (height == null || h.id == 0) return content;
-  return SizedBox(width: width, height: height, child: FittedBox(fit: BoxFit.scaleDown, alignment: Alignment(align.x, -1), child: content));
+  return height == null ? content : fit(content, height);
 }
 
 class _HeadingLines extends CustomPainter {

@@ -36,6 +36,7 @@ class PagedBody extends StatefulWidget {
     this.userHighlights = const [],
     this.onHighlightTap,
     this.follow,
+    this.canFollow,
     this.nav,
     required this.hasSelection,
     this.status,
@@ -60,6 +61,7 @@ class PagedBody extends StatefulWidget {
     this.imageTint,
     this.chromeConfig,
     this.onUserInteract,
+    this.onUserNavigationEnd,
   });
 
   final int frameStyle;
@@ -81,6 +83,9 @@ class PagedBody extends StatefulWidget {
   final Color? imageTint;
   final ReaderChromeConfig? chromeConfig;
   final VoidCallback? onUserInteract;
+
+  /// 未翻到新页时也要结束手动导航，此时不能用上报原偏移代替，否则会触发朗读跳句。
+  final VoidCallback? onUserNavigationEnd;
 
   /// 相邻章节已经加载好时传进来：翻到头时接着翻过去，不用另外的换章动画，双页时还用来补空着的半边
   final ChapterPeek? prevChapter;
@@ -148,6 +153,7 @@ class PagedBody extends StatefulWidget {
 
   /// 朗读正在读的位置（字符偏移）：不在当前屏幕内时自动翻页 / 滚动过去
   final int? follow;
+  final bool Function()? canFollow;
   final ReaderNav? nav;
   final bool Function() hasSelection;
 
@@ -168,7 +174,10 @@ class _PagedBodyState extends State<PagedBody> {
   int get debugMountedTextKeys => _mountedText.length;
   PageController? _controller;
   List<int> _starts = const [0];
-  Object? _sig;
+  Object? _layoutSig;
+  (int, int, int, int)? _mapping;
+  Object _pageKey = Object();
+  final _spacing = <(List<int>, int, int, int), _PageSpacing>{};
   int _page = 0;
   int _settledPage = 0;
   int? _slideTarget;
@@ -188,9 +197,11 @@ class _PagedBodyState extends State<PagedBody> {
   bool _peekScheduled = false;
   bool _scrolling = false;
   bool _restoringPage = false;
+  bool _curlDragging = false;
+  bool _curlAnimating = false;
 
   void _followOffset(int f) {
-    if (!mounted || _total == 0) return;
+    if (!mounted || _total == 0 || widget.canFollow?.call() == false || (!widget.curl && _controller?.hasClients != true)) return;
     final p = _pageOf(f);
     if (p == _page) return;
     if (widget.curl) {
@@ -225,8 +236,14 @@ class _PagedBodyState extends State<PagedBody> {
     if (old.nav != widget.nav) {
       old.nav?.unbind(this);
       _bindNav();
+      _publish();
     }
     _meCache = null; // spanOf、volumeProgress 是阅读页每次 build 新建的闭包
+    if (widget.curl != old.curl) {
+      _dropController();
+      _page = _settledPage;
+      _publish();
+    }
     if (widget.highlight != old.highlight) {
       old.highlight?.removeListener(_onHighlight);
       widget.highlight?.addListener(_onHighlight);
@@ -286,9 +303,15 @@ class _PagedBodyState extends State<PagedBody> {
     }
   }
 
-  void _reachEnd() => _next != null ? _land(1) : widget.onNext?.call();
+  void _reachEnd() {
+    widget.onUserNavigationEnd?.call();
+    _next != null ? _land(1) : widget.onNext?.call();
+  }
 
-  void _reachStart() => _prev != null ? _land(-1) : widget.onPrev?.call();
+  void _reachStart() {
+    widget.onUserNavigationEnd?.call();
+    _prev != null ? _land(-1) : widget.onPrev?.call();
+  }
 
   // 相邻章节的标题高度和分页：同一个版面（排版变了就清空）里按章节对象、标题记住，菜单开关、拖滑块这类重建不再重新排标题
   final _peekLayout = <(Chapter, String), (double, List<int>)>{};
@@ -380,6 +403,9 @@ class _PagedBodyState extends State<PagedBody> {
     final p = unit.clamp(0, math.max(_units - 1, 0)).toInt();
     if (widget.curl) {
       _curl.goTo(p);
+      if (p == _settledPage) _checkCurlEnd();
+    } else if (_controller?.hasClients != true || (p == _settledPage && !_scrolling)) {
+      widget.onUserNavigationEnd?.call();
     } else {
       _controller?.jumpToPage(p + _base);
     }
@@ -405,7 +431,7 @@ class _PagedBodyState extends State<PagedBody> {
   void _settlePage(int page) {
     if (page < 0) return _land(-1);
     if (page >= _units) return _land(1);
-    if (page == _settledPage) return;
+    if (page == _settledPage) return widget.onUserNavigationEnd?.call();
     _settledPage = page;
     _cur = _offsetOf(page);
     _anchor = _cur;
@@ -535,7 +561,7 @@ class _PagedBodyState extends State<PagedBody> {
         final continues = widget.textAlign == TextAlign.justify && end > start && end < c.text.length &&
             c.text.codeUnitAt(end - 1) != 10 && c.text.codeUnitAt(end) != 10;
         final span = continues
-            ? _continuedPageSpan(c.text, start, end, i + 2 < f.starts.length ? f.starts[i + 2] : c.text.length, spanBuilder, _width, widget.style, strut)
+            ? _continuedPageSpan(f, start, end, i + 2 < f.starts.length ? f.starts[i + 2] : c.text.length, spanBuilder, strut)
             : spanBuilder(start, end);
         final text = !live || !identical(c, _c)
             ? material.Text.rich(span, textAlign: widget.textAlign, textScaler: TextScaler.noScaling, strutStyle: strut)
@@ -615,6 +641,15 @@ class _PagedBodyState extends State<PagedBody> {
     );
   }
 
+  // 分页表随章与版面变化。只缓存测量结果，显示时始终按最新的朗读和选字高亮构造 span。
+  InlineSpan _continuedPageSpan(FlowPages f, int start, int end, int nextEnd, SpanOf spanOf, StrutStyle strut) {
+    final key = (f.starts, start, end, nextEnd);
+    final spacing = _spacing.remove(key) ?? _measurePageSpacing(f.chapter.text, start, end, nextEnd, spanOf, _width, widget.style, strut);
+    if (_spacing.length >= 16) _spacing.remove(_spacing.keys.first);
+    _spacing[key] = spacing;
+    return _spacedSpan(start, end, spanOf, widget.style, spacing);
+  }
+
   bool _tap(Offset local, Size size, Offset global) {
     if (widget.menuOpen?.call() ?? false) {
       widget.onTapZone();
@@ -653,8 +688,13 @@ class _PagedBodyState extends State<PagedBody> {
   /// 换一个新的 PageController。旧的还挂在这一帧要卸载的 PageView 上，等这帧画完再释放。
   void _dropController() {
     final old = _controller;
+    if (_scrolling || _curlDragging || _curlAnimating) widget.onUserNavigationEnd?.call();
+    _curlDragging = _curlAnimating = false;
     _controller = null;
     _slideTarget = null;
+    _dragFrom = null;
+    _overscroll = 0;
+    _scrolling = false;
     if (old != null) WidgetsBinding.instance.addPostFrameCallback((_) => old.dispose());
   }
 
@@ -667,17 +707,35 @@ class _PagedBodyState extends State<PagedBody> {
       _controller?.jumpToPage(_settledPage + _base);
     } finally {
       _restoringPage = false;
+      widget.onUserNavigationEnd?.call();
     }
+  }
+
+  // PageCurl 只在真正翻过一页时通知索引变化。松手可能尚未开始动画，等这一帧确认已回到静止页。
+  void _checkCurlEnd() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.curl && !_curlDragging && !_curlAnimating) widget.onUserNavigationEnd?.call();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _releaseCurl(PointerEvent _) {
+    if (!_curlDragging) return;
+    _curlDragging = false;
+    if (!_curlAnimating) _checkCurlEnd();
   }
 
   void _step(int delta, {double anchor = 0.84}) {
     if (!mounted || (widget.nav != null && !identical(widget.nav?._owner, this))) return;
-    widget.curl ? (delta > 0 ? _curl.next(anchor: anchor) : _curl.prev(anchor: anchor)) : _slide(delta);
+    if (!widget.curl) return _slide(delta);
+    delta > 0 ? _curl.next(anchor: anchor) : _curl.prev(anchor: anchor);
+    // 第一帧前反向连按会直接抵消翻页，既没有动画也没有索引回调。
+    if (!_curlAnimating) _checkCurlEnd();
   }
 
   void _slide(int delta) {
     final controller = _controller;
-    if (controller == null || !controller.hasClients) return;
+    if (controller == null || !controller.hasClients) return widget.onUserNavigationEnd?.call();
     final pending = _slideTarget;
     final target = (pending ?? _page) + delta;
     if (pending != null && (target < (_canTurnPrev ? -1 : 0) || target >= _units + (_canTurnNext ? 1 : 0))) return;
@@ -700,20 +758,38 @@ class _PagedBodyState extends State<PagedBody> {
       builder: (context, box) {
         final cols = widget.dual && box.maxWidth >= 900 ? 2 : 1;
         final size = Size(box.maxWidth / cols - pad.horizontal, box.maxHeight - pad.vertical);
+        if (!size.isFinite || size.isEmpty) {
+          _layoutSize = Size.zero;
+          _dropController();
+          _page = _settledPage;
+          _publish();
+          return const SizedBox.shrink();
+        }
         _layoutSize = size;
         PagedBody.lastLayout = (size, cols);
         // 同样的版面（大小、排版样式、段间距、正文）不重复分页；开关菜单栏、拖滑块、换主题/暖色这类不改字形宽高的重建不会触发全文排版
         final layoutStyle = PaginateCache.normalizeStyle(widget.style);
-        final sig = Object.hash(size, cols, layoutStyle, widget.paragraphSpacing, widget.textAlign, widget.indent, widget.titleOptions, _c.text.length, _c.text.hashCode, widget.title, widget.volumeCover != null);
-        if (sig != _sig) {
-          final keep = _anchor;
-          _sig = sig;
-          _cols = cols;
+        final layout = (size, layoutStyle, widget.paragraphSpacing, widget.textAlign, widget.indent, widget.titleOptions, _c.text, widget.title);
+        final reflow = layout != _layoutSig;
+        if (reflow) {
+          _layoutSig = layout;
           _width = size.width;
           _head = _hasText ? PaginateCache.pageHeadingHeight(widget.title, widget.style, size, widget.titleOptions) : 0;
           _starts = _hasText ? _paged(_c, widget.title, size, _head) : const [0];
-          _meCache = null;
           _peekLayout.clear();
+          _spacing.clear();
+        }
+        // 前章或封面异步到达只改变页到屏的映射，同一份正文无需重新测量。
+        _cols = cols;
+        final mapping = (cols, _lead, cols == 2 && widget.volumeCover != null ? 1 : 0, _c.images.length);
+        if (reflow || mapping != _mapping) {
+          _mapping = mapping;
+          _pageKey = Object();
+          // 改规则时换句通知可能早于新正文到达，在新的分页上重新解释当前句的位置。
+          final active = widget.canFollow?.call() == false ? null : widget.highlight?.value;
+          if (active != null && reflow) _anchor = active.$1;
+          final keep = _anchor;
+          _meCache = null;
           _dropController();
           _page = _settledPage = _pageOf(keep);
           _cur = _offsetOf(_page);
@@ -745,8 +821,8 @@ class _PagedBodyState extends State<PagedBody> {
         }
         final Widget pages;
         if (widget.curl) {
-          pages = PageCurl(
-            key: ValueKey(sig),
+          final curl = PageCurl(
+            key: ValueKey(_pageKey),
             controller: _curl,
             cover: widget.cover,
             dual: cols == 2,
@@ -756,7 +832,7 @@ class _PagedBodyState extends State<PagedBody> {
             background: widget.background,
             pageBackground: widget.pageBackground,
             cacheKey: Object.hash(
-              sig,
+              _pageKey,
               widget.background,
               widget.backgroundKey,
               widget.imageColorFilter,
@@ -772,7 +848,11 @@ class _PagedBodyState extends State<PagedBody> {
               Object.hashAll(widget.userHighlights.map((h) => Object.hash(h.id, h.at, h.color))),
             ),
             cacheInvalidator: widget.status,
-            pageBuilder: (context, i, live) => _pageContent(context, i, live, pad),
+            pageBuilder: (context, i, live) {
+              if (live && _curlAnimating) _checkCurlEnd();
+              _curlAnimating = !live;
+              return _pageContent(context, i, live, pad);
+            },
             onIndexChanged: (page) {
               if (page >= 0 && page < _units) _showPage(page);
               _settlePage(page);
@@ -780,15 +860,19 @@ class _PagedBodyState extends State<PagedBody> {
             },
             onReachStart: _reachStart,
             onReachEnd: _reachEnd,
-            onUserDragStart: widget.onUserInteract,
+            onUserDragStart: () {
+              _curlDragging = true;
+              widget.onUserInteract?.call();
+            },
           );
+          pages = Listener(onPointerUp: _releaseCurl, onPointerCancel: _releaseCurl, onPointerPanZoomEnd: _releaseCurl, child: curl);
         } else {
           final base = _canTurnPrev ? 1 : 0;
           if (base != _base) {
             _base = base;
             _dropController();
           }
-          _controller ??= PageController(initialPage: _page + _base);
+          _controller ??= PageController(initialPage: _page + _base, keepPage: false);
           final pageView = NotificationListener<ScrollNotification>(
             onNotification: (n) {
               if (n is ScrollStartNotification) {
@@ -821,7 +905,7 @@ class _PagedBodyState extends State<PagedBody> {
               return false;
             },
             child: PageView.builder(
-              key: ValueKey((sig, _base)),
+              key: ValueKey((_pageKey, _base)),
               controller: _controller,
               // 拖一小段就翻页（不用拖过半屏）；对齐到整页由 SwipePagePhysics 自己做，所以关掉 pageSnapping
               pageSnapping: false,
@@ -846,15 +930,34 @@ class _PagedBodyState extends State<PagedBody> {
   }
 }
 
+typedef _PageSpacing = ({List<(int, int, double)> runs, double scale});
+
+InlineSpan _spacedSpan(int start, int end, SpanOf spanOf, TextStyle style, _PageSpacing spacing) {
+  final (:runs, :scale) = spacing;
+  if (scale == 0) return spanOf(start, end);
+  var pos = 0;
+  final children = <InlineSpan>[];
+  for (final (a, b, extra) in runs) {
+    if (a > pos) children.add(spanOf(start + pos, start + a));
+    final run = spanOf(start + a, start + b) as TextSpan;
+    final base = run.style ?? style;
+    children.add(TextSpan(text: run.text, children: run.children,
+        style: base.copyWith(letterSpacing: (base.letterSpacing ?? 0) + extra * scale)));
+    pos = b;
+  }
+  if (start + pos < end) children.add(spanOf(start + pos, end));
+  return TextSpan(style: style, children: children);
+}
+
 /// Flutter 把每个 Text 的末行当成段末。仅在测量时带上下一页，以原生两端对齐的
 /// 字簇宽度恢复本页末行间距。显示树始终只包含 [start, end) 的原文和原高亮。
-InlineSpan _continuedPageSpan(String text, int start, int end, int nextEnd, SpanOf spanOf, double width, TextStyle style, StrutStyle strut) {
+_PageSpacing _measurePageSpacing(String text, int start, int end, int nextEnd, SpanOf spanOf, double width, TextStyle style, StrutStyle strut) {
   final page = spanOf(start, end);
   final painter = TextPainter(text: page, textDirection: TextDirection.ltr, textAlign: TextAlign.justify, strutStyle: strut)..layout(maxWidth: width);
   try {
     final lines = painter.computeLineMetrics();
     final line = lines.last;
-    if (width - line.width < 0.05) return page;
+    if (width - line.width < 0.05) return const (runs: [], scale: 0);
     final rowStart = painter.getLineBoundary(TextPosition(offset: end - start, affinity: TextAffinity.upstream)).start;
     final reference = TextPainter(
       text: spanOf(start, nextEnd), textDirection: TextDirection.ltr, textAlign: TextAlign.justify, strutStyle: strut,
@@ -885,44 +988,26 @@ InlineSpan _continuedPageSpan(String text, int start, int end, int nextEnd, Span
     // 连续西文等没有原生伸展点的行，在可见字簇上均分行尾余量。
     if (runs.isEmpty) {
       final visible = text.substring(start + rowStart, end).trimRight();
-      if (visible.isEmpty) return page;
+      if (visible.isEmpty) return const (runs: [], scale: 0);
       runs.add((rowStart, rowStart + visible.length, (width - line.width) / visible.characters.length));
-    }
-
-    InlineSpan spaced(double scale) {
-      var pos = 0;
-      final children = <InlineSpan>[];
-      for (final (a, b, extra) in runs) {
-        if (a > pos) children.add(spanOf(start + pos, start + a));
-        final run = spanOf(start + a, start + b) as TextSpan;
-        final base = run.style ?? style;
-        children.add(TextSpan(text: run.text, children: run.children,
-            style: base.copyWith(letterSpacing: (base.letterSpacing ?? 0) + extra * scale)));
-        pos = b;
-      }
-      if (start + pos < end) children.add(spanOf(start + pos, end));
-      return TextSpan(style: style, children: children);
     }
 
     // 不同字体的字距舍入略有差异，以引擎复测保住原行数与行首。
     var lo = 0.0, hi = 1.0;
-    var best = page;
     for (var i = 0; i < 12; i++) {
       final scale = i == 0 ? 1.0 : (lo + hi) / 2;
-      final candidate = spaced(scale);
-      painter.text = candidate;
+      painter.text = _spacedSpan(start, end, spanOf, style, (runs: runs, scale: scale));
       painter.layout(maxWidth: width);
       final measured = painter.computeLineMetrics();
       if (measured.length == lines.length && measured.last.width <= width + 0.001 &&
           painter.getLineBoundary(TextPosition(offset: end - start, affinity: TextAffinity.upstream)).start == rowStart) {
-        best = candidate;
         lo = scale;
         if (scale == 1 || width - measured.last.width < 0.05) break;
       } else {
         hi = scale;
       }
     }
-    return best;
+    return (runs: runs, scale: lo);
   } finally {
     painter.dispose();
   }

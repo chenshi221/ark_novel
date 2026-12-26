@@ -322,6 +322,7 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage> with SingleTicke
       onDoubleTap: _handleDoubleTap,
       child: InteractiveViewer(
         transformationController: _transform,
+        onInteractionStart: (_) => _zoomAnim.stop(),
         panEnabled: _zoomed,
         minScale: 1.0,
         maxScale: 5.0,
@@ -330,7 +331,8 @@ class _ZoomableImagePageState extends State<_ZoomableImagePage> with SingleTicke
             final source = splitCrop(widget.url);
             final ImageProvider provider;
             if (isWebPreview) {
-              final box = readerDecodeTarget(viewerBox, viewerBox, fit: BoxFit.contain);
+              final bucket = ReaderBudgetImage.bucket(viewerBox);
+              final box = readerDecodeTarget(bucket, bucket, fit: BoxFit.contain);
               provider = ResizeImage(NetworkImage(displayImageUrl(source.url)), width: box.width.toInt(), height: box.height.toInt(), policy: ResizeImagePolicy.fit);
             } else {
               final bytes = ref.watch(imageBytesProvider(widget.url)).value;

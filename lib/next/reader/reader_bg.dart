@@ -29,6 +29,16 @@ const kReaderBgDir = 'reader_bg';
 
 /// 自定义阅读背景图片管理器：将选中的本地图片复制到 `ApplicationSupport/reader_bg/` 目录，随完整备份打包恢复。
 class ReaderBgImageController extends Notifier<String?> {
+  // 选择器也在队列内，后点的清除不能被先打开、后返回的选择器覆盖。
+  static Future<void> _pending = Future.value();
+
+  Future<T> _enqueue<T>(Future<T> Function() action) {
+    final result = _pending.then((_) => action());
+    // 错误仍交给本次调用方，队列可继续执行下一次操作。
+    _pending = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   @override
   String? build() {
     final raw = Hive.box('session').get(kReaderBgPathKey) as String?;
@@ -36,7 +46,7 @@ class ReaderBgImageController extends Notifier<String?> {
   }
 
   /// 弹出系统图片选择器并适度压缩后写入 `ApplicationSupport/reader_bg/`；用户取消返回 false。
-  Future<bool> pick() async {
+  Future<bool> pick() => _enqueue(() async {
     final file = await FilePicker.pickFile(type: FileType.image);
     final src = file?.path;
     if (src == null || src.isEmpty) return false;
@@ -45,30 +55,41 @@ class ReaderBgImageController extends Notifier<String?> {
     final dir = Directory(p.join((await getApplicationSupportDirectory()).path, kReaderBgDir));
     await dir.create(recursive: true);
     final fmt = detectImageFormat(bytes, p.basename(src));
-    final dest = File(p.join(dir.path, 'bg_${DateTime.now().millisecondsSinceEpoch}${fmt.ext}'));
+    final box = Hive.box('session');
+    final old = box.get(kReaderBgPathKey) as String?;
+    var stamp = DateTime.now().microsecondsSinceEpoch;
+    File dest;
+    do {
+      dest = File(p.join(dir.path, 'bg_${stamp++}${fmt.ext}'));
+    } while (dest.path == old || await dest.exists());
     await writeFileAtomic(dest, bytes);
-    await Hive.box('session').put(kReaderBgPathKey, dest.path);
-    state = dest.path;
     try {
-      await for (final entity in dir.list()) {
-        if (entity is File && entity.path != dest.path) {
-          try {
-            await entity.delete();
-          } catch (_) {}
-        }
-      }
-    } catch (_) {}
+      await box.put(kReaderBgPathKey, dest.path);
+    } catch (_) {
+      await _deleteObsolete(dest.path, dir: dir);
+      rethrow;
+    }
+    if (ref.mounted) state = dest.path;
+    await _deleteObsolete(old, dir: dir);
     return true;
-  }
+  });
 
   /// 清除自定义背景图并删掉本地副本，避免残留进后续备份。
-  Future<void> clear() async {
-    await Hive.box('session').delete(kReaderBgPathKey);
+  Future<void> clear() => _enqueue(() async {
+    final box = Hive.box('session');
+    final old = box.get(kReaderBgPathKey) as String?;
+    await box.delete(kReaderBgPathKey);
+    if (ref.mounted) state = null;
+    await _deleteObsolete(old);
+  });
+
+  Future<void> _deleteObsolete(String? path, {Directory? dir}) async {
+    if (path == null || path.isEmpty) return;
     try {
-      final dir = Directory(p.join((await getApplicationSupportDirectory()).path, kReaderBgDir));
-      if (await dir.exists()) await dir.delete(recursive: true);
+      final root = dir?.path ?? p.join((await getApplicationSupportDirectory()).path, kReaderBgDir);
+      if (!p.equals(p.dirname(path), root) || Hive.box('session').get(kReaderBgPathKey) == path) return;
+      await File(path).delete();
     } catch (_) {}
-    state = null;
   }
 }
 
@@ -83,11 +104,17 @@ Size readerDecodeTarget(Size original, Size viewport, {required BoxFit fit}) {
 }
 
 class ReaderBudgetImage extends ImageProvider<Object> {
-  ReaderBudgetImage.file(String path, this.viewport)
-      : identity = path, fit = BoxFit.cover, load = (() => ui.ImmutableBuffer.fromFilePath(path));
+  ReaderBudgetImage.file(String path, Size viewport)
+      : viewport = bucket(viewport), identity = path, fit = BoxFit.cover, load = (() => ui.ImmutableBuffer.fromFilePath(path));
 
-  ReaderBudgetImage.bytes(Uint8List bytes, this.viewport)
-      : identity = _ids[bytes] ??= Object(), fit = BoxFit.contain, load = (() => ui.ImmutableBuffer.fromUint8List(bytes));
+  ReaderBudgetImage.bytes(Uint8List bytes, Size viewport)
+      : viewport = bucket(viewport), identity = _ids[bytes] ??= Object(), fit = BoxFit.contain, load = (() => ui.ImmutableBuffer.fromUint8List(bytes));
+
+  /// 物理像素向上按 128 分档，缓存键与解码尺寸共用同一档位。
+  static Size bucket(Size size) {
+    double edge(double value) => value.isFinite && value > 0 ? (value / 128).ceilToDouble() * 128 : 128;
+    return Size(edge(size.width), edge(size.height));
+  }
 
   static final _ids = Expando<Object>();
   final Object identity;
