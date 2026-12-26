@@ -5,6 +5,8 @@ import 'cache.dart';
 import 'incognito.dart';
 import 'library.dart';
 import 'sync.dart';
+import 'sync_merge.dart';
+import 'sync_validation.dart';
 
 /// 阅读统计：按天和按书累计阅读秒数，以及读过的章节数（同一章同一天只算一次）。
 class ReadingStats {
@@ -96,47 +98,54 @@ class ReadingStats {
   /// 从一份统计（同步时的格式：day / book / meta / days / ch / last）里去掉一本书在 [before]（毫秒时间戳）之前的记录，
   /// [before] 为 null 时整本去掉。只记到天：删除那天的记录也去掉，除非这本书最后一次读是在删除之后（那天就整天留下）。
   /// 每天的时长只能减去按章记过的部分（这个功能加上之前的不知道属于哪本书）；删完没有剩下的日子就整本去掉。
-  static void stripBook(Map<String, dynamic> stats, String aid, {int? before}) {
-    Map<String, dynamic> mapOf(String k) => Map<String, dynamic>.from((stats[k] as Map?) ?? const {});
-    final cut = before == null ? null : dayKey(DateTime.fromMillisecondsSinceEpoch(before));
-    final readAfter = before != null && (((stats['last'] as Map?)?[aid] as int?) ?? 0) > before;
-    bool drop(String day) => cut == null || day.compareTo(cut) < 0 || (day == cut && !readAfter);
+  static void stripBook(Map<String, dynamic> stats, String aid, {int? before}) => stripBooks(stats, {aid: before});
 
-    final dayTotals = mapOf('day');
-    final book = mapOf('book');
-    final chAll = mapOf('ch');
-    final daysAll = mapOf('days');
-    var removed = 0;
-    final keptCh = <String, Map<String, int>>{};
-    for (final ce in ((chAll[aid] as Map?) ?? const {}).entries) {
-      if (ce.value is! Map) continue;
-      final kept = <String, int>{};
-      for (final de in (ce.value as Map).entries) {
-        final day = '${de.key}';
-        final sec = (de.value as num).toInt();
-        if (!drop(day)) {
-          kept[day] = sec;
-          continue;
+  /// 每份来源只复制一次汇总表。嵌套的章节数据只读，不能修改快照原件或解码缓存。
+  static void stripBooks(Map<String, dynamic> stats, Map<String, int?> cutoffs) {
+    if (cutoffs.isEmpty) return;
+    Map<String, dynamic> copy(String k) => Map<String, dynamic>.from((stats[k] as Map?) ?? const {});
+    final dayTotals = copy('day'), book = copy('book'), meta = copy('meta'), ch = copy('ch'), days = copy('days'), last = copy('last');
+    var changed = false;
+    for (final MapEntry(key: aid, value: before) in cutoffs.entries) {
+      if (!book.containsKey(aid) && !meta.containsKey(aid) && !ch.containsKey(aid) && !days.containsKey(aid) && !last.containsKey(aid)) continue;
+      changed = true;
+      final cut = before == null ? null : dayKey(DateTime.fromMillisecondsSinceEpoch(before));
+      final readAfter = before != null && (last[aid] as int? ?? 0) > before;
+      bool drop(String day) => cut == null || day.compareTo(cut) < 0 || (day == cut && !readAfter);
+
+      var removed = 0;
+      final keptCh = <String, Map<String, int>>{};
+      for (final ce in ((ch[aid] as Map?) ?? const {}).entries) {
+        if (ce.value is! Map) continue;
+        final kept = <String, int>{};
+        for (final de in (ce.value as Map).entries) {
+          final day = '${de.key}';
+          final sec = (de.value as num).toInt();
+          if (!drop(day)) {
+            kept[day] = sec;
+            continue;
+          }
+          removed += sec;
+          final left = ((dayTotals[day] as num?)?.toInt() ?? 0) - sec;
+          left > 0 ? dayTotals[day] = left : dayTotals.remove(day);
         }
-        removed += sec;
-        final left = ((dayTotals[day] as num?)?.toInt() ?? 0) - sec;
-        left > 0 ? dayTotals[day] = left : dayTotals.remove(day);
+        if (kept.isNotEmpty) keptCh['${ce.key}'] = kept;
       }
-      if (kept.isNotEmpty) keptCh['${ce.key}'] = kept;
-    }
-    final keptDays = [for (final d in ((daysAll[aid] as List?) ?? const [])) '$d'].where((d) => !drop(d)).toList();
-    stats['day'] = dayTotals;
-    if (keptDays.isEmpty && keptCh.isEmpty) {
-      for (final k in const ['book', 'meta', 'days', 'ch', 'last']) {
-        stats[k] = mapOf(k)..remove(aid);
+      final keptDays = [for (final d in ((days[aid] as List?) ?? const [])) if (!drop('$d')) '$d'];
+      if (keptDays.isEmpty && keptCh.isEmpty) {
+        for (final map in [book, meta, days, ch, last]) {
+          map.remove(aid);
+        }
+      } else {
+        final rest = ((book[aid] as num?)?.toInt() ?? 0) - removed;
+        rest > 0 ? book[aid] = rest : book.remove(aid);
+        days[aid] = keptDays;
+        ch[aid] = keptCh;
       }
-      return;
     }
-    final rest = ((book[aid] as num?)?.toInt() ?? 0) - removed;
-    rest > 0 ? book[aid] = rest : book.remove(aid);
-    stats['book'] = book;
-    stats['days'] = daysAll..[aid] = keptDays;
-    stats['ch'] = chAll..[aid] = keptCh;
+    if ((changed || stats.containsKey('book')) && book.isEmpty && ch.isEmpty && days.isEmpty && stats.containsKey('chapters')) stats['chapters'] = 0;
+    if (!changed) return;
+    stats.addAll({'day': dayTotals, 'book': book, 'meta': meta, 'days': days, 'ch': ch, 'last': last});
   }
 
   /// 删掉本机记的这本书在 [before] 之前的记录（null 时全删），见 [stripBook]。
@@ -149,6 +158,19 @@ class ReadingStats {
       'ch': {aid: _localChapterSeconds(aid)},
       'last': _map('stats:last'),
     };
+    final last = (s['last'] as Map)[aid] as int? ?? 0;
+    final cut = before == null ? null : dayKey(DateTime.fromMillisecondsSinceEpoch(before));
+    final seen = ((_box.get('stats:seen') as List?) ?? const []).whereType<String>();
+    bool keepSeen(String key) {
+      final sep = key.indexOf(':');
+      if (sep < 0 || !key.startsWith('$aid:', sep + 1)) return true;
+      if (cut == null) return false;
+      final order = key.substring(0, sep).compareTo(cut);
+      return order > 0 || order == 0 && last > before!;
+    }
+
+    final remainingSeen = seen.where(keepSeen).toList();
+    final chapterKey = RegExp(r'^\d{4}-\d{2}-\d{2}:[^:]+:.+$');
     stripBook(s, aid, before: before);
     Map<String, int> ints(Object? m) => ((m as Map?) ?? const {}).map((k, v) => MapEntry('$k', (v as num).toInt()));
     // Hive 的一次 putAll 会写多个独立帧。若进程只写完前几帧，启动时按绝对目标回放，不能重新做减法。
@@ -159,10 +181,10 @@ class ReadingStats {
       'stats:last': ints(s['last']),
       'stats:days:$aid': (s['days'] as Map)[aid] ?? <String>[],
       'stats:ch:$aid': (s['ch'] as Map)[aid] ?? <String, Object?>{},
-      if (localDeleteAt != null) ...{
-        if (perBook().keys.every((book) => book == aid)) 'stats:chapters': 0,
-        _intentsKey: _deleteIntents()..[aid] = localDeleteAt,
-      },
+      if (_box.containsKey('stats:seen')) 'stats:seen': remainingSeen,
+      // 刚打开一章时已记章数，但阅读秒数可能还没有刷新到 stats:book。
+      if ((s['book'] as Map).isEmpty && !remainingSeen.any(chapterKey.hasMatch)) 'stats:chapters': 0,
+      if (localDeleteAt != null) _intentsKey: _deleteIntents()..[aid] = localDeleteAt,
     };
     final seq = ((_box.get('stats:purgeSerial') as int?) ?? 0) + 1;
     final journal = {'seq': seq, 'aid': aid, 'writes': writes};
@@ -181,13 +203,14 @@ class ReadingStats {
     // 远端墓碑已经写入、其他来源未清理完成时，按同一时间继续。
     final tomb = (_box.get('sync:tomb') as Map?) ?? const {};
     final purged = (_box.get('stats:purged') as Map?) ?? const {};
+    final pending = <String, int>{};
     for (final key in tomb.keys.whereType<String>().where((k) => k.startsWith('stats:'))) {
       final aid = key.substring(6);
       final at = tomb[key] as int;
       if (at <= ((purged[aid] as int?) ?? 0)) continue;
-      await purgeLocal(aid, before: at);
-      await Sync.forgetBookStats(aid, at);
+      pending[aid] = at;
     }
+    if (pending.isNotEmpty) await SyncMerge.purgeBookStats(pending);
   }
 
   static Future<void> _recoverPurgeJournal(Object journal) async {
@@ -203,6 +226,7 @@ class ReadingStats {
         for (final k in required) k: writes[k],
         if (writes[_intentsKey] case final Map intents) _intentsKey: Map<String, int>.from(intents),
         if (writes['stats:chapters'] == 0) 'stats:chapters': 0,
+        if (writes['stats:seen'] case final List seen) 'stats:seen': List<String>.from(seen),
         'stats:purgeSerial': journal['seq'],
       });
     }
@@ -311,7 +335,7 @@ class ReadingStatsView {
     String? histTitle;
     String? histImg;
     if (lib == null) {
-      final rawHist = ((_box.get('history2') as List?) ?? const []).cast<Map>().where((e) => e['aid'] == aid).firstOrNull;
+      final rawHist = validRows(_box.get('history2'), validHistory).where((e) => e['aid'] == aid).firstOrNull;
       histTitle = rawHist?['title'] as String?;
       histImg = rawHist?['img'] as String?;
     }

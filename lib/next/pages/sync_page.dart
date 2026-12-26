@@ -19,11 +19,15 @@ import '../text.dart';
 
 /// 同步设置：坚果云（或其他 WebDAV）。应用密码在坚果云网页端"账户信息 → 安全选项 → 第三方应用管理"里生成。
 class SyncPage extends ConsumerStatefulWidget {
-  const SyncPage({super.key});
+  const SyncPage({super.key, @visibleForTesting this.readPassword});
+
+  final Future<String> Function()? readPassword;
 
   @override
   ConsumerState<SyncPage> createState() => _SyncPageState();
 }
+
+enum _PasswordLoad { loading, loaded, empty, failed }
 
 class _SyncPageState extends ConsumerState<SyncPage> {
   final _url = TextEditingController(text: Sync.url);
@@ -33,24 +37,41 @@ class _SyncPageState extends ConsumerState<SyncPage> {
   String? _note;
   bool _busy = false;
   bool _showPass = false;
-  bool _passLoaded = false; // 安全存储里的密码读出来之前不能保存，否则会用空密码把它覆盖掉
+  late final Future<void> _passwordReady;
+  _PasswordLoad _passLoad = _PasswordLoad.loading;
+  bool _passEdited = false;
+  String? _pendingPassword; // null 表示保留存储中的值，空串仅代表读取成功后主动清空。
   bool _dirty = false;
 
   @override
   void initState() {
     super.initState();
-    Sync.password().then((p) {
-      if (mounted) _pass.text = p;
-    }).catchError((_) {}).whenComplete(() {
-      if (mounted) setState(() => _passLoaded = true);
-    });
+    _passwordReady = _loadPassword();
+  }
+
+  Future<void> _loadPassword() async {
+    try {
+      final password = await (widget.readPassword ?? Sync.password)();
+      if (!mounted) return;
+      setState(() {
+        _passLoad = password.isEmpty ? _PasswordLoad.empty : _PasswordLoad.loaded;
+        if (!_passEdited) _pass.text = password;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _passLoad = _PasswordLoad.failed);
+    }
+  }
+
+  void _changed(TextEditingController controller) {
+    _dirty = true;
+    if (controller != _pass) return;
+    _passEdited = true;
+    _pendingPassword = _pass.text.isNotEmpty || _passLoad == _PasswordLoad.loaded ? _pass.text : null;
   }
 
   @override
   void dispose() {
-    if (_dirty && _passLoaded) {
-      Sync.save(url: _url.text, user: _user.text, pass: _pass.text, folder: _folder.text);
-    }
+    if (_dirty) _save().ignore();
     _url.dispose();
     _user.dispose();
     _pass.dispose();
@@ -58,9 +79,26 @@ class _SyncPageState extends ConsumerState<SyncPage> {
     super.dispose();
   }
 
-  Future<void> _save() {
+  Future<void> _save() async {
+    if (!_dirty) return;
+    final url = _url.text.trim();
+    final user = _user.text.trim();
+    final folder = _folder.text.trim().isEmpty ? Sync.defaultFolder : _folder.text.trim();
+    final password = _pendingPassword;
     _dirty = false;
-    return Sync.save(url: _url.text, user: _user.text, pass: _pass.text, folder: _folder.text);
+    _pendingPassword = null;
+    try {
+      // 保留密码时由 Sync 在串行队列中读取最新值，不能写回页面加载时的旧值。
+      if (_passLoad == _PasswordLoad.loading) await _passwordReady;
+      await Sync.save(url: url, user: user, pass: password, folder: folder);
+      if (mounted && password != null) _passLoad = password.isEmpty ? _PasswordLoad.empty : _PasswordLoad.loaded;
+    } catch (_) {
+      if (mounted) {
+        _dirty = true;
+        if (password == _pass.text) _pendingPassword = password;
+      }
+      rethrow;
+    }
   }
 
   Future<void> _test() async {
@@ -105,7 +143,7 @@ class _SyncPageState extends ConsumerState<SyncPage> {
     });
     try {
       await _save();
-      final n = await Sync.pullOnly();
+      final n = await Sync.pullOnly(forceRefresh: true);
       _note = n == 0 ? '拉取完成，暂无其他设备快照' : '已拉取并合并 $n 台设备的数据';
     } catch (e) {
       _note = '拉取失败：$e';
@@ -144,9 +182,24 @@ class _SyncPageState extends ConsumerState<SyncPage> {
       ),
     );
     if (ok != true || !mounted) return;
-    setState(() => _note = null);
-    await _save();
-    await ref.read(syncProvider.notifier).run(allowExpired: true);
+    await _sync(allowExpired: true);
+  }
+
+  Future<void> _sync({bool allowExpired = false}) async {
+    setState(() {
+      _busy = true;
+      _note = null;
+    });
+    try {
+      await _save();
+      if (mounted) await ref.read(syncProvider.notifier).run(allowExpired: allowExpired, forceRefresh: true);
+    } on SyncException catch (e) {
+      _note = e.message;
+    } catch (_) {
+      _note = '保存同步设置失败，请重试';
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
   }
 
   Future<void> _copyDiagnostics() async {
@@ -180,7 +233,7 @@ class _SyncPageState extends ConsumerState<SyncPage> {
     final scheme = theme.colorScheme;
     final cardRadius = (theme.cardTheme.shape as RoundedRectangleBorder?)?.borderRadius ?? BorderRadius.circular(16);
     final last = Sync.lastSync;
-    final busy = _busy || status.busy || !_passLoaded;
+    final busy = _busy || status.busy || _passLoad == _PasswordLoad.loading;
     final lastText = last > 0 ? '上次同步：${'${DateTime.fromMillisecondsSinceEpoch(last)}'.split('.').first.substring(0, 16)}' : '尚未同步';
     // 顶上一块状态卡：图标、是否已配置、上次同步时间；测试 / 同步的结果也显示在这里
     final message = _note ?? status.message;
@@ -230,7 +283,7 @@ class _SyncPageState extends ConsumerState<SyncPage> {
         enableInteractiveSelection: true,
         autocorrect: false,
         keyboardType: type,
-        onChanged: (_) => _dirty = true,
+        onChanged: (_) => _changed(c),
         decoration: InputDecoration(
           label: Text(label),
           helper: helper == null ? null : Text(helper),
@@ -246,10 +299,10 @@ class _SyncPageState extends ConsumerState<SyncPage> {
                       onPressed: () async {
                         final data = await Clipboard.getData(Clipboard.kTextPlain);
                         final t = data?.text?.trim();
-                        if (t != null && t.isNotEmpty) {
+                        if (mounted && t != null && t.isNotEmpty) {
                           c.text = t;
                           c.selection = TextSelection.collapsed(offset: t.length);
-                          _dirty = true;
+                          _changed(c);
                         }
                       },
                     ),
@@ -275,6 +328,7 @@ class _SyncPageState extends ConsumerState<SyncPage> {
           field(_url, 'WebDAV 地址', Icons.link, type: TextInputType.url),
           field(_user, '账号', Icons.person_outline, helper: '坚果云填写注册邮箱'),
           field(_pass, '应用密码', Icons.key_outlined, secret: true, helper: '不是登录密码。坚果云在网页端「账户信息 → 安全选项 → 第三方应用管理」中生成'),
+          if (_passLoad == _PasswordLoad.failed) const XNote('未能读取应用密码，已保留原密码。可重新输入。'),
           field(_folder, '同步文件夹', Icons.folder_outlined, helper: '将在 WebDAV 根目录下自动创建'),
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
@@ -284,12 +338,7 @@ class _SyncPageState extends ConsumerState<SyncPage> {
                 const SizedBox(width: 12),
                 Expanded(
                   child: FilledButton(
-                    onPressed: busy
-                        ? null
-                        : () async {
-                            await _save();
-                            await ref.read(syncProvider.notifier).run();
-                          },
+                    onPressed: busy ? null : _sync,
                     child: AppCrossfade(
                       duration: AppMotion.fast,
                       child: status.busy

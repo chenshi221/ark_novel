@@ -280,7 +280,7 @@ void main() {
     expect(await Sync.pullOnly(dio: dio), 1);
     expect(box.get('progress:2'), ['c2', 20, 123]);
     expect(box.get('avatar:ts'), isNull);
-    files['dOther.avatar'] = Uint8List.fromList([1, 2, 3]);
+    files['dOther.avatar'] = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==');
     expect(await Sync.pullOnly(dio: dio), 1);
     expect(box.get('avatar:ts'), ts);
     expect(await Sync.pullOnly(dio: dio), 0);
@@ -396,7 +396,7 @@ void main() {
     }
   });
 
-  test('Sync.run 注入 mock Dio：单次复用同一 Dio 完成目录校验、合并有效快照、跳过损坏与过期快照并上传本机', () async {
+  test('Sync.run 注入 mock Dio：单次复用同一 Dio 完成目录校验、合并有效快照、跳过损坏与过期快照并暂停上传', () async {
     await box.putAll({
       'sync:url': 'https://dav.example.com/dav/',
       'sync:user': 'alice',
@@ -448,7 +448,7 @@ void main() {
     });
     final dio = mockDio(adapter);
 
-    // 有一个损坏文件 dBroken.json：合并完 dOther.json 并上传 dLocal.json 后抛 SyncException 提示跳过的损坏文件
+    // 有一个损坏文件 dBroken.json：仍合并 dOther.json，但不得上传或推进完整同步时间
     await expectLater(
       () => Sync.run(dio: dio),
       throwsA(isA<SyncException>().having((e) => e.message, 'message', allOf(contains('已合并 1 台设备'), contains('dBroken.json')))),
@@ -460,13 +460,17 @@ void main() {
     expect(Sync.lastSkipped, ['dStale.json']);
     expect(box.get('progress:1'), ['c2', 55, 2000]);
     expect(box.get('progress:2'), ['c9', 3, 1500]);
-    expect(files.containsKey('dLocal.json'), isTrue);
+    expect(files.containsKey('dLocal.json'), isFalse);
+    expect(Sync.lastSync, 0);
+    files.remove('dBroken.json');
+    await Sync.run(dio: dio);
     final uploaded = jsonDecode(utf8.decode(files['dLocal.json']!)) as Map<String, dynamic>;
     expect((uploaded['progress'] as Map)['2'], ['c9', 3, 1500]);
   });
 
   test('Sync.run 注入 mock Dio 支持推送本机头像与拉取远端更新头像', () async {
-    final avatarFile = File(p.join(tmp.path, 'local_avatar.png'))..writeAsBytesSync([0x89, 0x50, 0x4E, 0x47, 1, 2, 3, 4]);
+    final png = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==');
+    final avatarFile = File(p.join(tmp.path, 'local_avatar.png'))..writeAsBytesSync(png);
     final now = DateTime.now().millisecondsSinceEpoch;
     await box.putAll({
       'sync:url': 'https://dav.example.com/dav/',
@@ -476,7 +480,7 @@ void main() {
       'avatar': avatarFile.path,
       'avatar:ts': now - 5000,
     });
-    final remoteAvatarBytes = Uint8List.fromList([0x89, 0x50, 0x4E, 0x47, 9, 8, 7, 6]);
+    final remoteAvatarBytes = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==');
     final files = <String, Uint8List>{
       'dRemote.json': Uint8List.fromList(utf8.encode(jsonEncode({
         'v': 3,
@@ -521,7 +525,7 @@ void main() {
     final savedAvatarPath = box.get('avatar') as String;
     expect(File(savedAvatarPath).readAsBytesSync(), remoteAvatarBytes);
     // 已拉取对方最新头像并记为 sync:avatarUp == now，不重复上传本机旧头像
-    expect(files.containsKey('dLocal.avatar'), isFalse);
+    expect(files.keys.where((name) => name.startsWith('dLocal.') && name.endsWith('.avatar')), isEmpty);
   });
 
   test('WebDavClient 解析 ETag/LastModified/ContentLength、复用外部 adapter 不关闭，且 Sync 按 ETag 跳过未变化文件与冗余 PUT', () async {
@@ -577,6 +581,10 @@ void main() {
       return _resp(405);
     });
 
+    // 通过 adapter 注入时仍会读取凭据，测试进程没有平台安全存储。
+    String? stored;
+    Sync.testCredentialStore = (read: () async => stored, write: (value) async => stored = value);
+    addTearDown(() => Sync.testCredentialStore = null);
     // 通过 adapter 参数注入（非 dio）：WebDavClient.close 不得关闭外部共享适配器
     expect(await Sync.run(adapter: adapter), 1);
     expect(adapter.closed, isFalse);

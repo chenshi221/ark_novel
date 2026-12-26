@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:isolate';
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show Uint8List, compute, kIsWeb, visibleForTesting;
@@ -56,6 +57,22 @@ Uint8List _encodeInIsolate(
   );
 }
 
+String _missingChapters(List<String> missing) => '无法读取以下已缓存章节，请重新缓存后再导出：${missing.join('、')}';
+
+/// 导出范围在开始时确定。之后索引仍在但正文丢失、损坏或无法解压，均须在替换目标前报错。
+Future<Content?> _readChapter(String aid, CatChapter chapter) async {
+  try {
+    final content = await ChapterCache.get(aid, chapter.cid);
+    if (content == null || content.text.trim().isEmpty && content.images.isEmpty) return null;
+    // 缓存里的图片列表是惰性 cast，在这里发现损坏，才能把错误归到这章。
+    return content.images.isEmpty ? content : Content(text: content.text, images: List<String>.of(content.images));
+  } catch (_) {
+    return null;
+  }
+}
+
+String _chapterLabel(String volume, CatChapter chapter) => '$volume · ${chapter.title.isEmpty ? chapter.cid : chapter.title}';
+
 /// 写完一章后编码器才请求下一章，限制解压正文和内存插图的在途大小。
 class _RequestedVolume implements ExportVolumeSource {
   const _RequestedVolume(this.title, this.chapterCount, this.index, this.requests);
@@ -69,21 +86,27 @@ class _RequestedVolume implements ExportVolumeSource {
 
   @override
   Stream<EpubChapterData> readChapters() async* {
+    final missing = <String>[];
     for (var i = 0; i < chapterCount; i++) {
       final reply = ReceivePort();
       try {
         requests.send((index, i, reply.sendPort));
         final chapter = await reply.first;
         if (chapter is String) throw FormatException(chapter);
-        if (chapter is EpubChapterData) yield chapter;
+        if (chapter case (String label,)) {
+          missing.add(label);
+        } else {
+          yield chapter as EpubChapterData;
+        }
       } finally {
         reply.close();
       }
     }
+    if (missing.isNotEmpty) throw FormatException(_missingChapters(missing));
   }
 }
 
-Future<void> _encodeToFileInIsolate(
+Future<int> _encodeToFileInIsolate(
   ({
     ExportFormat format,
     String outputPath,
@@ -96,7 +119,7 @@ Future<void> _encodeToFileInIsolate(
     SendPort requests,
   })
   args,
-) {
+) async {
   final volumes = [
     for (var i = 0; i < args.directory.length; i++)
       _RequestedVolume(args.directory[i].title, args.directory[i].count, i, args.requests),
@@ -112,13 +135,14 @@ Future<void> _encodeToFileInIsolate(
       volumes: volumes,
     );
   }
-  return TxtBuilder.buildToFile(
+  await TxtBuilder.buildToFile(
     args.outputPath,
     title: args.title,
     author: args.author,
     description: args.description,
     volumes: volumes,
   );
+  return 0;
 }
 
 /// 只在完整写入并关闭临时文件后替换目标。
@@ -191,8 +215,9 @@ Future<String> exportTempPath(String tempRoot, String fileName, {DateTime? now})
       } catch (_) {}
     }
   }
-  final dir = await Directory(p.join(root.path, '${at.microsecondsSinceEpoch}${math.Random().nextInt(1 << 20)}')).create(recursive: true);
-  return p.join(dir.path, fileName);
+  await root.create(recursive: true);
+  final dir = await root.createTemp('book_');
+  return p.join(dir.path, ExportBook.sanitizeFileName(fileName));
 }
 
 Future<void> _deleteQuietly(String path) async {
@@ -218,11 +243,25 @@ class ExportBook {
     return count;
   }
 
+  static final _reservedName = RegExp(r'^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]) *($|\.)', caseSensitive: false);
+
   static String sanitizeFileName(String raw, {String fallback = 'book'}) {
-    var clean = raw.replaceAll(RegExp(r'[\\/:*?"<>|\r\n\t]+'), '_').trim();
-    clean = clean.replaceAll(RegExp(r'\.+$'), '').trim();
-    if (clean.isEmpty) return fallback;
-    return clean.length > 80 ? clean.substring(0, 80).trim() : clean;
+    String clean(String s) => s.replaceAll(RegExp(r'[\\/:*?"<>|\x00-\x1f]+'), '_').trim().replaceFirst(RegExp(r'[.\s]+$'), '');
+    var name = clean(raw);
+    if (name.isEmpty) name = clean(fallback);
+    if (name.isEmpty) return 'book';
+    if (_reservedName.hasMatch(name)) name = '_$name';
+    // 为扩展名预留空间。桌面另存为传入的可能已经是完整文件名。
+    final extension = RegExp(r'\.(epub|txt)$', caseSensitive: false).firstMatch(name)?.group(0) ?? '';
+    final stem = name.substring(0, name.length - extension.length);
+    var bytes = 0, end = 0;
+    for (final rune in stem.runes) {
+      bytes += rune <= 0x7f ? 1 : (rune <= 0x7ff ? 2 : (rune <= 0xffff ? 3 : 4));
+      if (bytes > 240) break;
+      end += rune > 0xffff ? 2 : 1;
+    }
+    final truncated = stem.substring(0, end).replaceFirst(RegExp(r'[.\s]+$'), '');
+    return '${truncated.isEmpty ? 'book' : truncated}$extension';
   }
 
   /// 与 [ImageStore] 保持一致的规范 URL 磁盘文件名计算（双 32 位 FNV-1a）。
@@ -241,29 +280,56 @@ class ExportBook {
 
   static String _normImageUrl(String rawUrl) => splitCrop(rawUrl).url.replaceFirst('http://', 'https://');
 
-  /// 优先返回本机已缓存图片的磁盘路径（零字节读入主线程内存、不触发联网）；
-  /// 仅当磁盘无文件且内存 LRU 命中或测试桩覆写 `cached` 时回退内存字节。
+  /// 纯插图章必须有可显示内容。在主 isolate 用原生解码器验证首帧，磁盘图片不进入 Dart 字节缓存。
+  /// SVG 由 EPUB 阅读器渲染，使用与打包时相同的文档检查。
+  static Future<bool> _decodable({File? file, Uint8List? bytes}) async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    try {
+      buffer = file == null ? await ui.ImmutableBuffer.fromUint8List(bytes!) : await ui.ImmutableBuffer.fromFilePath(file.path);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      if (descriptor.width <= 0 || descriptor.height <= 0 || descriptor.width * descriptor.height > 64 << 20) return false;
+      codec = await descriptor.instantiateCodec(targetWidth: 1, targetHeight: 1);
+      (await codec.getNextFrame()).image.dispose();
+      return true;
+    } catch (_) {
+      return (file == null ? epubImageFormat(bytes!) : detectImageFormatFromFile(file))?.ext == '.svg';
+    } finally {
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
+  }
+
+  static Future<bool> _usableBytes(Uint8List? bytes, {bool illustrationOnly = false}) async {
+    if (bytes == null || epubImageFormat(bytes, illustrationOnly: illustrationOnly) == null) return false;
+    return !illustrationOnly || await _decodable(bytes: bytes);
+  }
+
+  /// 优先传磁盘路径；缺失或损坏时尝试内存缓存，不触发联网。
   static Future<({String? path, Uint8List? bytes})?> _resolveCachedImage(
     ImageStore imageStore,
     Directory? imgCacheDir,
-    String rawUrl,
-  ) async {
+    String rawUrl, {
+    bool illustrationOnly = false,
+  }) async {
     if (rawUrl.isEmpty) return null;
     final norm = _normImageUrl(rawUrl);
     if (!kIsWeb && imgCacheDir != null) {
       final file = File(p.join(imgCacheDir.path, _imageCacheFileName(norm)));
       final stat = await file.stat();
-      if (stat.type == FileSystemEntityType.file && stat.size > 0) {
+      if (stat.type == FileSystemEntityType.file && stat.size > 0 && (!illustrationOnly || await _decodable(file: file))) {
         return (path: file.path, bytes: null);
       }
     }
     final mem = imageStore.peek(norm);
-    if (mem != null && mem.isNotEmpty) {
+    if (await _usableBytes(mem, illustrationOnly: illustrationOnly)) {
       return (path: null, bytes: mem);
     }
     if (imageStore.runtimeType != ImageStore) {
       final fallback = await imageStore.cached(rawUrl);
-      if (fallback != null && fallback.isNotEmpty) {
+      if (await _usableBytes(fallback, illustrationOnly: illustrationOnly)) {
         return (path: null, bytes: fallback);
       }
     }
@@ -312,7 +378,6 @@ class ExportBook {
     }
 
     var collected = 0;
-    var imageCount = 0;
     final progressClock = Stopwatch()..start();
     var lastProgressMs = -100;
     final requests = ReceivePort();
@@ -320,22 +385,23 @@ class ExportBook {
       final (vi, ci, reply) = message as (int, int, SendPort);
       try {
         final chapter = volumes[vi].chapters[ci];
-        final content = await ChapterCache.get(aid, chapter.cid);
+        final content = await _readChapter(aid, chapter);
         if (content == null) {
-          if (collected == 0 && vi == volumes.length - 1 && ci == volumes[vi].chapters.length - 1) {
-            throw const FormatException('未能读取到已缓存章节内容');
-          }
-          reply.send(null);
+          reply.send((_chapterLabel(volumes[vi].title, chapter),));
           return;
         }
         final images = <EpubImageFile>[];
+        final illustrationOnly = content.text.trim().isEmpty;
         if (format == ExportFormat.epub) {
           for (var i = 0; i < content.images.length; i++) {
-            final resolved = await _resolveCachedImage(imageStore, imgCacheDir, content.images[i]);
+            final resolved = await _resolveCachedImage(imageStore, imgCacheDir, content.images[i], illustrationOnly: illustrationOnly);
             if (resolved != null) images.add(EpubImageFile(name: 'img_$i', path: resolved.path, bytes: resolved.bytes));
           }
         }
-        imageCount += images.length;
+        if (format == ExportFormat.epub && illustrationOnly && images.isEmpty) {
+          reply.send((_chapterLabel(volumes[vi].title, chapter),));
+          return;
+        }
         collected++;
         final nowMs = progressClock.elapsedMilliseconds;
         if (collected == 1 || collected == total || nowMs - lastProgressMs >= 100) {
@@ -352,7 +418,7 @@ class ExportBook {
     final fileName = '${sanitizeFileName(shownTitle)}.$ext';
     try {
       final targetPath = outputPath ?? await exportTempPath((await getTemporaryDirectory()).path, fileName);
-      await compute(
+      final imageCount = await compute(
         _encodeToFileInIsolate,
         (
           format: format,
@@ -392,7 +458,8 @@ class ExportBook {
   }) async {
     if (!kIsWeb) {
       final ext = format == ExportFormat.epub ? 'epub' : 'txt';
-      final tmpPath = p.join(Directory.systemTemp.path, 'ark_export_${DateTime.now().microsecondsSinceEpoch}.$ext');
+      final dir = await Directory.systemTemp.createTemp('ark_export_');
+      final tmpPath = p.join(dir.path, 'book.$ext');
       try {
         final built = await buildToFile(
           aid: aid,
@@ -413,12 +480,18 @@ class ExportBook {
           imageCount: built.imageCount,
         );
       } finally {
-        await _deleteQuietly(tmpPath);
+        await dir.delete(recursive: true);
       }
     }
 
     final shownTitle = LibraryStore.shown(aid, novel.detail.title);
-    final total = availableCount(aid, novel.catalogue, onlyCids: onlyCids);
+    final selected = {
+      for (final v in novel.catalogue)
+        for (final c in v.chapters)
+          if ((onlyCids == null || onlyCids.contains(c.cid)) && ChapterCache.has(aid, c.cid)) c,
+    };
+    final total = selected.length;
+    final missing = <String>[];
     if (total == 0) {
       throw const FormatException('所选范围内没有可导出的已缓存章节');
     }
@@ -429,7 +502,7 @@ class ExportBook {
       for (final candidate in [?coverUrl, novel.detail.imgUrl]) {
         if (candidate.isEmpty) continue;
         final b = await imageStore.cached(candidate);
-        if (b != null && b.isNotEmpty) {
+        if (await _usableBytes(b)) {
           coverBytes = b;
           break;
         }
@@ -445,23 +518,29 @@ class ExportBook {
     for (final v in novel.catalogue) {
       final chList = <EpubChapterData>[];
       for (final c in v.chapters) {
-        if (onlyCids != null && !onlyCids.contains(c.cid)) continue;
-        if (!ChapterCache.has(aid, c.cid)) continue;
-        final Content? content = await ChapterCache.get(aid, c.cid);
-        if (content == null) continue;
+        if (!selected.contains(c)) continue;
+        final content = await _readChapter(aid, c);
+        if (content == null) {
+          missing.add(_chapterLabel(v.title, c));
+          continue;
+        }
 
         final images = <({String name, Uint8List bytes})>[];
         if (format == ExportFormat.epub && content.images.isNotEmpty) {
           for (var i = 0; i < content.images.length; i++) {
             final url = content.images[i];
             final b = await imageStore.cached(url);
-            if (b != null && b.isNotEmpty) {
+            if (b != null && await _usableBytes(b, illustrationOnly: content.text.trim().isEmpty)) {
               images.add((name: 'img_$i', bytes: b));
               imageCount++;
             }
           }
         }
 
+        if (format == ExportFormat.epub && content.text.trim().isEmpty && images.isEmpty) {
+          missing.add(_chapterLabel(v.title, c));
+          continue;
+        }
         chList.add(EpubChapterData(title: c.title, text: content.text, images: images));
         collected++;
         final nowMs = progressClock.elapsedMilliseconds;
@@ -475,9 +554,7 @@ class ExportBook {
       }
     }
 
-    if (volumes.isEmpty) {
-      throw const FormatException('未能读取到已缓存章节内容');
-    }
+    if (missing.isNotEmpty) throw FormatException(_missingChapters(missing));
 
     onProgress?.call(format == ExportFormat.epub ? '正在打包 EPUB 文件…' : '正在生成 TXT 文件…', 0.85);
     final bytes = await compute(

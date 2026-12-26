@@ -7,8 +7,31 @@ bool validRule(Object? v) => v is Map && v['p'] is String && v['r'] is String &&
     const ['n', 'id', 'a'].every((k) => v[k] == null || v[k] is String) &&
     const ['k', 'c', 'ts'].every((k) => v[k] == null || v[k] is int);
 
-bool validUpdate(Object? v) => v is Map && const ['aid', 'cid', 'title', 'img', 'chapter'].every((k) => v[k] is String) &&
-    v['time'] is int && (v['time'] as int) >= -8640000000000000 && (v['time'] as int) <= 8640000000000000;
+bool validMillis(Object? v) => v is int && v >= -8640000000000000 && v <= 8640000000000000;
+
+bool validHistory(Object? v) => v is Map && const ['aid', 'cid', 'title', 'img', 'chapter'].every((k) => v[k] is String) && validMillis(v['time']);
+
+bool validUpdate(Object? v) => validHistory(v);
+
+/// 旧词条可省略书号和可选字段，名称、别名等不能把错误类型带进人物词典。
+bool validCharacter(Object? v, String aid) {
+  if (v is! Map || v['id'] is! String || (v['id'] as String).isEmpty || v['name'] is! String || (v['name'] as String).trim().isEmpty) return false;
+  final aliases = v['aliases'];
+  const textFields = ['orig', 'originalName', 'role', 'avatar', 'avatarUrl', 'localAvatar', 'summary', 'cnSummary', 'ruleId'];
+  return (v['aid'] == null || v['aid'] == aid) &&
+      (aliases == null || aliases is List && aliases.every((a) => a is String)) &&
+      textFields.every((k) => v[k] == null || v[k] is String) &&
+      const ['bgmId', 'spoilerVol', 'color'].every((k) => v[k] == null || v[k] is int) &&
+      (v['ts'] == null || validMillis(v['ts']));
+}
+
+/// 路径来自另一台设备，不能按当前系统的分隔符解释，也不接受盘符、父目录或流名称。
+String? attachmentName(Object? path) {
+  if (path is! String) return null;
+  final name = path.replaceAll(r'\', '/').split('/').last;
+  if (name.isEmpty || name == '.' || name == '..' || name.contains(':') || name.contains('\x00')) return null;
+  return name;
+}
 
 Iterable<Map> validRows(Object? raw, bool Function(Object?) valid) =>
     raw is List ? raw.whereType<Map>().where(valid) : const <Map>[];
@@ -62,9 +85,12 @@ void validateSyncSnapshot(Map<String, dynamic> remote) {
     throw const FormatException('同步文件的版本或设备编号无效');
   }
   final at = remote['at'];
-  if ((at != null || version == 3) && (at is! int || at <= 0)) throw const FormatException('同步文件的时间无效');
+  if ((at != null || version == 3) && (at is! int || at <= 0 || !validMillis(at))) throw const FormatException('同步文件的时间无效');
   validateSnapshotNotes(remote['notes'], remote.containsKey('noteMeta') ? remote['noteMeta'] : const {});
-  final stats = remote['stats'];
+  validateSyncStats(remote['stats']);
+}
+
+void validateSyncStats(Object? stats) {
   if (stats == null) return; // 旧快照可能没有统计
   bool ints(Object? v) => v is Map && v.keys.every((k) => k is String) && v.values.every((n) => n is int && n >= 0);
   bool dates(Object? v) => v is List && v.every((d) => d is String && RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(d));
@@ -183,7 +209,7 @@ const _ranges = <String, (num, num)>{
   'r.theme': (0, 5),
   'r.mode': (0, 3),
   'r.font': (0, 4),
-  'r.ttsRate': (0.1, 1),
+  'r.ttsRate': (0.1, 1.5),
   'r.ttsPitch': (0.5, 2),
   'r.dim': (0, 0.7),
   'r.warm': (0, 0.5),
@@ -239,10 +265,35 @@ Object? syncPreference(String key, Object? value) {
   return typed;
 }
 
+/// 恢复时只校验已知设置，保留历史版本及当前版本不认识的键。
+bool validStoredPreference(String key, Object? value) {
+  if (key == 'p.${P.colsPortrait}' || key == 'p.${P.colsLandscape}') {
+    final max = key == 'p.${P.colsPortrait}' ? 8 : 10;
+    return value is int && (value == 0 || value >= 2 && value <= max);
+  }
+  if (key == 'shelfOpts' || key.startsWith('p.shelf.tab.')) {
+    if (value is! Map) return false;
+    final options = syncShelfOptions(value);
+    return _shelfFields.keys.every((k) => !value.containsKey(k) || options.containsKey(k));
+  }
+  return !_preferences.containsKey(key) || syncPreference(key, value) != null;
+}
+
+/// 本机旧设置中本来支持钳位的数值保留原行为。同步和备份仍严格拒绝越界值。
+Object? readerPreference(String key, Object? value, {bool clamp = false}) {
+  if (!clamp) return syncPreference(key, value);
+  final typed = _typed(value, _preferences[key]);
+  final range = _ranges[key];
+  if (typed is! num || range == null) return typed;
+  final bounded = typed.clamp(range.$1, range.$2);
+  return typed is double ? bounded.toDouble() : bounded;
+}
+
+const _shelfFields = {'sort': 0, 'reverse': false, 'display': 3, 'unread': 0, 'started': 0, 'cached': 0, 'bookmarked': 0, 'completed': 0};
+
 Map<String, Object> syncShelfOptions(Map remote) {
-  const fields = {'sort': 0, 'reverse': false, 'display': 3, 'unread': 0, 'started': 0, 'cached': 0, 'bookmarked': 0, 'completed': 0};
   return {
-    for (final e in fields.entries)
+    for (final e in _shelfFields.entries)
       if (_typed(remote[e.key], e.value) case final Object v)
         if (v is! int || (v >= 0 && v <= (e.key == 'sort' ? 7 : (e.key == 'display' ? 5 : 2)))) e.key: v,
   };

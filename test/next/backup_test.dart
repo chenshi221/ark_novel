@@ -57,7 +57,8 @@ void main() {
     await box.putAll({'cookie': 'old-cookie', 'cf:a.com': 'old-cf', 'sync:user': 'old-user', 'avatar': '/data/old/files/avatar/x.png'});
     await File(p.join(support, 'imgcache', 'cover')).writeAsString('封面');
     await Directory(p.join(support, 'avatar')).create();
-    await File(p.join(support, 'avatar', 'x.png')).writeAsString('头像');
+    final png = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==');
+    await File(p.join(support, 'avatar', 'x.png')).writeAsBytes(png);
 
     await Backup.pack(zip, Backup.make(), support);
 
@@ -97,7 +98,7 @@ void main() {
     expect(restored.containsKey('stats:ch:9'), false);
     expect(restored.get('cookie'), 'new-cookie');
     expect(restored.get('avatar'), p.join(support, 'avatar', 'x.png'));
-    expect(File(p.join(support, 'avatar', 'x.png')).readAsStringSync(), '头像');
+    expect(File(p.join(support, 'avatar', 'x.png')).readAsBytesSync(), png);
     expect(File(p.join(support, 'imgcache', 'cover')).existsSync(), true); // 缓存不动
     expect(Directory(p.join(support, 'restore_pending')).existsSync(), false);
 
@@ -112,6 +113,41 @@ void main() {
     files.forEach((k, v) => z.addArchiveFile(ArchiveFile.string(k, v)));
     await z.close();
   }
+
+  test('快照引用的头像被清理或替换时导出失败，不得用其他文件顶替，也不留残缺 ZIP', () async {
+    final box = await Hive.openBox('session');
+    final file = File(p.join(support, 'avatar', 'selected.png'));
+    await box.put('avatar', file.path);
+    final snapshot = Backup.make();
+    Future<void> expectMissing() async {
+      await expectLater(Backup.pack(zip, snapshot, support), throwsA(isA<FormatException>().having((e) => e.message, '附件', contains('头像'))));
+      expect(await File(zip).exists(), isFalse);
+    }
+    await expectMissing();
+    await file.parent.create();
+    final other = await File(p.join(file.parent.path, 'other.png')).writeAsString('new');
+    await box.put('avatar', other.path);
+    await expectMissing();
+    await file.create();
+    await expectMissing();
+  });
+
+  test('旧 ZIP 缺少头像附件时拒绝恢复，本机同名头像和数据库保留', () async {
+    final box = await Hive.openBox('session');
+    final file = File(p.join(support, 'avatar', 'same.png'));
+    await file.parent.create();
+    final png = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==');
+    await file.writeAsBytes(png);
+    await box.putAll({'themeMode': 2, 'avatar': file.path});
+    await box.close();
+    await writeZip({'data.json': jsonEncode({'backup': 3, 'box': {'avatar': r'C:\old\avatar\same.png'}})});
+    await Backup.unpack(zip, support);
+    await expectLater(Backup.apply(support), throwsFormatException);
+    expect(await File(p.join(support, 'restore_pending', 'ready')).exists(), isFalse);
+    await Backup.discardPending(support);
+    expect((await Hive.openBox('session')).get('themeMode'), 2);
+    expect(await file.readAsBytes(), png);
+  });
 
   test('完整备份还原备注版本和删除记录，保留目标设备身份及本机版本高水位', () async {
     final box = await Hive.openBox('session');
