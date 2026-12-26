@@ -11,6 +11,8 @@ import 'reader_sheets.dart' show ReaderPalette;
 /// 自动滚屏单帧步进结果。
 enum AutoScrollStep { scrolled, reachedEnd, unavailable }
 
+enum AutoScrollChapter { loading, ready, failed }
+
 /// 阅读器自动滚屏 / 自动翻页控制器。
 ///
 /// - 滚动模式（`mode == 0`）：通过 [Ticker] 按 [scrollSpeed]（px/s）匀速推进；滚到底部停顿片刻后自动衔接下一章。
@@ -86,6 +88,7 @@ class ReaderAutoScrollController extends ChangeNotifier {
 
   bool _active = false;
   bool _paused = false;
+  AutoScrollChapter _chapter = AutoScrollChapter.ready;
   bool _stepping = false;
   bool _disposed = false;
   int _mode;
@@ -138,10 +141,10 @@ class ReaderAutoScrollController extends ChangeNotifier {
     }
     if (_active && !_paused) return;
     _active = true;
-    _paused = false;
+    _paused = _chapter == AutoScrollChapter.failed;
     _endHoldElapsed = Duration.zero;
     _cooldownRemaining = Duration.zero;
-    _startClock();
+    if (_chapter == AutoScrollChapter.ready) _startClock();
     notifyListeners();
   }
 
@@ -156,14 +159,29 @@ class ReaderAutoScrollController extends ChangeNotifier {
 
   /// 从暂停恢复。
   void resume() {
-    if (_disposed || !_active || !_paused) return;
+    if (_disposed || !_active || !_paused || _chapter == AutoScrollChapter.failed) return;
     _paused = false;
     _endHoldElapsed = Duration.zero;
-    _startClock();
+    if (_chapter == AutoScrollChapter.ready) _startClock();
     notifyListeners();
   }
 
   void togglePause() => _paused ? resume() : pause();
+
+  /// 等待正文时冻结时钟。失败后保持暂停，重试成功也需读者主动继续。
+  void setChapter(AutoScrollChapter chapter) {
+    if (_disposed || chapter == _chapter) return;
+    _chapter = chapter;
+    if (!isRunning) return;
+    switch (chapter) {
+      case AutoScrollChapter.loading:
+        _stopClock();
+      case AutoScrollChapter.failed:
+        pause();
+      case AutoScrollChapter.ready:
+        _startClock();
+    }
+  }
 
   /// 停止自动阅读并释放定时器/Ticker。
   void stop() {
@@ -263,7 +281,7 @@ class ReaderAutoScrollController extends ChangeNotifier {
   /// 推进一个时间增量 [dt]（公开以便单测精确驱动状态机，不依赖真实时钟）。
   @visibleForTesting
   void stepDelta(Duration dt) {
-    if (_disposed || !isRunning || dt <= Duration.zero) return;
+    if (_disposed || !isRunning || _chapter != AutoScrollChapter.ready || dt <= Duration.zero) return;
     if (_cooldownRemaining > Duration.zero) {
       if (dt <= _cooldownRemaining) {
         _cooldownRemaining -= dt;

@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart' show debugPrint, kIsWeb;
 import 'package:flutter/material.dart' show ThemeMode;
@@ -9,11 +10,13 @@ import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 import 'app_prefs.dart';
+import 'avatar.dart';
 import 'bookmarks.dart';
 import 'cache.dart';
 import 'characters.dart';
 import 'files.dart';
 import 'highlights.dart';
+import 'legacy_cleanup.dart' show localImportPrefix;
 import 'library.dart';
 import 'note_versions.dart';
 import 'progress.dart';
@@ -39,6 +42,8 @@ class StaleSnapshotException implements Exception {
   String toString() => '这份数据超过 90 天没有更新，合并会把那之后删掉的书、书签加回来，所以没有合并';
 }
 
+typedef _AvatarChange = ({Map<String, Object?> puts, Set<String> dels, Future<void> Function()? cleanup});
+
 /// 纯数据快照构建与幂等合并引擎（与 WebDAV 传输和 Riverpod 解耦）。
 class SyncMerge {
   SyncMerge._();
@@ -46,6 +51,9 @@ class SyncMerge {
   static Box get _box => Hive.box('session');
 
   static const tombDays = 90;
+  static const maxAvatarBytes = avatarMaxBytes;
+
+  static bool _isLocalBook(Object? aid) => aid is String && aid.startsWith(localImportPrefix);
 
   static int get tombCutoff => DateTime.now().millisecondsSinceEpoch - const Duration(days: tombDays).inMilliseconds;
 
@@ -53,59 +61,147 @@ class SyncMerge {
 
   /// [time] 时的 [key] 是否已被删除（有不早于它的墓碑）。
   static bool isDeleted(String key, int time) {
-    final t = tombs()[key];
-    return t != null && t >= time;
+    final tomb = _box.get('sync:tomb');
+    if (tomb is! Map) return false;
+    if (key.startsWith('b:')) {
+      final split = key.lastIndexOf(':');
+      final offset = int.tryParse(key.substring(split + 1));
+      if (offset != null && offset >= 0) {
+        final prefix = key.substring(0, split + 1);
+        final bookEnd = key.indexOf(':', 2);
+        if (bookEnd <= 2 || bookEnd >= split) return false;
+        final chapter = (key.substring(2, bookEnd), key.substring(bookEnd + 1, split));
+        final limit = _textLengths(Bookmarks.storedRecords(_box.get('bookmarks')))[chapter];
+        return _deletedNear(offset, time, (i) {
+          final at = tomb['$prefix$i'];
+          if (at is! int) return null;
+          if (i != offset && (tomb['i:$prefix$i'] == at || limit != null && (offset > limit || i > limit))) return null;
+          return at;
+        });
+      }
+    }
+    final t = tomb[key];
+    return t is int && t >= time;
+  }
+
+  static final _illustration = RegExp(r'^插[图圖] ([1-9]\d*)$');
+
+  // 阅读器以正文长度 + 页号编码插图位置，旧书签只有摘录可用于恢复这条边界。
+  static int? _textLength(Map mark) {
+    final page = _illustration.firstMatch(mark['excerpt'] as String)?.group(1);
+    final n = page == null ? null : int.tryParse(page);
+    final offset = mark['offset'] as int;
+    return n == null || n > offset ? null : offset - n;
+  }
+
+  static Map<(String, String), int> _textLengths(Iterable<Map> marks) {
+    final textLengths = <(String, String), int>{};
+    for (final mark in marks) {
+      final length = _textLength(mark);
+      if (length == null) continue;
+      final key = (mark['aid'] as String, mark['cid'] as String);
+      textLengths[key] = min(textLengths[key] ?? length, length);
+    }
+    return textLengths;
+  }
+
+  static bool _deletedNear(int offset, int time, int? Function(int) deletedAt) {
+    // 旧快照的章首墓碑只有偏移 0，没有摘录。章首和正文的墓碑不能相互覆盖。
+    if (offset == 0) {
+      final at = deletedAt(0);
+      return at != null && at >= time;
+    }
+    for (var delta = max(1 - offset, -Bookmarks.textTolerance); delta <= Bookmarks.textTolerance; delta++) {
+      final at = deletedAt(offset + delta);
+      if (at != null && at >= time) return true;
+    }
+    return false;
   }
 
   /// 记下被删掉的东西（`b:书:章:偏移`、`r:规则编号`），同步时告诉其他设备也删掉。
   static Future<void> tombstone(Iterable<String> keys) => writeWithTombstones(keys, const {});
 
   /// 删除时间先于列表写入。同一批次在首个 await 前发布到 Hive 内存，其他变更会读到最新的表。
-  static Future<void> writeWithTombstones(Iterable<String> keys, Map<String, Object?> writes, {Map<String, int> minimumTimes = const {}}) {
-    if (keys.isEmpty) return writes.isEmpty ? Future.value() : _box.putAll(writes);
+  static Future<Map<String, int>> writeWithTombstones(Iterable<String> keys, Map<String, Object?> writes, {Map<String, int> minimumTimes = const {}}) async {
+    if (keys.isEmpty) {
+      if (writes.isNotEmpty) await _box.putAll(writes);
+      return const {};
+    }
     final now = DateTime.now().millisecondsSinceEpoch;
     final tomb = tombs();
+    final removed = <String>{};
     for (final key in keys) {
       tomb[key] = max(max(now, tomb[key] ?? 0), minimumTimes[key] ?? 0);
+      if (key.startsWith('b:')) removed.add(key);
     }
-    return _box.putAll({'sync:tomb': tomb, ...writes});
+    if (removed.isNotEmpty) {
+      // 沿用已有的精确删除标记，旧接收端也不会把章首墓碑扩散到开头正文。
+      for (final mark in Bookmarks.storedRecords(_box.get('bookmarks'))) {
+        final key = bookmarkKey(mark);
+        if (removed.contains(key) && (mark['offset'] == 0 || _textLength(mark) != null)) tomb['i:$key'] = tomb[key]!;
+      }
+    }
+    await _box.putAll({'sync:tomb': tomb, ...writes});
+    return tomb;
   }
 
   static String bookmarkKey(Map b) => 'b:${b['aid']}:${b['cid']}:${b['offset']}';
+
+  // 旧版会把远端整行原样落库。非零 ts 仍是本机编辑版本，只有占位的 0 才从 profileTs 恢复。
+  static int _characterTs(Map row) {
+    final ts = row['ts'] as int? ?? 0;
+    final profile = row['profileTs'];
+    return ts == 0 && validMillis(profile) ? profile as int : ts;
+  }
+
+  static Map _normalizedCharacter(Map row) => row.containsKey('profileTs') ? ({...row, 'ts': _characterTs(row)}..remove('profileTs')) : row;
 
   static Iterable<String> _keys(String prefix) => _box.keys.whereType<String>().where((k) => k.startsWith(prefix));
 
   /// 书架和更新偏好里跨设备同步的：列数、上次停在的标签各设备自己的。
   static bool isShelfPref(String k) => (k.startsWith('p.shelf.') || k.startsWith('p.upd.') || k.startsWith('p.stats.')) && !{P.colsPortrait, P.colsLandscape, P.lastTab}.any((x) => k == 'p.$x');
 
-  /// 头像图片不进快照：单独传成 `<设备ID>.avatar`，变了才传；快照里只记时间和文件名。
+  // 已发布的文件名也可能来自旧设备；新头像只能写入新的版本，不能覆盖已发布快照引用的文件。
+  static String avatarFileName(String deviceId, int ts) => '$deviceId.$ts.avatar';
+
+  static Map<String, dynamic> _avatarReference(String deviceId, String path, int ts, int size) {
+    final file = _box.get('sync:avatarUp') == ts ? attachmentName(_box.get('sync:avatarFile')) ?? '$deviceId.avatar' : avatarFileName(deviceId, ts);
+    // 兼容转码只改变上传内容，本机仍可能是原来的大照片或 BMP。
+    final ext = p.extension(path).toLowerCase();
+    final uploadExt = size > maxAvatarBytes ? '.png' : switch (ext) {
+      '.jpg' || '.jpeg' => '.jpg',
+      '.gif' || '.webp' => ext,
+      _ => '.png',
+    };
+    return {'ts': ts, 'ext': uploadExt, 'file': file};
+  }
+
+  /// 头像图片不进快照，快照里只记时间和文件名。
   static Map<String, dynamic>? avatarSnapshot(String deviceId) {
     if (kIsWeb || !AppPrefs.read(P.syncAvatar, true)) return null;
     final path = _box.get('avatar') as String?;
     final ts = _box.get('avatar:ts') as int?;
     if (path != null && path.isNotEmpty) {
-      final file = File(path);
-      if (file.existsSync()) {
-        final actualTs = ts ?? file.lastModifiedSync().millisecondsSinceEpoch;
-        final remoteFile = _box.get('sync:avatarUp') == actualTs ? (_box.get('sync:avatarFile') as String?) : null;
-        return {'ts': actualTs, 'ext': p.extension(path), 'file': remoteFile ?? '$deviceId.avatar'};
+      final stat = File(path).statSync();
+      if (stat.type == FileSystemEntityType.file) {
+        return _avatarReference(deviceId, path, ts ?? stat.modified.millisecondsSinceEpoch, stat.size);
       }
+      return null; // 文件丢失不等于用户主动删除。
     }
     return ts == null ? null : {'ts': ts};
   }
 
-  /// 异步版 [avatarSnapshot]：使用异步 `exists()` / `lastModified()`，避免主线程同步文件 syscall。
+  /// 异步版 [avatarSnapshot]：一次 stat 读取文件类型、大小和修改时间。
   static Future<Map<String, dynamic>?> avatarSnapshotAsync(String deviceId) async {
     if (kIsWeb || !AppPrefs.read(P.syncAvatar, true)) return null;
     final path = _box.get('avatar') as String?;
     final ts = _box.get('avatar:ts') as int?;
     if (path != null && path.isNotEmpty) {
-      final file = File(path);
-      if (await file.exists()) {
-        final actualTs = ts ?? (await file.lastModified()).millisecondsSinceEpoch;
-        final remoteFile = _box.get('sync:avatarUp') == actualTs ? (_box.get('sync:avatarFile') as String?) : null;
-        return {'ts': actualTs, 'ext': p.extension(path), 'file': remoteFile ?? '$deviceId.avatar'};
+      final stat = await File(path).stat();
+      if (stat.type == FileSystemEntityType.file) {
+        return _avatarReference(deviceId, path, ts ?? stat.modified.millisecondsSinceEpoch, stat.size);
       }
+      return null; // 文件丢失不等于用户主动删除。
     }
     return ts == null ? null : {'ts': ts};
   }
@@ -131,15 +227,32 @@ class SyncMerge {
 
   /// 异步版 [snapshot]：使用异步头像文件检测，避免主线程同步磁盘 I/O。
   /// 先把还在内存里没落盘的阅读进度写进数据库，免得上传的快照缺最近几秒的进度。
-  static Future<Map<String, dynamic>> snapshotAsync(String deviceId) async {
+  static Future<Map<String, dynamic>> snapshotAsync(String deviceId) async => snapshotForUpload(deviceId, await avatarSnapshotAsync(deviceId));
+
+  static Future<Map<String, dynamic>> snapshotForUpload(String deviceId, Map<String, dynamic>? avatar) async {
     try {
       await ReadingProgress.flush();
     } catch (_) {} // 写不进去也照常生成快照，进度留着下次再写
-    return _buildSnapshot(deviceId, await avatarSnapshotAsync(deviceId));
+    return _buildSnapshot(deviceId, avatar);
   }
 
   static Map<String, dynamic> _buildSnapshot(String deviceId, Map<String, dynamic>? avatar) {
-    Map<String, dynamic> byAid(String prefix) => {for (final k in _keys(prefix)) k.substring(prefix.length): _box.get(k)};
+    Map<String, dynamic> byAid(String prefix) => {
+      for (final k in _keys(prefix))
+        if (!k.startsWith(localImportPrefix, prefix.length)) k.substring(prefix.length): _box.get(k),
+    };
+    final ratings = byAid('rating:'), ratingTimes = byAid('ratingTs:');
+    for (final e in ratingTimes.entries) {
+      if (e.value is int && e.value > 0) ratings.putIfAbsent(e.key, () => 0);
+    }
+    final characters = byAid('chars:');
+    for (final aid in characters.keys) {
+      characters[aid] = [
+        // 旧客户端按 ts 整行替换，缺少 localAvatar 也会删除旧图。旧端只补新人物，新端按 profileTs 合并资料。
+        for (final row in validRows(characters[aid], (row) => validCharacter(row, aid)))
+          {...row, 'ts': 0, 'profileTs': _characterTs(row)}..remove('localAvatar'),
+      ];
+    }
     final notes = byAid('notes:');
     final noteMeta = byAid('noteMeta:');
     for (final aid in noteMeta.keys.toList()) {
@@ -154,19 +267,19 @@ class SyncMerge {
       'device': deviceId,
       'at': DateTime.now().millisecondsSinceEpoch,
       'progress': byAid('progress:'),
-      'history': _box.get('history2') ?? const [],
-      'bookmarks': Bookmarks.storedRecords(_box.get('bookmarks')).toList(),
+      'history': validRows(_box.get('history2'), validHistory).where((row) => !_isLocalBook(row['aid'])).toList(),
+      'bookmarks': Bookmarks.storedRecords(_box.get('bookmarks')).where((row) => !_isLocalBook(row['aid'])).toList(),
       'highlights': _box.get('highlights') ?? const [],
       'read': byAid('read:'),
       'readchars': byAid('readchars:'),
-      'rating': byAid('rating:'),
-      'ratingTs': byAid('ratingTs:'),
+      'rating': ratings,
+      'ratingTs': ratingTimes,
       'vrate': byAid('vrate:'),
       'vrateTs': byAid('vrateTs:'),
       'rules': _box.get('rules') ?? const [],
       'notes': notes,
       'noteMeta': noteMeta,
-      'chars': byAid('chars:'),
+      'chars': characters,
       'tomb': tombs(),
       'books': LibraryStore.snapshot(),
       'cats': _box.get('lib:cats') ?? const [],
@@ -227,6 +340,7 @@ class SyncMerge {
       'stats:chapters',
       'stats:meta',
       'stats:last',
+      'stats:seen',
       ..._keys('stats:days:'),
       ..._keys('stats:ch:'),
     ]);
@@ -239,7 +353,9 @@ class SyncMerge {
     if (raw is! String || raw.isEmpty) return;
     final Map<String, Object?>? puts;
     try {
-      puts = _ownStatsPuts(jsonDecode(raw));
+      final decoded = jsonDecode(raw);
+      validateSyncStats(decoded);
+      puts = _ownStatsPuts(decoded);
     } catch (e, st) {
       // 统计格式不对只跳过这一步，不能让整份备份恢复失败；原记录留着，仍按「其他设备」计入
       debugPrint('还原本机统计失败：$e\n$st');
@@ -306,7 +422,16 @@ class SyncMerge {
     // 否则这段时间里本机的改动（阅读器记历史、加书签）会被这里读到的旧值盖掉
     final previousAvatar = (_box.get('avatar:ts'), _box.get('avatar'));
     final avatar = await _mergeAvatar(remote);
-    final acceptAvatar = previousAvatar == (_box.get('avatar:ts'), _box.get('avatar'));
+    try {
+      final acceptAvatar = previousAvatar == (_box.get('avatar:ts'), _box.get('avatar'));
+      return await _mergeData(remote, fromBackup, changedDomains, avatar, acceptAvatar);
+    } finally {
+      // 包含合并中途失败、写入失败或本机已另选头像的路径，只清理数据库未引用的文件。
+      await avatar.cleanup?.call();
+    }
+  }
+
+  static Future<bool> _mergeData(Map<String, dynamic> remote, bool fromBackup, Set<String>? changedDomains, _AvatarChange avatar, bool acceptAvatar) async {
     final puts = <String, Object?>{if (acceptAvatar) ...avatar.puts};
     final dels = <String>{if (acceptAvatar) ...avatar.dels};
 
@@ -314,7 +439,7 @@ class SyncMerge {
     final localTombRaw = _box.get('sync:tomb');
     final tomb = tombs();
     for (final e in ((remote['tomb'] as Map?) ?? const {}).entries) {
-      if (e.value is int && (e.value as int) > (tomb[e.key] ?? 0)) tomb['${e.key}'] = e.value as int;
+      if (validMillis(e.value) && (e.value as int) > (tomb[e.key] ?? 0)) tomb['${e.key}'] = e.value as int;
     }
     final cutoff = tombCutoff;
     tomb.removeWhere((_, t) => t < cutoff);
@@ -326,7 +451,7 @@ class SyncMerge {
     // 进度：[章, 偏移, 时间]，旧版本机数据可能只有前两项（当作时间 0）；对方格式不对的单条跳过
     for (final e in ((remote['progress'] as Map?) ?? const {}).entries) {
       final r = e.value;
-      if (r is! List || r.length < 3 || r[0] is! String || r[1] is! int || r[2] is! int) continue;
+      if (_isLocalBook(e.key) || r is! List || r.length < 3 || r[0] is! String || r[1] is! int || !validMillis(r[2])) continue;
       final l = _box.get('progress:${e.key}');
       final lTime = l is List && l.length >= 3 && l[2] is int ? l[2] as int : 0;
       if ((r[2] as int) > lTime) puts['progress:${e.key}'] = r;
@@ -335,7 +460,8 @@ class SyncMerge {
     // 历史：每本书取较新的；删除、清空过的（`h:书`、`h:*` 墓碑）不再带回来
     final localHistRaw = _box.get('history2');
     final hist = <String, Map>{};
-    for (final h in [..._maps(localHistRaw), ..._maps(remote['history'])]) {
+    for (final h in validRows(localHistRaw, validHistory).followedBy(validRows(remote['history'], validHistory))) {
+      if (_isLocalBook(h['aid'])) continue;
       final time = h['time'] as int;
       if (dead('h:${h['aid']}', time) || dead('h:*', time)) continue;
       final old = hist[h['aid']];
@@ -346,36 +472,70 @@ class SyncMerge {
       puts['history2'] = mergedHist;
     }
 
-    // 书签：按 (aid, cid) 建索引消除 O(N×M) 全表扫描
+    // 插图只按页号精确匹配。旧墓碑可能还没有插图标记，用同章任一插图推回正文边界。
     final localMarksRaw = _box.get('bookmarks');
-    final marks = <Map>[];
-    final markBuckets = <String, List<int>>{};
-    for (final l in Bookmarks.storedRecords(localMarksRaw)) {
-      if (dead(bookmarkKey(l), l['time'] as int)) continue;
-      final idx = marks.length;
-      marks.add(l);
-      (markBuckets['${l['aid']}:${l['cid']}'] ??= []).add(idx);
-    }
-    for (final r in Bookmarks.storedRecords(remote['bookmarks'])) {
-      if (dead(bookmarkKey(r), r['time'] as int)) continue;
-      final bucketKey = '${r['aid']}:${r['cid']}';
-      final bucket = markBuckets[bucketKey];
-      var matchIdx = -1;
-      if (bucket != null) {
-        final rOff = r['offset'] as int;
-        for (final idx in bucket) {
-          if (((marks[idx]['offset'] as int) - rOff).abs() <= 40) {
-            matchIdx = idx;
-            break;
-          }
-        }
+    final localMarks = Bookmarks.storedRecords(localMarksRaw).toList();
+    final remoteMarks = Bookmarks.storedRecords(remote['bookmarks']).toList();
+    final textLengths = _textLengths(localMarks.followedBy(remoteMarks));
+    final markTombs = <(String, String), Map<int, int>>{};
+    final imageTombs = <String, int>{};
+    for (final e in tomb.entries) {
+      if (!e.key.startsWith('b:')) continue;
+      final bookEnd = e.key.indexOf(':', 2), split = e.key.lastIndexOf(':');
+      if (bookEnd <= 2 || split <= bookEnd + 1) continue;
+      final offset = int.tryParse(e.key.substring(split + 1));
+      if (offset == null || offset < 0) continue;
+      final key = (e.key.substring(2, bookEnd), e.key.substring(bookEnd + 1, split));
+      if (tomb['i:${e.key}'] == e.value) continue;
+      if (offset > (textLengths[key] ?? offset)) {
+        imageTombs['i:${e.key}'] = e.value;
+        continue;
       }
-      if (matchIdx < 0) {
-        final idx = marks.length;
+      (markTombs[key] ??= {})[offset] = e.value;
+    }
+    if (imageTombs.isNotEmpty) puts['sync:tomb'] = tomb..addAll(imageTombs);
+
+    bool imageMark(Map mark) {
+      final length = textLengths[(mark['aid'], mark['cid'])];
+      return length != null && (mark['offset'] as int) > length;
+    }
+
+    bool deletedMark(Map mark) {
+      if (_isLocalBook(mark['aid'])) return true;
+      final time = mark['time'] as int;
+      if (dead(bookmarkKey(mark), time)) return true;
+      if (imageMark(mark)) return false;
+      final bucket = markTombs[(mark['aid'], mark['cid'])];
+      return bucket != null && _deletedNear(mark['offset'] as int, time, (i) => bucket[i]);
+    }
+
+    final marks = <Map>[];
+    final available = <(String, String), Map<int, int>>{};
+    for (final l in localMarks) {
+      if (deletedMark(l)) continue;
+      (available[(l['aid'] as String, l['cid'] as String)] ??= {})[l['offset'] as int] = marks.length;
+      marks.add(l);
+    }
+    // 先配对所有原位记录，再处理偏移变化。候选只来自合并前的本机列表，每枚最多用一次。
+    final unmatched = <Map>[];
+    for (final r in remoteMarks) {
+      if (deletedMark(r)) continue;
+      final idx = available[(r['aid'], r['cid'])]?.remove(r['offset']);
+      if (idx == null) {
+        unmatched.add(r);
+      } else if ((r['time'] as int) > (marks[idx]['time'] as int)) {
+        marks[idx] = r;
+      }
+    }
+    for (final r in unmatched) {
+      final key = (r['aid'] as String, r['cid'] as String);
+      final bucket = available[key];
+      final offset = bucket == null ? null : Bookmarks.nearestOffset(bucket.keys, r['offset'] as int, textLength: textLengths[key]);
+      final idx = bucket?.remove(offset);
+      if (idx == null) {
         marks.add(r);
-        (markBuckets[bucketKey] ??= []).add(idx);
-      } else if ((r['time'] as int) > (marks[matchIdx]['time'] as int)) {
-        marks[matchIdx] = r;
+      } else if ((r['time'] as int) > (marks[idx]['time'] as int)) {
+        marks[idx] = r;
       }
     }
     marks.sort((a, b) => (b['time'] as int).compareTo(a['time'] as int));
@@ -401,7 +561,7 @@ class SyncMerge {
     }
     for (final r in _maps(remote['highlights'])) {
       final entry = HighlightEntry.fromMap(r);
-      if (entry == null || dead('hl:${entry.id}', entry.at)) continue;
+      if (entry == null || _isLocalBook(entry.aid) || dead('hl:${entry.id}', entry.at)) continue;
       final i = hlIndex[entry.id];
       if (i == null) {
         hlIndex[entry.id] = mergedHighlights.length;
@@ -420,6 +580,7 @@ class SyncMerge {
     // 已读章节、字数、评分
     final changedReadAids = <String>{};
     for (final e in ((remote['read'] as Map?) ?? const {}).entries) {
+      if (_isLocalBook(e.key) || e.value is! List || !(e.value as List).every((v) => v is String)) continue;
       final localList = ((_box.get('read:${e.key}') as List?) ?? const []).cast<String>();
       final localSet = localList.toSet();
       final mergedSet = {...localSet, ...(e.value as List).cast<String>()};
@@ -429,6 +590,7 @@ class SyncMerge {
       }
     }
     for (final e in ((remote['readchars'] as Map?) ?? const {}).entries) {
+      if (_isLocalBook(e.key) || e.value is! int) continue;
       final localVal = (_box.get('readchars:${e.key}') as int?) ?? 0;
       final remoteVal = e.value as int;
       if (remoteVal > localVal) puts['readchars:${e.key}'] = remoteVal;
@@ -437,21 +599,26 @@ class SyncMerge {
     int ts0(Object? v) => v is int && v > 0 ? v : 0;
     Map mapOf(Object? v) => v is Map ? v : const {};
     final remoteRatingTs = mapOf(remote['ratingTs']);
-    for (final e in mapOf(remote['rating']).entries) {
-      if (e.value is! int) continue;
+    final remoteRatings = Map.of(mapOf(remote['rating']));
+    // 旧版中继设备可能仅存有清空时间，补上明确的零值供后续设备继续转发。
+    for (final e in remoteRatingTs.entries) {
+      if (ts0(e.value) > 0) remoteRatings.putIfAbsent(e.key, () => 0);
+    }
+    for (final e in remoteRatings.entries) {
+      if (_isLocalBook(e.key) || e.value is! int) continue;
       final rTs = ts0(remoteRatingTs[e.key]);
-      final lTs = (_box.get('ratingTs:${e.key}') as int?) ?? 0;
+      final lTs = _box.get('ratingTs:${e.key}') as int?;
       final lVal = (_box.get('rating:${e.key}') as int?) ?? 0;
-      if (rTs > 0 && rTs > lTs) {
-        if (lVal != e.value) puts['rating:${e.key}'] = e.value;
+      if (rTs > 0 && rTs > (lTs ?? 0)) {
+        puts['rating:${e.key}'] = e.value;
         puts['ratingTs:${e.key}'] = rTs;
-      } else if (rTs == 0 && lVal == 0 && (e.value as int) > 0) {
+      } else if (rTs == 0 && lTs == null && lVal == 0 && (e.value as int) > 0) {
         puts['rating:${e.key}'] = e.value;
       }
     }
     final remoteVrateTs = mapOf(remote['vrateTs']);
     for (final e in mapOf(remote['vrate']).entries) {
-      if (e.value is! Map) continue;
+      if (_isLocalBook(e.key) || e.value is! Map) continue;
       final local = Map<String, int>.from(((_box.get('vrate:${e.key}') as Map?) ?? const {}).map((k, v) => MapEntry('$k', v as int)));
       final localTs = Map<String, int>.from(((_box.get('vrateTs:${e.key}') as Map?) ?? const {}).map((k, v) => MapEntry('$k', v as int)));
       final rVolTs = mapOf(remoteVrateTs[e.key]);
@@ -462,15 +629,15 @@ class SyncMerge {
         final vol = '${vr.key}';
         final stars = vr.value as int;
         final rTs = ts0(rVolTs[vol]);
-        final lTs = localTs[vol] ?? 0;
-        if (rTs > 0 && rTs > lTs) {
+        final lTs = localTs[vol];
+        if (rTs > 0 && rTs > (lTs ?? 0)) {
           if (local[vol] != stars) {
             local[vol] = stars;
             vrateChanged = true;
           }
           localTs[vol] = rTs;
           tsChanged = true;
-        } else if (rTs == 0 && (local[vol] ?? 0) == 0 && stars > 0) {
+        } else if (rTs == 0 && lTs == null && (local[vol] ?? 0) == 0 && stars > 0) {
           local[vol] = stars;
           vrateChanged = true;
         }
@@ -519,41 +686,40 @@ class SyncMerge {
         if (tk.startsWith('ch:') && tk.split(':').length >= 3) tk.split(':')[1],
     };
     for (final aid in charAids) {
+      if (_isLocalBook(aid)) continue;
       final localRaw = _box.get('chars:$aid');
       if (localRaw == null && !remoteChars.containsKey(aid)) continue;
-      final localList = _maps(localRaw);
+      final localList = validRows(localRaw, (row) => validCharacter(row, aid));
       final merged = <Map>[];
       final charIndex = <String, int>{};
       var bookCharsChanged = false;
-      for (final c in localList) {
+      for (final row in localList) {
+        final c = _normalizedCharacter(row);
+        if (!identical(c, row)) bookCharsChanged = true;
         final id = c['id'];
         if (id is! String || id.isEmpty) continue;
         if (dead('ch:$aid:$id', ts(c))) {
-          final av = c['localAvatar'];
-          if (av is String && av.isNotEmpty) removedCharAvatars.add(av);
+          final av = attachmentName(c['localAvatar']);
+          if (av != null) removedCharAvatars.add(av);
           bookCharsChanged = true;
           continue;
         }
         charIndex[id] = merged.length;
         merged.add(c);
       }
-      final rList = remoteChars[aid];
-      if (rList is List) {
-        for (final r in _maps(rList)) {
-          final id = r['id'];
-          if (id is! String || id.isEmpty || dead('ch:$aid:$id', ts(r))) continue;
-          final i = charIndex[id];
-          if (i == null) {
-            charIndex[id] = merged.length;
-            merged.add(r);
-            bookCharsChanged = true;
-          } else if (ts(r) > ts(merged[i])) {
-            final oldAv = merged[i]['localAvatar'];
-            final newAv = r['localAvatar'];
-            if (oldAv is String && oldAv.isNotEmpty && oldAv != newAv) removedCharAvatars.add(oldAv);
-            merged[i] = r;
-            bookCharsChanged = true;
-          }
+      for (final row in validRows(remoteChars[aid], (row) => validCharacter(row, aid))) {
+        final r = _normalizedCharacter(row);
+        final id = r['id'] as String;
+        if (dead('ch:$aid:$id', ts(r))) continue;
+        final i = charIndex[id];
+        // WebDAV 只同步人物资料，不传裁剪文件。文件名仅在创建它的设备上有意义。
+        if (i == null) {
+          charIndex[id] = merged.length;
+          merged.add({...r, 'localAvatar': ''});
+          bookCharsChanged = true;
+        } else if (ts(r) > ts(merged[i])) {
+          merged[i] = {...r, 'localAvatar': merged[i]['localAvatar'] ?? ''};
+          bookCharsChanged = true;
         }
       }
       if (bookCharsChanged) {
@@ -633,7 +799,7 @@ class SyncMerge {
         final aid = '${e.key}';
         if (e.value is! Map) continue;
         // 1.6.0 导入的本地书（书号 local:）在别的设备上也打不开，旧版本设备同步过来的不再加进书架
-        if (aid.startsWith('local:')) continue;
+        if (_isLocalBook(aid)) continue;
         final r = Map<String, dynamic>.from(e.value as Map);
         final rAdded = (r['added'] as int?) ?? 0;
         final rTs = (r['ts'] as int?) ?? 0;
@@ -707,12 +873,13 @@ class SyncMerge {
       final key = '${e.key}'; // lib:<分类 id>
       final catKey = key.startsWith('lib:') ? 'lib:${catIdMap[key.substring(4)] ?? key.substring(4)}' : key;
       if (_box.get('shelfOrder:$catKey') == null && !puts.containsKey('shelfOrder:$catKey') && e.value is List) {
-        puts['shelfOrder:$catKey'] = (e.value as List).cast<String>();
+        puts['shelfOrder:$catKey'] = (e.value as List).whereType<String>().where((aid) => !_isLocalBook(aid)).toList();
       }
     }
 
     // 分卷目录与卷封面（含手动挑过 / 裁剪过的 #crop= 封面，手动挑的优先于自动挑的）
     for (final e in ((remote['vols'] as Map?) ?? const {}).entries) {
+      if (_isLocalBook(e.key)) continue;
       final l = _box.get('vols:${e.key}') as List?;
       final r = e.value;
       // 格式不对的整本跳过，免得写进本机后 [Volumes.of] 每次读都出错
@@ -723,6 +890,7 @@ class SyncMerge {
     final rVcover = (remote['vcover'] as Map?) ?? const {};
     final rVpick = (remote['vpick'] as Map?) ?? const {};
     for (final aid in {...rVcover.keys.map((k) => '$k'), ...rVpick.keys.map((k) => '$k')}) {
+      if (_isLocalBook(aid)) continue;
       final lPickOrig = ((_box.get('vpick:$aid') as List?) ?? const []).cast<String>().toSet();
       final lPick = Set<String>.of(lPickOrig);
       final rPick = ((rVpick[aid] as List?) ?? const []).cast<String>().toSet();
@@ -778,6 +946,7 @@ class SyncMerge {
       final localFeedRaw = _box.get('updates');
       final feedMap = <String, Map>{};
       for (final f in [...validRows(localFeedRaw, validUpdate), ...validRows(ru['feed'], validUpdate)]) {
+        if (_isLocalBook(f['aid'])) continue;
         final key = '${f['aid']}:${f['cid']}';
         final old = feedMap[key];
         if (old == null || (f['time'] as int) > (old['time'] as int)) feedMap[key] = f;
@@ -789,6 +958,7 @@ class SyncMerge {
       final known = Map<String, int>.from(((_box.get('updates:known') as Map?) ?? const {}).map((k, v) => MapEntry('$k', v as int)));
       var knownChanged = false;
       for (final e in ((ru['known'] as Map?) ?? const {}).entries) {
+        if (_isLocalBook(e.key) || e.value is! int) continue;
         final k = '${e.key}';
         final rVal = e.value as int;
         if (rVal > (known[k] ?? 0)) {
@@ -801,6 +971,7 @@ class SyncMerge {
       final lSeen = (_box.get('updates:seen') as int?) ?? 0;
       if (rSeen > lSeen) puts['updates:seen'] = rSeen;
       for (final e in ((ru['at'] as Map?) ?? const {}).entries) {
+        if (_isLocalBook(e.key) || !validMillis(e.value)) continue;
         final k = 'updates:at:${e.key}';
         final rAt = e.value as int;
         final lAt = (_box.get(k) as int?) ?? 0;
@@ -851,32 +1022,31 @@ class SyncMerge {
     final statsKey = 'sync:stats:${remote['device']}';
     final statsAtKey = 'sync:statsAt:${remote['device']}';
     final at = remote['at'] as int?;
-    final previousAt = _box.get(statsAtKey) as int?;
-    final storedStats = _box.get(statsKey) as String?;
+    final previousAt = _box.get(statsAtKey);
+    final storedStats = _box.get(statsKey);
     // 手动导入时，升级前未记时间的已有记录无法证明比备份旧，保留至下一次直接从来源设备拉取。
     final acceptStats = remote['stats'] is Map &&
-        (previousAt == null ? !fromBackup || storedStats == null || storedStats == '{}' : at != null && at >= previousAt);
+        (previousAt is! int ? !fromBackup || storedStats == null || storedStats == '{}' : at != null && at >= previousAt);
     // 即使忽略较旧的统计正文，新的删除墓碑仍应作用于已保存的统计。
-    final stats = acceptStats ? Map<String, dynamic>.from(remote['stats'] as Map) :
-        (storedStats != null ? Map<String, dynamic>.from(jsonDecode(storedStats) as Map) : <String, dynamic>{});
+    final source = acceptStats ? remote['stats'] as Map : (storedStats is String ? _decodeStats(statsKey, storedStats) : const {});
     final purged = Map<String, int>.from((_box.get('stats:purged') as Map?) ?? const {});
-    final purge = <String, int>{};
-    for (final e in tomb.entries.where((e) => e.key.startsWith('stats:'))) {
-      final aid = e.key.substring(6);
-      ReadingStats.stripBook(stats, aid, before: e.value);
-      if (e.value > (purged[aid] ?? 0)) purge[aid] = e.value;
+    final cutoffs = {for (final e in tomb.entries) if (e.key.startsWith('stats:')) e.key.substring(6): e.value};
+    final purge = {for (final e in cutoffs.entries) if (e.value > (purged[e.key] ?? 0)) e.key: e.value};
+    var statsChanged = false;
+    if (source != null) {
+      final stats = Map<String, dynamic>.from(source);
+      ReadingStats.stripBooks(stats, cutoffs);
+      if (acceptStats && at != null && at != previousAt) puts[statsAtKey] = at;
+      final encodedStats = jsonEncode(stats);
+      statsChanged = storedStats != encodedStats;
+      if (statsChanged) puts[statsKey] = encodedStats;
     }
-    if (acceptStats && at != null && at != previousAt) puts[statsAtKey] = at;
-    final encodedStats = jsonEncode(stats);
-    final statsChanged = _box.get(statsKey) != encodedStats;
-    if (statsChanged) puts[statsKey] = encodedStats;
 
     // 删除和写入放在最后一起做：前面出错时本机什么都没改
     dels.removeAll(puts.keys);
     puts.removeWhere((key, value) => key != 'lib:books' && _deepEquals(_box.get(key), value));
     dels.removeWhere((k) => !_box.containsKey(k));
     if (puts.isEmpty && dels.isEmpty && purge.isEmpty && removedCharAvatars.isEmpty && readAfter.isEmpty) {
-      await avatar.cleanup?.call();
       return false;
     }
 
@@ -887,12 +1057,10 @@ class SyncMerge {
     if (rulesChanged) ReplaceRules.notifyChanged();
     if (highlightsChanged) HighlightStore.notifyChanged();
     if (puts.containsKey('lib:books')) PageStore.invalidateLooseCount();
-    await avatar.cleanup?.call();
     if (removedCharAvatars.isNotEmpty) {
       final keptAvatars = <String>{
         for (final k in _keys('chars:'))
-          for (final item in ((_box.get(k) as List?) ?? const []).whereType<Map>())
-            if (item['localAvatar'] is String && (item['localAvatar'] as String).isNotEmpty) item['localAvatar'] as String,
+          for (final item in validRows(_box.get(k), (_) => true)) ?attachmentName(item['localAvatar']),
       };
       for (final fileName in removedCharAvatars) {
         if (!keptAvatars.contains(fileName)) {
@@ -901,10 +1069,7 @@ class SyncMerge {
       }
     }
     // 先删本机的再记「删过了」：中途被打断的话下次合并会再删一次（按日期删，重复删没有副作用）
-    for (final MapEntry(key: aid, value: at) in purge.entries) {
-      await ReadingStats.purgeLocal(aid, before: at);
-      await forgetBookStats(aid, at);
-    }
+    if (purge.isNotEmpty) await purgeBookStats(purge, alreadyStripped: statsKey);
     for (final aid in changedReadAids) {
       await Volumes.refreshDone(aid);
     }
@@ -923,6 +1088,7 @@ class SyncMerge {
     final notes = remote['notes'] as Map? ?? const {};
     final metadata = remote['noteMeta'] as Map? ?? const {};
     for (final aid in {...notes.keys, ...metadata.keys}) {
+      if (_isLocalBook(aid)) continue;
       final texts = notes[aid] as Map? ?? const {};
       final versions = metadata[aid] as Map? ?? const {};
       final localTexts = _box.get('notes:$aid');
@@ -986,31 +1152,59 @@ class SyncMerge {
     }
   }
 
-  /// 对方的头像比本机新就换上（文件先写好，旧文件等数据库写完再删）。
-  /// 返回要写入、删除的键，和写入成功后清理旧头像文件的回调。
-  static Future<({Map<String, Object?> puts, Set<String> dels, Future<void> Function()? cleanup})> _mergeAvatar(Map<String, dynamic> remote) async {
+  static Future<bool> validAvatar(Uint8List bytes) async => await resizeAvatarBytes(bytes, resize: false) != null;
+
+  static Future<Directory> _avatarDirectory() async {
+    try {
+      return Directory(p.join((await getApplicationSupportDirectory()).path, 'avatar'));
+    } catch (_) {
+      return Directory(p.join(Directory.systemTemp.path, 'ark_avatar'));
+    }
+  }
+
+  /// 仅无文件且无内嵌数据的记录表示明确删除。下载缺失、解码或写盘失败均不推进版本。
+  static Future<_AvatarChange> _mergeAvatar(Map<String, dynamic> remote) async {
     const none = (puts: <String, Object?>{}, dels: <String>{}, cleanup: null);
     if (kIsWeb || !AppPrefs.read(P.syncAvatar, true) || remote['avatar'] is! Map) return none;
     final ra = remote['avatar'] as Map;
     final previousPath = _box.get('avatar') as String?;
-    final rTs = (ra['ts'] as int?) ?? 0;
+    final rTs = ra['ts'];
     final lTs = (_box.get('avatar:ts') as int?) ?? 0;
-    if (rTs <= lTs) return none;
-    final data = ra['data'] as String?;
-    if (data == null && ra['file'] != null) return none; // 导入的备份文件不带图片，保持原样
-    if (data == null || data.isEmpty) return (puts: <String, Object?>{'avatar:ts': rTs}, dels: {'avatar'}, cleanup: null);
-    try {
-      final bytes = base64Decode(data);
-      final ext = p.extension('a${(ra['ext'] as String?) ?? '.png'}'); // 来自外部，只取扩展名
-      Directory dir;
-      try {
-        dir = Directory(p.join((await getApplicationSupportDirectory()).path, 'avatar'));
-      } catch (_) {
-        dir = Directory(p.join(Directory.systemTemp.path, 'ark_avatar'));
+    if (rTs is! int || !validMillis(rTs) || rTs <= lTs) return none;
+    final remoteFile = attachmentName(ra['file']);
+    if (ra.containsKey('file') && remoteFile == null) return none;
+    if (!ra.containsKey('data')) {
+      if (remoteFile != null) return none; // JSON 备份不带图片。
+      Future<void> cleanup() async {
+        if (previousPath == null) return;
+        try {
+          final dir = await _avatarDirectory();
+          if (_box.get('avatar:ts') == rTs && _box.get('avatar') == null && p.equals(p.dirname(previousPath), dir.path)) {
+            await File(previousPath).delete();
+          }
+        } catch (e) {
+          debugPrint('清理旧头像失败：$e');
+        }
       }
+      return (puts: <String, Object?>{'avatar:ts': rTs}, dels: {'avatar', 'sync:avatarUp', 'sync:avatarFile'}, cleanup: cleanup);
+    }
+    try {
+      final data = ra['data'];
+      final Uint8List bytes;
+      if (data is Uint8List) {
+        bytes = data; // WebDAV 取得的原始字节，不再来回转 Base64。
+      } else if (data is String && data.length <= ((avatarSourceMaxBytes + 2) ~/ 3) * 4) {
+        bytes = base64Decode(data);
+      } else {
+        return none;
+      }
+      final checked = await resizeAvatarBytes(bytes, resize: false);
+      if (checked == null) return none;
+      final reusable = remoteFile != null && identical(checked.bytes, bytes);
+      final dir = await _avatarDirectory();
       await dir.create(recursive: true);
-      final dest = File(p.join(dir.path, 'remote_${DateTime.now().microsecondsSinceEpoch}_${Random.secure().nextInt(1 << 30)}$ext'));
-      await writeFileAtomic(dest, bytes);
+      final dest = File(p.join(dir.path, 'remote_${DateTime.now().microsecondsSinceEpoch}_${Random.secure().nextInt(1 << 30)}${checked.ext}'));
+      await writeFileAtomic(dest, checked.bytes);
       Future<void> cleanup() async {
         try {
           final active = _box.get('avatar');
@@ -1028,12 +1222,10 @@ class SyncMerge {
         puts: <String, Object?>{
           'avatar': dest.path,
           'avatar:ts': rTs,
-          if (ra['file'] is String) ...{
-            'sync:avatarUp': rTs,
-            'sync:avatarFile': p.basename(ra['file'] as String),
-          },
+          if (reusable) ...{'sync:avatarUp': rTs, 'sync:avatarFile': remoteFile},
         },
-        dels: <String>{},
+        // 内嵌或已转码的旧文件需要重新发布，不能继续引用不兼容的远端原图。
+        dels: reusable ? <String>{} : {'sync:avatarUp', 'sync:avatarFile'},
         cleanup: cleanup,
       );
     } catch (e, st) {
@@ -1049,33 +1241,64 @@ class SyncMerge {
     tomb['stats:$aid'] = cutoff;
     // 先持久化删除意图，再按原时间清理各来源。写到一半退出时完成标记仍落后。
     if ((_box.get('sync:tomb') as Map?)?['stats:$aid'] != cutoff) await _box.put('sync:tomb', tomb);
-    for (final k in _keys('sync:stats:').toList()) {
-      final old = _box.get(k) as String;
-      final stats = Map<String, dynamic>.from(jsonDecode(old) as Map);
-      ReadingStats.stripBook(stats, aid, before: cutoff);
+    await _purgeSources({aid: cutoff});
+  }
+
+  /// 合并和启动恢复共用。先回放可重试的本机清理日志，再按来源清理，全部成功才推进完成标记。
+  static Future<void> purgeBookStats(Map<String, int> cutoffs, {String? alreadyStripped}) async {
+    for (final e in cutoffs.entries) {
+      await ReadingStats.purgeLocal(e.key, before: e.value);
+    }
+    await _purgeSources(cutoffs, alreadyStripped: alreadyStripped);
+  }
+
+  static Future<void> _purgeSources(Map<String, int> cutoffs, {String? alreadyStripped}) async {
+    final writes = <String, Object?>{};
+    for (final key in _keys('sync:stats:')) {
+      if (key == alreadyStripped) continue;
+      final raw = _box.get(key);
+      if (raw is! String) continue;
+      final source = _decodeStats(key, raw);
+      if (source == null) continue;
+      final stats = Map<String, dynamic>.of(source);
+      ReadingStats.stripBooks(stats, cutoffs);
       final next = jsonEncode(stats);
-      if (next != old) await _box.put(k, next);
+      if (next != raw) writes[key] = next;
     }
     final purged = Map<String, int>.from((_box.get('stats:purged') as Map?) ?? const {});
-    if (at > (purged[aid] ?? 0)) await _box.put('stats:purged', purged..[aid] = at);
+    for (final e in cutoffs.entries) {
+      if (e.value > (purged[e.key] ?? 0)) {
+        purged[e.key] = e.value;
+        writes['stats:purged'] = purged;
+      }
+    }
+    if (writes.isNotEmpty) await _box.putAll(writes);
   }
 
   /// 其他设备的统计（设备 → 内容），统计页把它们加到本机数据上。
   /// 统计页一次构建要调用几百次：原文没变就复用解码结果（只读，调用方不要改）。
   static Iterable<Map<String, dynamic>> otherStats() => [
-    for (final k in _keys('sync:stats:')) _decodeStats(k, _box.get(k) as String),
+    for (final k in _keys('sync:stats:'))
+      if (_box.get(k) case final String raw) ?_decodeStats(k, raw),
   ];
 
-  static final _statsCache = <String, (String, Map<String, dynamic>)>{};
+  static final _statsCache = <String, (String, Map<String, dynamic>?)>{};
 
   /// 释放其他设备阅读统计的内存解码缓存。
   static void evictMemory() => _statsCache.clear();
 
-  static Map<String, dynamic> _decodeStats(String key, String raw) {
+  static Map<String, dynamic>? _decodeStats(String key, String raw) {
     final hit = _statsCache[key];
     if (hit != null && hit.$1 == raw) return hit.$2;
-    final m = Map<String, dynamic>.from(jsonDecode(raw) as Map);
-    _statsCache[key] = (raw, m);
-    return m;
+    try {
+      final m = Map<String, dynamic>.from(jsonDecode(raw) as Map);
+      validateSyncStats(m);
+      _statsCache[key] = (raw, m);
+      return m;
+    } catch (_) {
+      // 旧备份可含损坏的其他设备统计。保留原文供下次同步修复，避免统计页崩溃。
+      _statsCache[key] = (raw, null);
+      return null;
+    }
   }
 }

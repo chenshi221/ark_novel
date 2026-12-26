@@ -20,6 +20,7 @@ class PaginateCache {
   static const int maxHeadingEntries = 32;
 
   static final _pages = <Object, List<int>>{};
+  // 标题自然高度按标题和版面缓存，正文首行高度仅按字体样式缓存，两者共用容量上限。
   static final _headings = <Object, double>{};
 
   static TextStyle normalizeStyle(TextStyle style) => style.copyWith(color: const Color(0xFF000000));
@@ -45,7 +46,7 @@ class PaginateCache {
 
   /// 缓存章节标题高度（LRU 上限 [maxHeadingEntries]）。
   static double headingHeightCached(String title, TextStyle body, double width, {TitleOptions options = defaultTitleOptions}) {
-    if (title.trim().isEmpty) return 0;
+    if (!width.isFinite || width <= 0 || title.trim().isEmpty) return 0;
     final layoutStyle = normalizeStyle(body);
     final key = (title, layoutStyle, width, options);
     final hit = _headings.remove(key);
@@ -55,11 +56,24 @@ class PaginateCache {
     return _headings[key] = h;
   }
 
-  /// 默认章首沿用自然高度。新预置在矮窗口中为首行正文留位，显示端按同一高度缩放。
+  /// 分页的所有章首都给固定行高的正文至少留一行，滚动模式仍按自然高度展示。
   static double pageHeadingHeight(String title, TextStyle body, Size size, TitleOptions options) {
+    if (!size.isFinite || size.isEmpty) return 0;
     final natural = headingHeightCached(title, body, size.width, options: options);
-    if (options.style == 0) return natural;
-    final line = ((body.fontSize ?? 18) * (body.height ?? 1.0)).ceilToDouble() + 1;
+    if (natural == 0) return 0;
+    final style = normalizeStyle(body);
+    var line = _headings.remove(style);
+    if (line == null) {
+      final probe = TextPainter(
+        text: TextSpan(text: '国', style: style),
+        textDirection: TextDirection.ltr,
+        strutStyle: StrutStyle.fromTextStyle(style, forceStrutHeight: true),
+      )..layout();
+      line = probe.height.ceilToDouble() + 1;
+      probe.dispose();
+      if (_headings.length >= maxHeadingEntries) _headings.remove(_headings.keys.first);
+    }
+    _headings[style] = line;
     return math.min(natural, math.max(0, size.height - line));
   }
 
@@ -76,6 +90,7 @@ class PaginateCache {
     TextAlign textAlign = TextAlign.start,
     int indent = 2,
   }) {
+    if (!size.isFinite || size.isEmpty) return null;
     if (text.isEmpty) return const [0];
     final layoutStyle = normalizeStyle(style);
     final head = firstTop ?? pageHeadingHeight(title, layoutStyle, size, options);
@@ -110,7 +125,7 @@ class PaginateCache {
     TextAlign textAlign = TextAlign.start,
     int indent = 2,
   }) {
-    if (text.isEmpty) return const [0];
+    if (text.isEmpty || !size.isFinite || size.isEmpty) return const [0];
     final layoutStyle = normalizeStyle(style);
     final head = firstTop ?? pageHeadingHeight(title, layoutStyle, size, options);
     final key = _pageKey(
@@ -220,7 +235,7 @@ List<int> paginate(
   double firstTop = 0,
   double paragraphSpacing = 0,
 }) {
-  if (text.isEmpty) return [0];
+  if (text.isEmpty || !size.isFinite || size.isEmpty) return [0];
   if (paragraphSpacing > 0) {
     return _paginateParagraphs(text, style, size,
         textAlign: textAlign, indent: indent, textDirection: textDirection, strut: strut, firstTop: firstTop, paragraphSpacing: paragraphSpacing);
@@ -240,9 +255,12 @@ List<int> _paginateRange(String text, TextStyle style, Size size,
   for (final line in painter.computeLineMetrics()) {
     final bottom = line.baseline + line.descent;
     if (bottom - pageTop > size.height && line.baseline - line.ascent > pageTop) {
-      pageTop = line.baseline - line.ascent;
-      final offset = painter.getPositionForOffset(Offset(0, pageTop + line.height / 2)).offset;
-      if (offset > starts.last) starts.add(offset);
+      final top = line.baseline - line.ascent;
+      final offset = painter.getPositionForOffset(Offset(0, top + line.height / 2)).offset;
+      // 超高标题挤到首行或末尾换行产生空行时，不能只移动页顶却不记录断点。
+      if (offset <= starts.last || offset >= text.length) continue;
+      pageTop = top;
+      starts.add(offset);
     }
   }
   painter.dispose();
@@ -283,10 +301,11 @@ List<int> _paginateChunked(String text, TextStyle style, Size size,
       final top = yOffset + line.baseline - line.ascent;
       final bottom = yOffset + line.baseline + line.descent;
       if (bottom - pageTop > size.height && top > pageTop) {
-        pageTop = top;
         final localOffset = painter.getPositionForOffset(Offset(0, (line.baseline - line.ascent) + line.height / 2)).offset;
         final offset = chunkStart + localOffset;
-        if (offset > starts.last) starts.add(offset);
+        if (offset <= starts.last || offset >= len) continue;
+        pageTop = top;
+        starts.add(offset);
       }
     }
     if (lines.isNotEmpty) {
@@ -355,9 +374,9 @@ List<int> _paginateParagraphs(
     if (singleTop != null && singleBottom != null && _canSkipSingleLineLayout(text, pStart, pEnd, maxCharAdvance, size.width)) {
       final top = yOffset + singleTop;
       final bottom = yOffset + singleBottom;
-      if (bottom - pageTop > size.height && top > pageTop) {
+      if (bottom - pageTop > size.height && top > pageTop && pStart > starts.last) {
         pageTop = top;
-        if (pStart > starts.last) starts.add(pStart);
+        starts.add(pStart);
       }
       yOffset += singleBottom;
     } else {
@@ -374,10 +393,11 @@ List<int> _paginateParagraphs(
         final top = yOffset + line.baseline - line.ascent;
         final bottom = yOffset + line.baseline + line.descent;
         if (bottom - pageTop > size.height && top > pageTop) {
-          pageTop = top;
           final localOffset = para.isEmpty ? 0 : painter.getPositionForOffset(Offset(0, (line.baseline - line.ascent) + line.height / 2)).offset;
           final offset = pStart + localOffset;
-          if (offset > starts.last) starts.add(offset);
+          if (offset <= starts.last || offset >= len) continue;
+          pageTop = top;
+          starts.add(offset);
         }
       }
       if (lines.isNotEmpty) {
@@ -452,7 +472,8 @@ bool _hasSpeakable(String text, int start, int end) {
         (cu >= 0x30 && cu <= 0x39) ||
         (cu >= 0x41 && cu <= 0x5A) ||
         (cu >= 0x61 && cu <= 0x7A) ||
-        (cu >= 0x3040 && cu <= 0x30FF) ||
+        (cu >= 0x3041 && cu <= 0x3096) ||
+        (cu >= 0x30A1 && cu <= 0x30FA) ||
         (cu >= 0x3400 && cu <= 0x4DBF) ||
         (cu >= 0xAC00 && cu <= 0xD7AF) ||
         (cu >= 0xFF10 && cu <= 0xFF19) ||

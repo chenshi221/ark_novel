@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data' show BytesBuilder;
 
 import 'package:dio/dio.dart';
 import 'package:dio/io.dart';
@@ -44,7 +45,11 @@ class WebDavFileEntry {
   final String? lastModified;
   final int? contentLength;
 
-  /// 用于变更检测的稳定指纹：优先使用 ETag，否则使用 `lastModified + contentLength`。
+  /// 只有带引号的强 ETag 可以长期复用。弱标签、非标准标签和时间戳都需要定期复核。
+  bool get hasStrongEtag => _strongEtag.hasMatch(etag?.trim() ?? '');
+  static final _strongEtag = RegExp(r'^"[^"\x00-\x20\x7f]*"$');
+
+  /// 用于变更检测的指纹：优先使用 ETag，否则使用 `lastModified + contentLength`。
   String? get fingerprint {
     final e = etag?.trim();
     if (e != null && e.isNotEmpty) return 'etag:$e';
@@ -231,7 +236,7 @@ _XmlNode _parseXmlRoot(String input) {
 String? _property(_XmlNode element, String name) => element.getElement(name, namespaceUri: _dav)?.innerText.trim();
 
 /// 只读取 DAV multistatus 中成功 propstat 的属性。
-List<WebDavFileEntry> parseWebDavFileEntries(String xml) {
+List<WebDavFileEntry> parseWebDavFileEntries(String xml, {Uri? collection, void Function(String)? onFailure, void Function(String)? onAvatar}) {
   final _XmlNode root;
   try {
     root = _parseXmlRoot(xml);
@@ -240,13 +245,32 @@ List<WebDavFileEntry> parseWebDavFileEntries(String xml) {
   }
   if (root.local != 'multistatus' || root.namespaceUri != _dav) throw const SyncException('WebDAV 响应缺少 DAV multistatus');
   final entries = <WebDavFileEntry>[];
+  String directoryPath(Uri uri) => _decodeHref(uri.normalizePath().path).replaceFirst(RegExp(r'/+$'), '');
+  final requested = collection == null ? null : directoryPath(collection);
   for (final response in root.findElements('response', namespaceUri: _dav)) {
     final href = _property(response, 'href');
     if (href == null || href.isEmpty) throw const SyncException('WebDAV 目录条目缺少 href');
-    final path = _decodeHref(href);
-    if (!path.endsWith('.json')) continue;
+    final uri = Uri.tryParse(href);
+    final path = _decodeHref(uri?.path ?? href);
+    final name = path.split('/').last;
     final status = _property(response, 'status');
-    if (status != null && !_successfulStatus.hasMatch(status)) continue;
+    final success = status == null || _successfulStatus.hasMatch(status);
+    // 207 只表示收到多项结果。目录本身失败时，整份列表都不能用于上传或清理。
+    if (collection == null ? name.isEmpty : uri != null && directoryPath(collection.resolveUri(uri)) == requested) {
+      if (!success) {
+        final code = RegExp(r'^HTTP/\S+\s+(\d{3})\b').firstMatch(status)?.group(1);
+        throw SyncException('WebDAV 无法读取同步目录（$status）', statusCode: int.tryParse(code ?? ''));
+      }
+      continue;
+    }
+    if (name.endsWith('.avatar') && success) onAvatar?.call(name);
+    if (!name.endsWith('.json')) continue;
+    // response 的失败针对整个文件；propstat 的失败可能只表示某项可选属性不存在。
+    if (!success) {
+      if (onFailure == null) throw SyncException('WebDAV 无法读取 $name（$status）');
+      onFailure(name);
+      continue;
+    }
     String? etag;
     String? modified;
     int? length;
@@ -258,7 +282,7 @@ List<WebDavFileEntry> parseWebDavFileEntries(String xml) {
       modified ??= _property(prop, 'getlastmodified');
       length ??= int.tryParse(_property(prop, 'getcontentlength') ?? '');
     }
-    entries.add(WebDavFileEntry(name: path.split('/').last, etag: etag, lastModified: modified, contentLength: length));
+    entries.add(WebDavFileEntry(name: name, etag: etag, lastModified: modified, contentLength: length));
   }
   return entries;
 }
@@ -378,7 +402,11 @@ class WebDavClient {
     ResponseType responseType = ResponseType.plain,
   }) {
     final uri = Uri.tryParse(url);
-    if (uri == null || uri.host.isEmpty) throw const SyncException('WebDAV 地址无效');
+    final base = Uri.tryParse(baseUrl);
+    if (uri == null || base == null || uri.host.isEmpty || uri.userInfo.isNotEmpty ||
+        uri.scheme != base.scheme || uri.host != base.host || uri.port != base.port) {
+      throw const SyncException('WebDAV 地址无效');
+    }
     final loopback = const {'localhost', '127.0.0.1', '::1'}.contains(uri.host);
     if (uri.scheme != 'https' && !(uri.scheme == 'http' && (loopback || allowInsecureHttp || isLanHost(uri.host)))) {
       throw const SyncException('WebDAV 传输凭据需要 HTTPS（局域网地址除外）');
@@ -415,7 +443,7 @@ class WebDavClient {
 
   void _checkDirectory(Response<String> response) {
     ensureOk(response, '连接');
-    parseWebDavFileEntries(response.data ?? '');
+    parseWebDavFileEntries(response.data ?? '', collection: response.requestOptions.uri);
   }
 
   /// 测试连接并确保目标同步目录存在：目录不存在时逐级 `MKCOL` 创建。
@@ -444,14 +472,14 @@ class WebDavClient {
 
   /// 直接 `PROPFIND Depth: 1` 列出同步目录中的所有 `*.json` 文件及其元数据（`etag`/`lastModified`/`contentLength`）。
   /// 若目标目录不存在（HTTP 404）则按需调用 [ensureDirectory] 逐级建目录后重试，平时省去 1 次 `Depth: 0` RTT。
-  Future<List<WebDavFileEntry>> listJsonFileEntries({bool ensureDirOn404 = true}) async {
+  Future<List<WebDavFileEntry>> listJsonFileEntries({bool ensureDirOn404 = true, void Function(String)? onFailure, void Function(String)? onAvatar}) async {
     var r = await _request<String>('PROPFIND', dirUrl, headers: {'Depth': '1'});
     if (r.statusCode == 404 && ensureDirOn404) {
       await ensureDirectory();
       r = await _request<String>('PROPFIND', dirUrl, headers: {'Depth': '1'});
     }
     ensureOk(r, '读取目录');
-    return parseWebDavFileEntries(r.data ?? '');
+    return parseWebDavFileEntries(r.data ?? '', collection: r.requestOptions.uri, onFailure: onFailure, onAvatar: onAvatar);
   }
 
   /// 列出同步目录中的所有 `*.json` 文件名。
@@ -460,8 +488,8 @@ class WebDavClient {
   ];
 
   /// 读取纯文本文件；[allowNotFound] 为 true 时 HTTP 404 返回 null。
-  Future<String?> getText(String fileName, {required String what, bool allowNotFound = false}) async {
-    final r = await _request<String>('GET', '$dirUrl${Uri.encodeComponent(fileName)}');
+  Future<String?> getText(String fileName, {required String what, bool allowNotFound = false, String? ifMatch}) async {
+    final r = await _request<String>('GET', '$dirUrl${Uri.encodeComponent(fileName)}', headers: {HttpHeaders.ifMatchHeader: ?ifMatch});
     if (allowNotFound && r.statusCode == 404) return null;
     ensureOk(r, what);
     return r.data ?? '';
@@ -469,6 +497,10 @@ class WebDavClient {
 
   /// 上传 JSON 文本文件。
   Future<void> putJson(String fileName, String body, {String what = '上传'}) async {
+    await putJsonWithEtag(fileName, body, what: what);
+  }
+
+  Future<WebDavFileEntry> putJsonWithEtag(String fileName, String body, {String what = '上传'}) async {
     final r = await _request<String>(
       'PUT',
       '$dirUrl${Uri.encodeComponent(fileName)}',
@@ -476,22 +508,54 @@ class WebDavClient {
       contentType: 'application/json; charset=utf-8',
     );
     ensureOk(r, what);
+    return WebDavFileEntry(name: fileName, etag: r.headers.value(HttpHeaders.etagHeader));
   }
 
-  /// 下载二进制文件（如头像）。
-  Future<List<int>> getBytes(String fileName, {String what = '下载'}) async {
-    final r = await _request<List<int>>('GET', '$dirUrl${Uri.encodeComponent(fileName)}', responseType: ResponseType.bytes);
-    ensureOk(r, what);
-    return r.data ?? const [];
+  /// PUT 没有返回版本时，只查询刚写入的资源，不必重新列整个同步目录。
+  Future<WebDavFileEntry?> fileEntry(String fileName) async {
+    final r = await _request<String>('PROPFIND', '$dirUrl${Uri.encodeComponent(fileName)}', headers: {'Depth': '0'});
+    ensureOk(r, '检查上传结果');
+    return parseWebDavFileEntries(r.data ?? '').where((entry) => entry.name == fileName).firstOrNull;
+  }
+
+  /// 下载二进制文件。分块限制实际收到的字节，避免缺失或虚报 Content-Length 时先把整份响应读入内存。
+  Future<List<int>> getBytes(String fileName, {String what = '下载'}) => getBoundedBytes(fileName, what: what);
+
+  Future<Uint8List> getBoundedBytes(String fileName, {String what = '下载', int? maxBytes}) async {
+    final r = await _request<ResponseBody>('GET', '$dirUrl${Uri.encodeComponent(fileName)}', responseType: ResponseType.stream);
+    final body = r.data;
+    final int? size;
+    try {
+      ensureOk(r, what);
+      if (body == null || r.headers.value(Headers.contentTypeHeader)?.split(';').first.trim().toLowerCase() == 'text/html') {
+        throw SyncException('$what失败：WebDAV 返回了无效的文件');
+      }
+      size = int.tryParse(r.headers.value(Headers.contentLengthHeader) ?? '');
+      if (maxBytes != null && size != null && size > maxBytes) throw SyncException('$what失败：文件过大');
+    } catch (_) {
+      await body?.stream.listen(null).cancel();
+      rethrow;
+    }
+    final out = BytesBuilder(copy: false);
+    await for (final chunk in body.stream) {
+      if (maxBytes != null && out.length + chunk.length > maxBytes) throw SyncException('$what失败：文件过大');
+      out.add(chunk);
+    }
+    if (out.isEmpty) throw SyncException('$what失败：文件为空');
+    if (size != null && size != out.length && r.headers.value(HttpHeaders.contentEncodingHeader) == null) {
+      throw SyncException('$what失败：文件长度不符');
+    }
+    return out.takeBytes();
   }
 
   /// 上传二进制文件（如头像）。
-  Future<void> putBytes(String fileName, Uint8List bytes, {String what = '上传'}) async {
+  Future<void> putBytes(String fileName, Uint8List bytes, {String what = '上传', bool createOnly = false}) async {
     final r = await _request<String>(
       'PUT',
       '$dirUrl${Uri.encodeComponent(fileName)}',
       data: Stream.fromIterable([bytes]),
-      contentType: 'application/octet-stream', headers: {Headers.contentLengthHeader: bytes.length},
+      contentType: 'application/octet-stream',
+      headers: {Headers.contentLengthHeader: bytes.length, if (createOnly) HttpHeaders.ifNoneMatchHeader: '*'},
     );
     ensureOk(r, what);
   }

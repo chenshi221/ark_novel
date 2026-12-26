@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb, listEquals;
+import 'package:flutter/foundation.dart' show TargetPlatform, ValueListenable, defaultTargetPlatform, kIsWeb, listEquals, setEquals;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/rendering.dart' show RenderProxyBox, ScrollCacheExtent, ScrollDirection;
 import 'package:flutter/services.dart' show HardwareKeyboard, HapticFeedback, LogicalKeyboardKey;
@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import '../../data/wenku8/wenku8_client.dart' show runInBackground;
 import '../../models/common/wenku8_node.dart';
 import '../app_prefs.dart';
 import '../bookmarks.dart';
@@ -29,6 +30,7 @@ import '../shelf_3d.dart';
 import '../shelf_options.dart';
 import '../shelf_spine.dart';
 import '../shelf_tabs.dart';
+import '../spine/jacket.dart' show shelfBookDataProvider;
 import '../theme.dart';
 import '../theme_doodle.dart';
 import '../theme_squire.dart';
@@ -83,6 +85,16 @@ class BookshelfPage extends ConsumerStatefulWidget {
 
 /// 手动下拉刷新期间由 [_ShelfState._refresh] 合并展示 [LibraryStore.syncNotice]，避免重复弹出两条提示。
 bool _handlingRefreshNotice = false;
+
+// 只有正在按阅读状态筛选或排序的书架需要重排，普通浏览仍由可见书格各自刷新。
+final _readingRevisionProvider = Provider.autoDispose<Object>((ref) {
+  final changes = Hive.box('session').watch().listen((event) {
+    final key = event.key;
+    if (key is String && (key == 'updates:known' || key.startsWith('vols:') || key.startsWith('read:'))) ref.invalidateSelf();
+  });
+  ref.onDispose(changes.cancel);
+  return Object();
+});
 
 class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProviderStateMixin {
   bool _searching = false;
@@ -235,7 +247,31 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
     if (books.isEmpty) return;
     final b = books[math.Random().nextInt(books.length)];
     final o = shelfOptionsFor(ref.read(shelfOptionsProvider), _curTab);
-    context.push(o.display == 3 || o.display == 4 || o.display == 5 ? Routes.volumes(b.aid) : Routes.novel(b.aid));
+    _openAndRefresh(o.display == 3 || o.display == 4 || o.display == 5 ? Routes.volumes(b.aid) : Routes.novel(b.aid), b.aid);
+  }
+
+  // 书格和继续阅读条共用返回后的变更判断，保活分类切回来时也会重新筛选。
+  int _revision = 0;
+
+  Record _bookSnapshot(String aid) => (
+    ReadingProgress.of(aid)?.cid,
+    ReadingProgress.lastRead(aid),
+    ReadState.readView(aid),
+    ChapterCache.count(aid),
+    Bookmarks.bookmarkedCids(aid).length,
+    UpdateStore.known(aid),
+    UpdateStore.updatedAt(aid),
+    Volumes.changes.value,
+    Hive.box('session').get('vols:$aid'),
+  );
+
+  void _openAndRefresh(String route, String aid) {
+    final before = _bookSnapshot(aid);
+    context.push(route).then((_) {
+      if (!mounted) return;
+      if (_bookSnapshot(aid) == before) return;
+      setState(() => _revision++);
+    });
   }
 
   /// 只检查当前标签里的书的更新
@@ -339,18 +375,18 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
       titleSpacing: singleRowHeader ? 8 : null,
       foregroundColor: scene ? RuinsColors.of(context).ink : null,
       flexibleSpace: scene ? Column(children: [Expanded(child: RuinsScene(animate: sceneMotion, horizon: 0.86, ceiling: 0.5)), const SizedBox(height: 42)]) : null,
-      title: AppCrossfade(
-        alignment: Alignment.centerLeft,
-        duration: AppMotion.fast,
-        child: _searching
-            ? KeyedSubtree(key: const ValueKey('shelf-search'), child: searchField)
-            : (singleRowHeader
-                  ? KeyedSubtree(
-                      key: const ValueKey('shelf-tabs'),
-                      child: _tabStripBody(tabs, tc, lib, counts: tabCounts, perCat: perCat, height: 52, padding: const EdgeInsets.symmetric(horizontal: 6)),
-                    )
-                  : KeyedSubtree(key: const ValueKey('shelf-title'), child: Text('书架 · ${lib.books.length}'))),
-      ),
+      // 宽屏搜索会把同一条标签栏搬到 bottom，不能让 AnimatedSwitcher 同时保留旧标签栏。
+      title: singleRowHeader
+          ? _searching
+              ? searchField
+              : _tabStripBody(tabs, tc, lib, counts: tabCounts, perCat: perCat, height: 52, padding: const EdgeInsets.symmetric(horizontal: 6))
+          : AppCrossfade(
+              alignment: Alignment.centerLeft,
+              duration: AppMotion.fast,
+              child: _searching
+                  ? KeyedSubtree(key: const ValueKey('shelf-search'), child: searchField)
+                  : KeyedSubtree(key: const ValueKey('shelf-title'), child: Text('书架 · ${lib.books.length}')),
+            ),
       actions: [
         IconButton(
           tooltip: hz(context, _searching ? '关闭搜索' : '搜索书架'),
@@ -420,10 +456,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
       },
       child: Scaffold(
         resizeToAvoidBottomInset: false, // 外层主界面已经让开了键盘，这里再让一次，书架只剩上面一小截
-        appBar: PreferredSize(
-          preferredSize: appBar.preferredSize,
-          child: ExcludeFocus(excluding: o.display == 5 && !_searching, child: appBar),
-        ),
+        appBar: appBar,
         body: Stack(
           children: [
             Positioned.fill(
@@ -438,6 +471,8 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
                         key: ValueKey(c.id),
                         catId: c.id,
                         activeTab: _activeTab,
+                        onOpen: _openAndRefresh,
+                        revision: _revision,
                         searching: _searching,
                         topInset: _resumeHeight,
                         resumeEnabled: resumeForDisplay,
@@ -452,7 +487,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
                 top: 0,
                 left: 0,
                 right: 0,
-                child: _ResumeBar(hidden: _resumeHidden, onHeight: _setResumeHeight),
+                child: _ResumeBar(hidden: _resumeHidden, onHeight: _setResumeHeight, onOpen: _openAndRefresh),
               ),
           ],
         ),
@@ -517,6 +552,7 @@ class _ShelfTabStrip extends ConsumerWidget {
         ref.watch(appPrefProvider('shelf.tab.${c.id}'));
       }
     }
+    if (query.isNotEmpty && tabs.any((c) => shelfOptionsFor(opts, c.id).unread != 0)) ref.watch(_readingRevisionProvider);
     final showCounts = counts || query.isNotEmpty;
     final tabNums = query.isNotEmpty
         ? {for (final c in tabs) c.id: _countMatching(shelfBooksIn(lib, c.id), shelfOptionsFor(opts, c.id), query)}

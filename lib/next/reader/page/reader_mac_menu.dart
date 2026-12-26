@@ -249,7 +249,7 @@ extension _MacReaderMenu on _ReaderPageState {
   }) {
     final fg = palette.fg;
     final autoActive = _autoScroll.isActive;
-    final marked = Bookmarks.has(widget.aid, _cid, _offset);
+    final marked = _bookmarked;
     MenuItemButton item(IconData icon, String label, VoidCallback onPressed, {Key? key}) => MenuItemButton(
       key: key,
       leadingIcon: Icon(icon, size: 18, color: fg.withValues(alpha: 0.8)),
@@ -328,6 +328,7 @@ extension _MacReaderMenu on _ReaderPageState {
       // 手机让开底部手势条
       padding: EdgeInsets.only(bottom: phone ? MediaQuery.paddingOf(context).bottom + 10 : bottomPad + 14),
       child: Column(
+        key: _macBottomKey,
         mainAxisSize: MainAxisSize.min,
         children: [
           ValueListenableBuilder<bool>(
@@ -350,7 +351,6 @@ extension _MacReaderMenu on _ReaderPageState {
           // 手机上加载中也要能点目录、设置，只是先不显示进度
           if (content.hasValue || phone)
             SizedBox(
-              key: _macBottomKey,
               width: boxWidth,
               child: _MacGlass(
                 key: const ValueKey('reader_mac_progress'),
@@ -483,69 +483,68 @@ extension _MacReaderSidebar on _ReaderPageState {
     required NovelPage? novel,
     required BookCharacter? character,
   }) {
+    if (!_sidebarOpen && _sidebarSlide.isDismissed) return const SizedBox.shrink();
+    final size = MediaQuery.sizeOf(context);
+    final width = math.min(_ReaderPageState._sidebarWidth - 40, size.width - 40);
+    final fg = palette.fg;
+    // 目录、封面和人物卡片在动画期间复用。只让淡入与滑动组件监听曲线，退场后卸载侧栏。
     return AnimatedBuilder(
       animation: _sidebarSlide,
-      builder: (context, _) {
-        if (_sidebarSlide.isDismissed) return const SizedBox.shrink();
-        final t = CurvedAnimation(parent: _sidebarSlide, curve: AppMotion.decelerate, reverseCurve: Curves.easeIn);
-        final size = MediaQuery.sizeOf(context);
-        final width = math.min(_ReaderPageState._sidebarWidth - 40, size.width - 40);
-        final fg = palette.fg;
-        return Stack(
-          children: [
-            // 点侧栏外面收起
-            Positioned.fill(
-              child: GestureDetector(
-                key: const ValueKey('reader_sidebar_barrier'),
-                behavior: HitTestBehavior.opaque,
-                onTap: () => _setSidebar(false),
-              ),
+      builder: (context, child) => _sidebarSlide.isDismissed ? const SizedBox.shrink() : child!,
+      child: Stack(
+        children: [
+          // 点侧栏外面收起
+          Positioned.fill(
+            child: GestureDetector(
+              key: const ValueKey('reader_sidebar_barrier'),
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _setSidebar(false),
             ),
-            Positioned(
-              key: const ValueKey('reader_floating_sidebar'),
-              left: 10,
-              top: 40, // 让开红绿灯
-              bottom: 10,
-              width: width,
-              child: FadeTransition(
-                opacity: t,
-                child: SlideTransition(
-                  position: Tween(begin: const Offset(-0.08, 0), end: Offset.zero).animate(t),
-                  child: Theme(
-                    data: readerTheme,
-                    child: Material(
-                      color: Color.alphaBlend(fg.withValues(alpha: 0.03), palette.bg),
-                      elevation: 12,
-                      shadowColor: Colors.black.withValues(alpha: palette.isDark ? 0.6 : 0.25),
-                      clipBehavior: Clip.antiAlias,
-                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16), side: BorderSide(color: fg.withValues(alpha: 0.1))),
-                      child: character == null
-                          ? _cataloguePanel(
-                              novel?.catalogue ?? const [],
-                              _sidebarScroll,
-                              _bookmarkPanel,
-                              docked: true,
-                              floatingHeader: _macBookCard(palette, novel),
-                            )
-                          : Column(
-                              crossAxisAlignment: CrossAxisAlignment.stretch,
-                              children: [
-                                Row(children: [
-                                  IconButton(tooltip: hz(context, '返回目录'), icon: const Icon(Icons.arrow_back), onPressed: _clearSidebarCharacter),
-                                  const Spacer(),
-                                  IconButton(tooltip: hz(context, '收起侧栏'), icon: const Icon(Icons.close_rounded), onPressed: () => _setSidebar(false)),
-                                ]),
-                                Expanded(child: _characterPanel(character, palette, accent, docked: true)),
-                              ],
-                            ),
-                    ),
+          ),
+          Positioned(
+            key: const ValueKey('reader_floating_sidebar'),
+            left: 10,
+            top: 40, // 让开红绿灯
+            bottom: 10,
+            width: width,
+            child: FadeTransition(
+              opacity: _sidebarCurve,
+              child: SlideTransition(
+                position: Tween(begin: const Offset(-0.08, 0), end: Offset.zero).animate(_sidebarCurve),
+                child: Theme(
+                  data: readerTheme,
+                  child: Material(
+                    color: Color.alphaBlend(fg.withValues(alpha: 0.03), palette.bg),
+                    elevation: 12,
+                    shadowColor: Colors.black.withValues(alpha: palette.isDark ? 0.6 : 0.25),
+                    clipBehavior: Clip.antiAlias,
+                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16), side: BorderSide(color: fg.withValues(alpha: 0.1))),
+                    child: character == null
+                        ? _cataloguePanel(
+                            novel?.catalogue ?? const [],
+                            _sidebarScroll,
+                            _bookmarkPanel,
+                            docked: true,
+                            floatingHeader: _macBookCard(palette, novel),
+                          )
+                        : Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Row(children: [
+                                IconButton(tooltip: hz(context, '返回目录'), icon: const Icon(Icons.arrow_back), onPressed: _clearSidebarCharacter),
+                                const Spacer(),
+                                IconButton(tooltip: hz(context, '收起侧栏'), icon: const Icon(Icons.close_rounded), onPressed: () => _setSidebar(false)),
+                              ]),
+                              Expanded(child: _characterPanel(character, palette, accent, docked: true)),
+                            ],
+                          ),
                   ),
                 ),
               ),
             ),
-          ],
-        );
-      },
+          ),
+        ],
+      ),
     );
   }
 

@@ -17,6 +17,7 @@ import 'progress.dart';
 import 'rules.dart';
 import 'session.dart';
 import 'sync_merge.dart';
+import 'sync_validation.dart';
 import 'volumes.dart';
 
 /// 人物高亮自动分配精选色板：避开在浅色纸面发虚的亮黄/荧光黄绿，保持柔和但高对比度。
@@ -408,23 +409,31 @@ class BookCharacter {
     'ts': ts,
   };
 
-  factory BookCharacter.fromMap(Map m, {String? fallbackAid}) => BookCharacter(
-    id: (m['id'] as String?) ?? '',
-    aid: (m['aid'] as String?) ?? fallbackAid ?? '',
-    name: (m['name'] as String?) ?? '',
-    originalName: (m['orig'] as String?) ?? (m['originalName'] as String?) ?? '',
-    aliases: ((m['aliases'] as List?) ?? const []).whereType<String>().toList(),
-    role: (m['role'] as String?)?.isNotEmpty == true ? m['role'] as String : CharacterRole.support,
-    bgmId: (m['bgmId'] as num?)?.toInt(),
-    avatarUrl: (m['avatar'] as String?) ?? (m['avatarUrl'] as String?) ?? '',
-    localAvatar: (m['localAvatar'] as String?) ?? '',
-    summary: (m['summary'] as String?) ?? '',
-    cnSummary: (m['cnSummary'] as String?) ?? '',
-    spoilerVol: (m['spoilerVol'] as num?)?.toInt() ?? 0,
-    color: (m['color'] as num?)?.toInt() ?? ruleColors[2],
-    ruleId: (m['ruleId'] as String?) ?? '',
-    ts: (m['ts'] as num?)?.toInt() ?? 0,
-  );
+  factory BookCharacter.fromMap(Map m, {String? fallbackAid}) {
+    String? text(String key) => m[key] is String ? m[key] as String : null;
+    int? number(String key) {
+      final value = m[key];
+      return value is num && value.isFinite ? value.toInt() : null;
+    }
+    final aliases = m['aliases'], role = text('role');
+    return BookCharacter(
+      id: text('id') ?? '',
+      aid: text('aid') ?? fallbackAid ?? '',
+      name: text('name') ?? '',
+      originalName: text('orig') ?? text('originalName') ?? '',
+      aliases: aliases is List ? aliases.whereType<String>().toList() : const [],
+      role: role != null && role.isNotEmpty ? role : CharacterRole.support,
+      bgmId: number('bgmId'),
+      avatarUrl: text('avatar') ?? text('avatarUrl') ?? '',
+      localAvatar: text('localAvatar') ?? '',
+      summary: text('summary') ?? '',
+      cnSummary: text('cnSummary') ?? '',
+      spoilerVol: number('spoilerVol') ?? 0,
+      color: number('color') ?? ruleColors[2],
+      ruleId: text('ruleId') ?? '',
+      ts: validMillis(m['ts']) ? m['ts'] as int : 0,
+    );
+  }
 }
 
 /// 人物 / 设定词典存储（`Hive.box('session')` 键 `chars:$aid`），并与 `ReplaceRules` / `RuleNotes` 互通。
@@ -446,8 +455,8 @@ class BookCharacters {
 
   static List<BookCharacter> of(String aid) {
     if (!Hive.isBoxOpen('session')) return const [];
-    final raw = _box.get('chars:$aid') as List?;
-    if (raw == null || raw.isEmpty) {
+    final raw = _box.get('chars:$aid');
+    if (raw is! List || raw.isEmpty) {
       _charsCache.remove(aid);
       return const [];
     }
@@ -456,7 +465,9 @@ class BookCharacters {
       _charsCache[aid] = hit;
       return hit.$2;
     }
-    final parsed = List<BookCharacter>.unmodifiable([for (final m in raw.whereType<Map>()) BookCharacter.fromMap(m, fallbackAid: aid)]);
+    final parsed = List<BookCharacter>.unmodifiable([
+      for (final m in validRows(raw, (row) => validCharacter(row, aid))) BookCharacter.fromMap(m, fallbackAid: aid),
+    ]);
     _charsCache[aid] = (raw, parsed);
     if (_charsCache.length > 32) _charsCache.remove(_charsCache.keys.first);
     return parsed;
@@ -578,7 +589,9 @@ class BookCharacters {
   }
 
   /// 新增或更新一个人物/设定词条，可选同步维护绑定的正文高亮规则与备注。
-  static Future<BookCharacter> upsert(BookCharacter input, {bool? enableHighlight, String? note}) async {
+  /// 未指定 [enableHighlight] 时，改名或改别名也不重写、解绑已停用的规则。
+  /// [keepHighlightRule] 保留当前绑定和规则原文，优先于 [enableHighlight]，用于只修改简介、笔记等字段。
+  static Future<BookCharacter> upsert(BookCharacter input, {bool? enableHighlight, bool keepHighlightRule = false, String? note}) async {
     final now = DateTime.now().millisecondsSinceEpoch;
     final id = input.id.isEmpty ? _newId() : input.id;
     var char = input.copyWith(id: id, ts: now);
@@ -590,10 +603,13 @@ class BookCharacters {
     final previous = old ?? char;
     final wantHighlight = enableHighlight ?? char.ruleId.isNotEmpty;
 
-    final rules = ReplaceRules.all();
+    final keepDisabled = enableHighlight == null && old != null && old.ruleId.isNotEmpty && old.ruleId == char.ruleId && !isHighlightActive(old);
+    final rules = keepHighlightRule || keepDisabled ? null : ReplaceRules.all();
     var rulesChanged = false;
 
-    if (wantHighlight) {
+    if (rules == null) {
+      char = char.copyWith(ruleId: previous.ruleId);
+    } else if (wantHighlight) {
       final pattern = BookCharacter.buildHighlightPattern(char.name, char.aliases);
       if (pattern.isNotEmpty) {
         final targetRuleId = char.ruleId.isNotEmpty ? char.ruleId : 'chr_$id';
@@ -626,7 +642,7 @@ class BookCharacters {
       list.add(char);
     }
     final previousText = notes[previous.effectiveNoteKey] ?? '';
-    rulesChanged |= _rebind(previous, char, list, rules, notes, deletedNoteKeys);
+    if (rules != null) rulesChanged |= _rebind(previous, char, list, rules, notes, deletedNoteKeys);
     if (note != null && (previous.effectiveNoteKey == char.effectiveNoteKey || note != previousText)) {
       if (note.trim().isEmpty) {
         // 只有原来确实有备注才记删除；没写过备注时保存不留删除记录（否则每个人物都多一条永久的版本记录）
@@ -830,9 +846,7 @@ class BookCharacters {
     }
     await _commit(aid, list, rules: rules, notes: notes, deletedNoteKeys: deletedKeys, tombs: [for (final r in removed) 'ch:$aid:${r.id}']);
     changes.value++;
-    for (final r in removed) {
-      if (r.localAvatar.isNotEmpty) await deleteLocalAvatar(r.localAvatar);
-    }
+    await _deleteLocalAvatars(removed.map((r) => r.localAvatar));
     return removed.length;
   }
 
@@ -885,8 +899,8 @@ class BookCharacters {
     if (kIsWeb || fileName.isEmpty || _avatarDirPath == null) return null;
     final files = _avatarFiles;
     if (files == null) return null;
-    final base = p.basename(fileName);
-    if (!files.contains(base)) return null;
+    final base = attachmentName(fileName);
+    if (base == null || !files.contains(base)) return null;
     return File(p.join(_avatarDirPath!, base));
   }
 
@@ -908,14 +922,35 @@ class BookCharacters {
     return fileName;
   }
 
-  static Future<void> deleteLocalAvatar(String fileName) async {
-    if (kIsWeb || fileName.isEmpty) return;
-    final base = p.basename(fileName);
-    try {
-      final f = await resolveLocalAvatar(base);
-      if (f != null && await f.exists()) await f.delete();
-      _avatarFiles?.remove(base);
-    } catch (_) {}
+  static Future<void> deleteLocalAvatar(String fileName) => _deleteLocalAvatars([fileName]);
+
+  /// 编辑、批量删除和同步清理共用此入口。裁剪头像按文件名共用，旧备份可能记录了不同平台的完整路径。
+  static Future<void> _deleteLocalAvatars(Iterable<String> fileNames) async {
+    if (kIsWeb) return;
+    final unused = {for (final name in fileNames) ?attachmentName(name)};
+    if (unused.isEmpty) return;
+    await ensureAvatarDirLoaded();
+    if (!Hive.isBoxOpen('session')) return;
+    for (final key in _box.keys.whereType<String>()) {
+      if (!key.startsWith('chars:')) continue;
+      for (final row in validRows(_box.get(key), (_) => true)) {
+        unused.remove(attachmentName(row['localAvatar']));
+        if (unused.isEmpty) return;
+      }
+    }
+    // 在引用检查后直接提交删除，避免逐个等待文件 I/O 时又有新引用写入。
+    await Future.wait(unused.map((name) async {
+      final file = localAvatarFileSync(name);
+      if (file == null) return;
+      try {
+        await file.delete();
+      } on PathNotFoundException {
+        // 文件已被清理，仍要更新内存索引。
+      } on FileSystemException {
+        return;
+      }
+      _avatarFiles?.remove(name);
+    }));
   }
 }
 

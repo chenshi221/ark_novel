@@ -10,14 +10,37 @@ import '../common/cancel_listener.dart';
 import '../data/wenku8/wenku8_client.dart';
 import '../models/common/wenku8_node.dart';
 import '../models/custom_exception.dart';
+import 'diag_log.dart';
+
+/// 图床可能和主站共用 WebView 存储，只有这些验证字段允许跨登录会话持久化。
+const _cfNames = {'cf_clearance', '__cf_bm', '__cflb', '_cfuvid', '__cfwaitingroom', 'cf_chl_rc_i', 'cf_chl_rc_ni', 'cf_chl_rc_m'};
+
+String cfCookieHeader(String? raw) => (raw ?? '').split(';').map((s) => s.trim()).where((pair) {
+  final i = pair.indexOf('=');
+  return i > 0 && i < pair.length - 1 && _cfNames.contains(pair.substring(0, i)) && !pair.contains(RegExp(r'[\r\n,]'));
+}).join(';');
 
 int _loginCookieEpoch = 0;
 Future<void> _cookieWrites = Future.value();
+bool _cleanupPending = false;
 
-Future<void> _serializeWebLoginCookies(Future<void> Function() action) {
-  final result = _cookieWrites.then((_) => action());
-  _cookieWrites = result.then<void>((_) {}, onError: (_) {});
-  return result;
+Future<void> _serializeWebLoginCookies(Future<void> Function(bool Function() active) action, {Duration? timeout}) {
+  final epoch = _loginCookieEpoch;
+  var expired = false;
+  bool active() => !expired && epoch == _loginCookieEpoch;
+  final result = _cookieWrites.then((_) async {
+    if (active()) await action(active);
+    if (!active()) throw StateError('登录状态已变化，请重新打开网页');
+  });
+  // 原生写入无法取消。只给调用方设等待上限，下一次操作仍要等原生回调真正完成。
+  _cookieWrites = result.then<void>((_) {}, onError: (_) {
+    _cleanupPending = true;
+  });
+  return result.timeout(timeout ?? _queue.pluginTimeout, onTimeout: () {
+    expired = true;
+    _cleanupPending = true;
+    throw TimeoutException('内置网页登录信息处理超时');
+  });
 }
 
 class WebFetchQueue {
@@ -54,6 +77,7 @@ Future<String> webFetch(
   String url, {
   String? referer,
   String proxy = '',
+  String Function()? currentProxy,
   String? loginCookies,
   CancelToken? cancelToken,
   Future<void> Function(String cookies, String? userAgent, String origin)? onSession,
@@ -62,25 +86,41 @@ Future<String> webFetch(
   final token = cancelToken ?? challengeCancelToken;
   return _queue.enqueue(() async {
     if (!Wenku8Client.isTrustedLoginOrigin(Uri.parse(url))) throw const FormatException('登录来源不可信');
-    await applyWebViewProxy(proxy).timeout(_queue.pluginTimeout);
+    await applyWebViewProxy(currentProxy?.call() ?? proxy);
     if (token?.cancelError case final error?) throw error;
     if (epoch == _loginCookieEpoch) await syncWebViewLoginCookies(loginCookies, Wenku8Node.values.map((n) => n.node));
-  }, () => _load(url, referer, token, onSession), token);
+  }, () {
+    if (epoch != _loginCookieEpoch) throw DioException.requestCancelled(requestOptions: RequestOptions(path: url), reason: '登录状态已变化');
+    return _load(url, referer, token, onSession);
+  }, token);
 }
 
 /// 图片请求被 Cloudflare 拦下时，用不显示的网页过一次盾并取回图片字节；同时通过 [onSession] 把该图床的 `cf_clearance` 和 UA 带回给 Dio 并发下载。
-Future<Uint8List> webFetchImage(String url, {String? referer, String proxy = '', CancelToken? cancelToken,
-    Future<void> Function(String cookies, String? userAgent, String origin)? onSession}) {
+Future<Uint8List> webFetchImage(
+  String url, {
+  String? referer,
+  String proxy = '',
+  String Function()? currentProxy,
+  CancelToken? cancelToken,
+  Future<void> Function(String cookies, String? userAgent, String origin)? onSession,
+}) {
   final token = cancelToken ?? challengeCancelToken;
-  return _queue.enqueue(() => applyWebViewProxy(proxy), () => _loadImage(url, referer, token, onSession), token);
+  return _queue.enqueue(() async {
+    await applyWebViewProxy(currentProxy?.call() ?? proxy);
+    await ensureWebViewCookiesClean();
+  }, () => _loadImage(url, referer, token, onSession), token);
 }
+
+/// 上次清理失败或尚未核验时，其他复用同一原生存储的 WebView 也必须先等待清理。
+Future<void> ensureWebViewCookiesClean({CookieManager? manager}) => _serializeWebLoginCookies((active) async {
+  if (_cleanupPending) await _cleanLoginCookies(manager ?? CookieManager.instance(), active, verify: true);
+});
 
 /// 将本地保存的登录 cookie（仅 `jieqi*`）同步写入系统 WebView 的 [CookieManager]，
 /// 避免用户只在一个线路登录过、切到另一线路或开 VPN 触发 WebView 兜底时因缺登录态被站点踢去 `login.php`。
-Future<void> syncWebViewLoginCookies(String? cookieHeader, Iterable<String> origins, {CookieManager? manager}) => _serializeWebLoginCookies(() async {
-  if (cookieHeader == null || cookieHeader.isEmpty || cookieHeader == 'preview') return;
+Future<void> syncWebViewLoginCookies(String? cookieHeader, Iterable<String> origins, {CookieManager? manager}) => _serializeWebLoginCookies((active) async {
   final pairs = <(String, String)>[];
-  for (final raw in cookieHeader.split(';')) {
+  for (final raw in (cookieHeader ?? '').split(';')) {
     final trimmed = raw.trim();
     final eq = trimmed.indexOf('=');
     if (eq <= 0) continue;
@@ -88,7 +128,10 @@ Future<void> syncWebViewLoginCookies(String? cookieHeader, Iterable<String> orig
     if (!name.startsWith('jieqi')) continue;
     pairs.add((name, trimmed.substring(eq + 1)));
   }
-  if (pairs.isEmpty) return;
+  final cm = manager ?? CookieManager.instance();
+  // 游客还要覆盖上次进程退出时原生存储未清理完的情况。
+  if (_cleanupPending || pairs.isEmpty) await _cleanLoginCookies(cm, active, verify: true);
+  if (pairs.isEmpty || !active()) return;
   final seen = <String>{};
   for (final origin in origins) {
     final uri = Uri.tryParse(origin);
@@ -97,45 +140,66 @@ Future<void> syncWebViewLoginCookies(String? cookieHeader, Iterable<String> orig
     if (!seen.add(norm)) continue;
     final webUri = WebUri(norm);
     for (final (name, value) in pairs) {
-      try {
-        await (manager ?? CookieManager.instance()).setCookie(url: webUri, name: name, value: value, path: '/', isSecure: true).timeout(_queue.pluginTimeout);
-      } on TimeoutException {
-        rethrow;
-      } catch (_) {}
+      if (!active()) return;
+      final ok = await cm.setCookie(url: webUri, name: name, value: value, path: '/', isSecure: true);
+      if (!ok) throw StateError('内置网页登录信息写入失败，请重试');
     }
   }
 });
 
-Future<void> clearWebViewLoginCookies({CookieManager? manager}) {
+Future<void> clearWebViewLoginCookies({CookieManager? manager, Duration timeout = const Duration(seconds: 8), bool verify = false}) {
   ++_loginCookieEpoch;
-  return _serializeWebLoginCookies(() async {
-    final cm = manager ?? CookieManager.instance();
-    for (final node in Wenku8Node.values) {
-      final url = WebUri('${node.node}/');
-      for (final cookie in await cm.getCookies(url: url)) {
-        if (!cookie.name.startsWith('jieqi')) continue;
-        // Android 只返回名称和值，还要覆盖主域签发的登录字段。
-        final domains = cookie.domain == null ? <String?>{null, '.${url.host.substring(4)}'} : {cookie.domain};
-        for (final domain in domains) {
-          await cm.deleteCookie(url: url, name: cookie.name, path: cookie.path ?? '/', domain: domain);
-        }
+  _cleanupPending = true;
+  return _serializeWebLoginCookies(
+    (active) => _cleanLoginCookies(manager ?? CookieManager.instance(), active, verify: verify, readTimeout: timeout),
+    timeout: timeout,
+  );
+}
+
+Future<void> _cleanLoginCookies(CookieManager cm, bool Function() active, {required bool verify, Duration? readTimeout}) async {
+  _cleanupPending = true;
+  // 迟到的只读结果可以丢弃，实际增删操作则必须等插件完成。
+  Future<List<Cookie>> read(WebUri url) => cm.getCookies(url: url).timeout(readTimeout ?? _queue.pluginTimeout);
+  var failed = false;
+  for (final node in Wenku8Node.values) {
+    if (!active()) return;
+    final url = WebUri('${node.node}/');
+    final cookies = await read(url);
+    for (final cookie in cookies.where((c) => c.name.startsWith('jieqi'))) {
+      // Android 只返回名称和值，还要覆盖主域签发的登录字段。
+      final domains = cookie.domain == null ? <String?>{null, '.${url.host.substring(4)}'} : {cookie.domain};
+      for (final domain in domains) {
+        if (!active()) return;
+        final ok = await cm.deleteCookie(url: url, name: cookie.name, path: cookie.path ?? '/', domain: domain);
+        if (!ok) failed = true;
       }
     }
-  });
+    if (verify && active() && cookies.any((c) => c.name.startsWith('jieqi'))) {
+      if ((await read(url)).any((c) => c.name.startsWith('jieqi'))) failed = true;
+    }
+  }
+  if (failed) throw StateError('内置网页未能清除旧登录信息，请重试');
+  if (active() && verify) _cleanupPending = false;
 }
 
 /// WebView 的代理是整个进程共用的，跟着设置走：请求页面和网页的出口才一致，清空设置后也不会留着旧代理（只有 Android 支持）。
-Future<void> applyWebViewProxy(String proxy) async {
-  if (!Platform.isAndroid) return;
+Future<void> applyWebViewProxy(String proxy, {Future<bool> Function()? supportsProxyOverride, ProxyController? controller}) async {
+  if (!Platform.isAndroid && supportsProxyOverride == null) return;
   try {
-    final controller = ProxyController.instance();
     final clean = proxy.replaceFirst(RegExp(r'^https?://', caseSensitive: false), '').trim();
     if (clean.isEmpty) {
-      await controller.clearProxyOverride();
+      await (controller ?? ProxyController.instance()).clearProxyOverride().timeout(_queue.pluginTimeout);
     } else {
-      await controller.setProxyOverride(settings: ProxySettings(proxyRules: [ProxyRule(url: 'http://$clean')]));
+      final supported = supportsProxyOverride?.call() ?? WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE);
+      if (!await supported.timeout(_queue.pluginTimeout)) throw StateError('当前 Android WebView 不支持设置代理，请更新系统 WebView 或检查代理设置');
+      await (controller ?? ProxyController.instance())
+          .setProxyOverride(settings: ProxySettings(proxyRules: [ProxyRule(url: 'http://$clean')]))
+          .timeout(_queue.pluginTimeout);
     }
-  } catch (_) {}
+  } catch (e) {
+    DiagLog.info('webview.proxy', '代理应用失败（${e.runtimeType}）');
+    rethrow;
+  }
 }
 
 bool _isChallengeTitle(String title) => title.contains('Just a moment') || title.contains('请稍候') || title.contains('Checking your browser');
@@ -217,7 +281,7 @@ Future<String> _load(
           if (onSession != null) {
             try {
               final origin = loadedUri.origin;
-              final list = await CookieManager.instance().getCookies(url: WebUri(origin));
+              final list = await CookieManager.instance().getCookies(url: WebUri(origin)).timeout(_queue.pluginTimeout);
               final cookies = list.map((e) => '${e.name}=${e.value}').join('; ');
               final ua = await c.evaluateJavascript(source: 'navigator.userAgent');
               if (active && cookies.isNotEmpty && token?.isCancelled != true) await onSession(cookies, ua is String ? ua : null, origin);
@@ -287,8 +351,8 @@ Future<Uint8List> _loadImage(String url, String? referer, CancelToken? token, Fu
         if (!active || done.isCompleted) return;
         if (onSession != null) {
           try {
-            final list = await CookieManager.instance().getCookies(url: WebUri(origin));
-            final cookies = list.map((e) => '${e.name}=${e.value}').join('; ');
+            final list = await CookieManager.instance().getCookies(url: WebUri(origin)).timeout(_queue.pluginTimeout);
+            final cookies = list.where((e) => _cfNames.contains(e.name)).map((e) => '${e.name}=${e.value}').join('; ');
             final ua = await c.evaluateJavascript(source: 'navigator.userAgent');
             if (active && cookies.isNotEmpty && token?.isCancelled != true) await onSession(cookies, ua is String ? ua : null, origin);
           } catch (_) {}

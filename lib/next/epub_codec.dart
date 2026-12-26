@@ -1,9 +1,29 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' show Random;
 import 'dart:typed_data';
 
 import 'package:archive/archive_io.dart';
 import 'package:path/path.dart' as p;
+
+/// 同目录临时文件保留短文件名便于排查；长书名不能再拼时间戳，否则可能越过 255 字节上限。
+Future<File> _temporaryOutput(File target) {
+  final name = p.basename(target.path);
+  final prefix = utf8.encode(name).length <= 48 ? name : '.ark-export';
+  final nonce = '${DateTime.now().microsecondsSinceEpoch}-${Random.secure().nextInt(1 << 30)}';
+  return File(p.join(target.parent.path, '$prefix.$nonce.tmp')).create(exclusive: true);
+}
+
+Stream<EpubChapterData> _checkedChapters(ExportVolumeSource volume) async* {
+  var actual = 0;
+  await for (final chapter in volume.readChapters()) {
+    actual++;
+    yield chapter;
+  }
+  if (actual != volume.chapterCount) {
+    throw FormatException('「${volume.title}」章节不完整，预计 ${volume.chapterCount} 章，实际读取 $actual 章');
+  }
+}
 
 /// 流式导出用的本地图片引用（原生端优先传磁盘路径以避免把整书图片读入内存，内存回退时可传 [bytes]）。
 class EpubImageFile {
@@ -22,6 +42,13 @@ class EpubChapterData {
   final String text;
   final List<({String name, Uint8List bytes})> images;
   final List<EpubImageFile> imageFiles;
+
+  Iterable<EpubImageFile> get _sources sync* {
+    for (final img in images) {
+      yield EpubImageFile(name: img.name, bytes: img.bytes);
+    }
+    yield* imageFiles;
+  }
 }
 
 /// 文件编码器按消费速度取章，调用方只需提供目录条数和逐章数据流。
@@ -46,8 +73,13 @@ class EpubVolumeData implements ExportVolumeSource {
   Stream<EpubChapterData> readChapters() => Stream.fromIterable(chapters);
 }
 
-/// 根据图片魔数（或文件名后缀兜底）判断 MIME 类型和扩展名。
-({String mime, String ext}) detectImageFormat(Uint8List bytes, [String? name]) {
+typedef EpubImageFormat = ({String mime, String ext});
+
+final _svgRoot = RegExp(r'^\s*(?:<\?xml\b[^>]*>\s*)?(?:<!DOCTYPE\s+svg\b[^>]*>\s*)?<svg(?=[\s/>])');
+final _svgComment = RegExp(r'<!--.*?-->', dotAll: true);
+final _svgEnd = RegExp(r'(?:</svg\s*>|/>)\s*$');
+
+EpubImageFormat? _signature(Uint8List bytes) {
   if (bytes.length >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
     return (mime: 'image/jpeg', ext: '.jpg');
   }
@@ -82,10 +114,17 @@ class EpubVolumeData implements ExportVolumeSource {
       bytes[11] == 0x50) {
     return (mime: 'image/webp', ext: '.webp');
   }
-  if (bytes.length >= 4 && bytes[0] == 0x3C) {
-    final head = latin1.decode(bytes.take(256).toList(), allowInvalid: true).toLowerCase();
-    if (head.contains('<svg')) return (mime: 'image/svg+xml', ext: '.svg');
+  if (bytes.length >= 4) {
+    final head = utf8.decode(bytes.length <= 512 ? bytes : Uint8List.sublistView(bytes, 0, 512), allowMalformed: true);
+    if (_svgRoot.hasMatch(head.replaceAll(_svgComment, ''))) return (mime: 'image/svg+xml', ext: '.svg');
   }
+  return null;
+}
+
+/// 供阅读背景等只需推测文件名的调用方使用。EPUB 写入只认文件内容。
+EpubImageFormat detectImageFormat(Uint8List bytes, [String? name]) {
+  final signature = _signature(bytes);
+  if (signature != null) return signature;
   final ext = name == null ? '' : p.posix.extension(name).toLowerCase();
   return switch (ext) {
     '.png' => (mime: 'image/png', ext: '.png'),
@@ -96,18 +135,54 @@ class EpubVolumeData implements ExportVolumeSource {
   };
 }
 
-/// 仅读取磁盘图片前 256 字节魔数判断 MIME 与扩展名，避免整张图片读入内存；文件不存在或为空时返回 null。
-({String mime, String ext})? detectImageFormatFromFile(File file, [String? name]) {
-  if (!file.existsSync()) return null;
-  final len = file.lengthSync();
-  if (len <= 0) return null;
-  final raf = file.openSync(mode: FileMode.read);
+/// 磁盘和内存图片共用同一组头尾检查，拒绝伪装后缀、登录页和只剩格式头的缓存。
+EpubImageFormat? _epubFormat(Uint8List head, Uint8List tail, int size, bool illustrationOnly) {
+  final format = _signature(head);
+  if (format == null) return null;
+  final data = ByteData.sublistView(head);
+  final end = ByteData.sublistView(tail);
+  final n = tail.length;
+  bool validJpeg() {
+    if (size < 12 || head[3] < 0xc0 || end.getUint16(n - 2) != 0xffd9) return false;
+    // SOI、首段标记及 EOI 共 6 字节。纯插图章还必须在首段之后有图片数据。
+    final firstSegment = data.getUint16(4);
+    final remaining = size - 6 - firstSegment;
+    return firstSegment >= 2 && remaining >= 0 && (!illustrationOnly || remaining > 0);
+  }
+
+  final valid = switch (format.ext) {
+    '.jpg' => validJpeg(),
+    '.png' => size >= 57 && data.getUint32(8) == 13 && data.getUint32(12) == 0x49484452 &&
+        data.getUint32(16) > 0 && data.getUint32(20) > 0 && end.getUint32(n - 8) == 0x49454e44 && end.getUint32(n - 4) == 0xae426082,
+    '.gif' => size >= 24 && data.getUint16(6, Endian.little) > 0 && data.getUint16(8, Endian.little) > 0 && tail.last == 0x3b,
+    '.webp' => size >= 26 && data.getUint32(4, Endian.little) + 8 == size && const {0x56503820, 0x5650384c, 0x56503858}.contains(data.getUint32(12)) &&
+        data.getUint32(16, Endian.little) + 20 <= size,
+    '.svg' => _svgEnd.hasMatch(utf8.decode(tail.length <= 512 ? tail : Uint8List.sublistView(tail, n - 512), allowMalformed: true)),
+    _ => false,
+  };
+  return valid ? format : null;
+}
+
+EpubImageFormat? epubImageFormat(Uint8List bytes, {bool illustrationOnly = false}) => _epubFormat(bytes, bytes, bytes.length, illustrationOnly);
+
+/// 只读取文件头尾，避免在打包线程加载整张图。文件在收集后被清理时也视为缺图。
+EpubImageFormat? detectImageFormatFromFile(File file, [String? name]) => _fileFormat(file, false);
+
+EpubImageFormat? _fileFormat(File file, bool illustrationOnly) {
+  RandomAccessFile? raf;
   try {
-    final head = raf.readSync(len < 256 ? len : 256);
-    if (head.isEmpty) return null;
-    return detectImageFormat(head, name ?? file.path);
+    raf = file.openSync();
+    final size = raf.lengthSync();
+    final head = raf.readSync(512);
+    if (size <= 512) return head.length == size ? epubImageFormat(head, illustrationOnly: illustrationOnly) : null;
+    if (head.length != 512) return null;
+    raf.setPositionSync(size - 512);
+    final tail = raf.readSync(512);
+    return tail.length == 512 ? _epubFormat(head, tail, size, illustrationOnly) : null;
+  } on FileSystemException {
+    return null;
   } finally {
-    raf.closeSync();
+    raf?.closeSync();
   }
 }
 
@@ -328,6 +403,11 @@ $bodyHtml</body>
     return opfBuf.toString();
   }
 
+  // 插图从收集到写入之间可能已消失，只有实际加入 EPUB 的图片才算有效内容。
+  static void _checkContent(String volume, String chapter, String text, int images) {
+    if (images == 0 && text.trim().isEmpty) throw FormatException('缺少章节内容，请重新缓存后再导出：$volume · $chapter');
+  }
+
   static StringBuffer _chapterBodyBuffer(String chTitle, String text) {
     final bodyBuf = StringBuffer()..writeln('  <h2>${_xmlEscape(chTitle)}</h2>');
     for (final rawLine in text.replaceAll('\r\n', '\n').replaceAll('\r', '\n').split('\n')) {
@@ -373,9 +453,9 @@ $bodyHtml</body>
     final spineItems = <String>[];
 
     // 4. 封面（若有）
-    final hasCover = coverBytes != null && coverBytes.isNotEmpty;
+    final fmt = coverBytes == null ? null : epubImageFormat(coverBytes);
+    final hasCover = fmt != null && coverBytes != null;
     if (hasCover) {
-      final fmt = detectImageFormat(coverBytes);
       final coverHref = 'images/cover${fmt.ext}';
       archive.addFile(ArchiveFile.bytes('OEBPS/$coverHref', coverBytes));
       manifestItems.add('    <item id="cover-image" href="$coverHref" media-type="${fmt.mime}" properties="cover-image"/>');
@@ -406,21 +486,20 @@ $bodyHtml</body>
         final bodyBuf = _chapterBodyBuffer(chTitle, ch.text);
 
         var imgIndex = 0;
-        for (final img in ch.images) {
-          if (img.bytes.isEmpty) continue;
+        final illustrationOnly = ch.text.trim().isEmpty;
+        for (final img in ch._sources) {
+          var bytes = img.bytes;
+          if (bytes == null && img.path != null) {
+            try {
+              bytes = File(img.path!).readAsBytesSync();
+            } on FileSystemException {
+              continue;
+            }
+          }
+          if (bytes == null) continue;
+          final fmt = epubImageFormat(bytes, illustrationOnly: illustrationOnly);
+          if (fmt == null) continue;
           imgIndex++;
-          final fmt = detectImageFormat(img.bytes, img.name);
-          final imgId = 'img_${chNum}_${imgIndex.toString().padLeft(3, '0')}';
-          final imgHref = 'images/$imgId${fmt.ext}';
-          archive.addFile(ArchiveFile.bytes('OEBPS/$imgHref', img.bytes));
-          manifestItems.add('    <item id="$imgId" href="$imgHref" media-type="${fmt.mime}"/>');
-          bodyBuf.writeln('  <div class="illus"><img src="$imgHref" alt=""/></div>');
-        }
-        for (final imgFile in ch.imageFiles) {
-          final bytes = imgFile.bytes;
-          if (bytes == null || bytes.isEmpty) continue;
-          imgIndex++;
-          final fmt = detectImageFormat(bytes, imgFile.name);
           final imgId = 'img_${chNum}_${imgIndex.toString().padLeft(3, '0')}';
           final imgHref = 'images/$imgId${fmt.ext}';
           archive.addFile(ArchiveFile.bytes('OEBPS/$imgHref', bytes));
@@ -428,6 +507,7 @@ $bodyHtml</body>
           bodyBuf.writeln('  <div class="illus"><img src="$imgHref" alt=""/></div>');
         }
 
+        _checkContent(volTitle, chTitle, ch.text, imgIndex);
         archive.addFile(ArchiveFile.string('OEBPS/$chHref', _chapterXhtml(language, chTitle, bodyBuf.toString())));
         manifestItems.add('    <item id="$chId" href="$chHref" media-type="application/xhtml+xml"/>');
         spineItems.add('    <itemref idref="$chId"/>');
@@ -464,8 +544,8 @@ $bodyHtml</body>
   }
 
   /// 流式生成标准 EPUB 3 文件到 [outputPath]（先写同目录临时文件再原子改名），
-  /// 使用 [ZipFileEncoder] 逐章写入 XHTML、逐张 `addFile` 流式拷贝磁盘插图，避免整书图片与 ZIP 字节驻留内存。
-  static Future<void> buildToFile(
+  /// 使用 [ZipFileEncoder] 逐章写入 XHTML、逐张流式拷贝磁盘插图，返回实际写入的插图数量。
+  static Future<int> buildToFile(
     String outputPath, {
     required String title,
     String author = '',
@@ -484,7 +564,8 @@ $bodyHtml</body>
 
     final outFile = File(outputPath);
     await outFile.parent.create(recursive: true);
-    final tmpFile = File('$outputPath.${DateTime.now().microsecondsSinceEpoch}.tmp');
+    final tmpFile = await _temporaryOutput(outFile);
+    var imageCount = 0;
 
     try {
       final zip = ZipFileEncoder()..create(tmpFile.path);
@@ -521,8 +602,8 @@ $bodyHtml</body>
             hasCover = true;
           }
         }
-        if (!hasCover && coverBytes != null && coverBytes.isNotEmpty) {
-          final fmt = detectImageFormat(coverBytes);
+        final fmt = !hasCover && coverBytes != null ? epubImageFormat(coverBytes) : null;
+        if (fmt != null && coverBytes != null) {
           coverFmt = fmt;
           coverHref = 'images/cover${fmt.ext}';
           zip.addArchiveFile(ArchiveFile.bytes('OEBPS/$coverHref', coverBytes));
@@ -547,7 +628,7 @@ $bodyHtml</body>
         for (final vol in nonEmptyVols) {
           final volTitle = vol.title.trim().isEmpty ? '正文' : vol.title.trim();
           final volChapters = <({String title, String href})>[];
-          await for (final ch in vol.readChapters()) {
+          await for (final ch in _checkedChapters(vol)) {
             chIndex++;
             final chNum = chIndex.toString().padLeft(4, '0');
             final chId = 'ch_$chNum';
@@ -557,40 +638,27 @@ $bodyHtml</body>
             final bodyBuf = _chapterBodyBuffer(chTitle, ch.text);
 
             var imgIndex = 0;
-            for (final img in ch.images) {
-              if (img.bytes.isEmpty) continue;
-              imgIndex++;
-              final fmt = detectImageFormat(img.bytes, img.name);
-              final imgId = 'img_${chNum}_${imgIndex.toString().padLeft(3, '0')}';
+            final illustrationOnly = ch.text.trim().isEmpty;
+            for (final img in ch._sources) {
+              final file = img.path == null || img.path!.isEmpty ? null : File(img.path!);
+              final bytes = img.bytes;
+              if (file == null && bytes == null) continue;
+              final fmt = file != null ? _fileFormat(file, illustrationOnly) : epubImageFormat(bytes!, illustrationOnly: illustrationOnly);
+              if (fmt == null) continue;
+              final imgId = 'img_${chNum}_${(imgIndex + 1).toString().padLeft(3, '0')}';
               final imgHref = 'images/$imgId${fmt.ext}';
-              zip.addArchiveFile(ArchiveFile.bytes('OEBPS/$imgHref', img.bytes));
+              if (file != null) {
+                await zip.addFile(file, 'OEBPS/$imgHref', fmt.mime == 'image/svg+xml' ? ZipFileEncoder.gzip : ZipFileEncoder.store);
+              } else {
+                zip.addArchiveFile(ArchiveFile.bytes('OEBPS/$imgHref', bytes!));
+              }
+              imgIndex++;
               manifestItems.add('    <item id="$imgId" href="$imgHref" media-type="${fmt.mime}"/>');
               bodyBuf.writeln('  <div class="illus"><img src="$imgHref" alt=""/></div>');
             }
 
-            for (final imgFile in ch.imageFiles) {
-              if (imgFile.path != null && imgFile.path!.isNotEmpty) {
-                final file = File(imgFile.path!);
-                final fmt = detectImageFormatFromFile(file, imgFile.name);
-                if (fmt == null) continue;
-                imgIndex++;
-                final imgId = 'img_${chNum}_${imgIndex.toString().padLeft(3, '0')}';
-                final imgHref = 'images/$imgId${fmt.ext}';
-                await zip.addFile(file, 'OEBPS/$imgHref', fmt.mime == 'image/svg+xml' ? ZipFileEncoder.gzip : ZipFileEncoder.store);
-                manifestItems.add('    <item id="$imgId" href="$imgHref" media-type="${fmt.mime}"/>');
-                bodyBuf.writeln('  <div class="illus"><img src="$imgHref" alt=""/></div>');
-              } else if (imgFile.bytes != null && imgFile.bytes!.isNotEmpty) {
-                imgIndex++;
-                final bytes = imgFile.bytes!;
-                final fmt = detectImageFormat(bytes, imgFile.name);
-                final imgId = 'img_${chNum}_${imgIndex.toString().padLeft(3, '0')}';
-                final imgHref = 'images/$imgId${fmt.ext}';
-                zip.addArchiveFile(ArchiveFile.bytes('OEBPS/$imgHref', bytes));
-                manifestItems.add('    <item id="$imgId" href="$imgHref" media-type="${fmt.mime}"/>');
-                bodyBuf.writeln('  <div class="illus"><img src="$imgHref" alt=""/></div>');
-              }
-            }
-
+            _checkContent(volTitle, chTitle, ch.text, imgIndex);
+            imageCount += imgIndex;
             zip.addArchiveFile(ArchiveFile.string('OEBPS/$chHref', _chapterXhtml(language, chTitle, bodyBuf.toString())));
             manifestItems.add('    <item id="$chId" href="$chHref" media-type="application/xhtml+xml"/>');
             spineItems.add('    <itemref idref="$chId"/>');
@@ -634,6 +702,7 @@ $bodyHtml</body>
       }
 
       await tmpFile.rename(outFile.path);
+      return imageCount;
     } catch (_) {
       try {
         if (await tmpFile.exists()) await tmpFile.delete();
@@ -713,7 +782,7 @@ class TxtBuilder {
 
     final outFile = File(outputPath);
     await outFile.parent.create(recursive: true);
-    final tmpFile = File('$outputPath.${DateTime.now().microsecondsSinceEpoch}.tmp');
+    final tmpFile = await _temporaryOutput(outFile);
 
     try {
       final sink = tmpFile.openWrite(encoding: utf8);
@@ -737,7 +806,7 @@ class TxtBuilder {
         for (final vol in nonEmptyVols) {
           final volTitle = vol.title.trim();
           var first = true;
-          await for (final ch in vol.readChapters()) {
+          await for (final ch in _checkedChapters(vol)) {
             if (first && volTitle.isNotEmpty && (nonEmptyVols.length > 1 || volTitle != '正文')) {
               sink
                 ..writeln()

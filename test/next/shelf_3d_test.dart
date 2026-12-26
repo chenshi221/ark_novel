@@ -137,12 +137,16 @@ void main() {
     expect(find.text('书 $at'), findsOneWidget); // 停稳在某一本上
   });
 
-  testWidgets('Shelf3DView：只有中间那本带 Hero，非当前标签关掉', (tester) async {
+  testWidgets('Shelf3DView：只有中间那本启用 Hero，非当前标签全部关掉', (tester) async {
+    await tester.pumpWidget(shelf(books));
+    await tester.pumpAndSettle();
+    final enabled = find.byWidgetPredicate((w) => w is HeroMode && w.enabled);
+    final hero = find.descendant(of: enabled, matching: find.byType(Hero));
+    expect(tester.widget<Hero>(hero).tag, 'vols:1');
     await tester.pumpWidget(shelf(books, hero: false));
     await tester.pumpAndSettle();
-    final heroes = tester.widgetList<Hero>(find.byType(Hero, skipOffstage: false)).toList();
-    expect(heroes.map((h) => h.tag), ['vols:1']);
-    expect(tester.widget<HeroMode>(find.ancestor(of: find.byType(Hero), matching: find.byType(HeroMode)).first).enabled, isFalse);
+    expect(find.byType(Hero), findsWidgets);
+    expect(enabled, findsNothing);
   });
 
   testWidgets('Shelf3DView：圆点指示器可点击切书且封面带 Semantics', (tester) async {

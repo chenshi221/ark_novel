@@ -36,6 +36,7 @@ class Wenku8Client {
     this.dio = (dio ?? Dio())
       ..options = BaseOptions(
         headers: headers,
+        extra: {'sessionEpoch': _sessionEpoch},
         responseType: ResponseType.bytes,
         followRedirects: false,
         validateStatus: (status) => status != null,
@@ -45,9 +46,13 @@ class Wenku8Client {
       )
       ..interceptors.add(_CloudflareInterceptor(onChallengeTriggered: _onCfDetected))
       ..interceptors.add(_ThrottleInterceptor(rateLimitPause, challengeGate: _challengeGateFor, cooldownError: _cooldownErrorFor));
+    setAdapter(this.dio.httpClientAdapter);
     // 浏览器自己管理 cookie，CookieManager 在网页环境会断言失败（网页预览的 cookie 由转发程序保存）
-    if (!kIsWeb) this.dio.interceptors.add(_OriginCookieManager(_cookieJar));
+    if (!kIsWeb) this.dio.interceptors.add(_OriginCookieManager(this));
   }
+
+  /// Dio 在最后一个拦截器之后还要异步准备请求体。切换网络栈时也保留发包前的会话检查。
+  void setAdapter(HttpClientAdapter adapter) => dio.httpClientAdapter = _DispatchAdapter(adapter, _current);
 
   @visibleForTesting
   ({DateTime lastDispatch, DateTime pausedUntil}) get throttleTiming {
@@ -64,6 +69,29 @@ class Wenku8Client {
   final CookieJar _cookieJar;
   final Duration challengeCooldown;
   final Duration transientRetryDelay;
+
+  int _sessionEpoch = 0;
+  Future<void> _cookieWrites = Future.value();
+
+  bool _current(RequestOptions options) => options.extra['sessionEpoch'] == _sessionEpoch;
+
+  /// Dio 在创建 RequestOptions 时复制 extra，排队、重试和重定向都沿用最初的代号。
+  void invalidateSession() {
+    dio.options.extra['sessionEpoch'] = ++_sessionEpoch;
+    _inflight.clear();
+    _hostClearedAt.clear();
+    _hostFailedAt.clear();
+    for (final gate in _hostChallenges.values) {
+      if (!gate.isCompleted) gate.complete();
+    }
+    _hostChallenges.clear();
+  }
+
+  Future<void> _writeCookies(Future<void> Function() write) {
+    final next = _cookieWrites.then((_) => write());
+    _cookieWrites = next.then<void>((_) {}, onError: (_) {});
+    return next;
+  }
 
   late final Dio dio;
 
@@ -100,7 +128,7 @@ class Wenku8Client {
 
   Completer<void>? _onCfDetected(String host, RequestOptions options) {
     final owner = options.extra['challengeOwner'];
-    if (options.extra['cfFallback'] != true || owner is! _ChallengeOwner || owner.closed || _hostChallenges.containsKey(host)) return null;
+    if (!_current(options) || !_usesChallengeGate(options) || owner is! _ChallengeOwner || owner.closed || _hostChallenges.containsKey(host)) return null;
     owner.host = host;
     return _hostChallenges[host] = owner.gate;
   }
@@ -144,14 +172,17 @@ class Wenku8Client {
   }
 
   /// 把登录后拿到的 cookie 字符串（`a=1;b=2`）写入 cookie jar，对 [hosts] 里的每个节点都生效。
-  Future<void> restoreCookie(String cookie, Iterable<String> hosts) async {
+  Future<void> restoreCookie(String cookie, Iterable<String> hosts) => _writeCookies(() async {
     final cookies = parseCookieString(cookie);
     for (final host in hosts) {
       await _cookieJar.saveFromResponse(Uri.parse(host), cookies);
     }
-  }
+  });
 
-  Future<void> clearCookie() => _cookieJar.deleteAll();
+  Future<void> clearCookie() {
+    invalidateSession();
+    return _writeCookies(_cookieJar.deleteAll);
+  }
 
   /// 导出 cookie jar 里会发给 [host] 的 cookie（名字 → 值），用来把服务端续期过的 cookie 存回本地。
   Future<Map<String, String>> exportCookies(String host) async => {for (final c in await _cookieJar.loadForRequest(Uri.parse(host))) c.name: c.value};
@@ -191,35 +222,22 @@ class Wenku8Client {
     }
     if (entry == null) {
       final internalCancel = CancelToken();
-      entry = _InflightGet(internalCancel);
-      // 静默预取不占前台单飞条目，避免前台请求继承禁用验证的策略。
-      if (allowChallengeFallback) _inflight[key] = entry;
-      entry.future = _fetchPage(target, currentCharset, referer, internalCancel, retryTransient: true, allowChallengeFallback: allowChallengeFallback).whenComplete(() {
+      entry = _inflight[key] = _InflightGet(internalCancel)..attach(allowChallengeFallback);
+      entry.future = _fetchPage(target, currentCharset, referer, internalCancel, retryTransient: true, inflight: entry).whenComplete(() {
         if (identical(_inflight[key], entry)) _inflight.remove(key);
       });
+    } else {
+      entry.attach(allowChallengeFallback);
     }
-    entry.waiters++;
-    if (cancelToken == null) {
-      try {
-        return await entry.future;
-      } finally {
-        entry.waiters--;
-      }
-    }
+    if (cancelToken == null) return entry.future;
 
     final active = entry;
-    var cancelled = false;
-    try {
-      return await waitWithCancel(active.future, cancelToken, onCancel: () {
-        cancelled = true;
-        if (--active.waiters == 0) {
-          if (identical(_inflight[key], active)) _inflight.remove(key);
-          active.internalCancel.cancel(cancelToken.cancelError?.error);
-        }
-      });
-    } finally {
-      if (!cancelled) active.waiters--;
-    }
+    return waitWithCancel(active.future, cancelToken, onCancel: () {
+      if (active.drop(allowChallengeFallback)) {
+        if (identical(_inflight[key], active)) _inflight.remove(key);
+        active.internalCancel.cancel(cancelToken.cancelError?.error);
+      }
+    });
   }
 
   Future<String> _fetchPage(
@@ -229,9 +247,10 @@ class Wenku8Client {
     CancelToken? cancelToken, {
     required bool retryTransient,
     bool allowChallengeFallback = true,
+    _InflightGet? inflight,
   }) async {
     final requestStarted = DateTime.now();
-    final owner = _ChallengeOwner();
+    final owner = _ChallengeOwner(inflight, _sessionEpoch);
     final Uint8List bytes;
     try {
       bytes = await _getRetrying(
@@ -248,11 +267,12 @@ class Wenku8Client {
       if (e is! CloudflareChallengeException && e is! Cloudflare403Exception) {
         rethrow;
       }
-      final fallback = allowChallengeFallback ? challengeFallback : null;
-      if (fallback == null || e.requestOptions.extra['cfCooldownHit'] == true) {
+      final fallback = (inflight?.allowChallengeFallback ?? allowChallengeFallback) ? challengeFallback : null;
+      if (fallback == null || owner.epoch != _sessionEpoch || e.requestOptions.extra['cfCooldownHit'] == true) {
         rethrow;
       }
       final fallbackTarget = e.requestOptions.uri.toString().isNotEmpty ? e.requestOptions.uri.toString() : target;
+      inflight?.handlingChallenge = true;
       return await _handleChallenge(cfHost, fallbackTarget, currentCharset, referer, requestStarted, fallback, cancelToken, owner);
     } finally {
       owner.closed = true;
@@ -274,7 +294,7 @@ class Wenku8Client {
     // 若在本次请求在途期间其他请求已经过完盾，直接用新 cookie 重试一次 Dio，不必再拉起无头浏览器
     final clearedAt = _hostClearedAt[host];
     if (owner.host == null && clearedAt != null && !clearedAt.isBefore(requestStarted)) {
-      final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false, allowChallengeFallback: false);
+      final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false, allowChallengeFallback: false, owner: owner);
       return Wenku8Charset.decode(bytes, currentCharset);
     }
 
@@ -287,7 +307,7 @@ class Wenku8Client {
       if (failed != null && DateTime.now().difference(failed.$1) < challengeCooldown) {
         throw failed.$2;
       }
-      final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false, allowChallengeFallback: false);
+      final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false, allowChallengeFallback: false, owner: owner);
       return Wenku8Charset.decode(bytes, currentCharset);
     }
 
@@ -305,17 +325,18 @@ class Wenku8Client {
       _fallbackCount++;
       final task = withChallengeCancel(cancelToken, () => fallback(target, referer: referer));
       html = cancelToken == null ? await task : await waitWithCancel(task, cancelToken);
+      if (owner.epoch != _sessionEpoch) throw DioException.requestCancelled(requestOptions: RequestOptions(path: target), reason: '账号会话已结束');
       _hostClearedAt[host] = DateTime.now();
       _hostFailedAt.remove(host);
     } on DioException catch (err) {
-      if (err is CloudflareChallengeException || err is Cloudflare403Exception) {
+      if (owner.epoch == _sessionEpoch && (err is CloudflareChallengeException || err is Cloudflare403Exception)) {
         _hostFailedAt[host] = (DateTime.now(), err);
       }
       rethrow;
     }
     if (shouldRetryAfterFallback?.call(html) == true) {
       try {
-        final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false, allowChallengeFallback: false);
+        final bytes = await _getRetrying(target, referer, cancelToken, retryTransient: false, allowChallengeFallback: false, owner: owner);
         return Wenku8Charset.decode(bytes, currentCharset);
       } catch (_) {
         if (cancelToken?.cancelError case final error?) throw error;
@@ -333,15 +354,22 @@ class Wenku8Client {
     CancelToken? cancelToken, {
     required bool retryTransient,
     required bool allowChallengeFallback,
-    _ChallengeOwner? owner,
+    required _ChallengeOwner owner,
   }) async {
     var rateLimitTries = 0;
     var transientTries = 0;
+    // 搜索把瞬态错误交回上层按站点冷却重试。429 仍走独立的 Retry-After 排队。
+    final retryErrors = retryTransient && Zone.current[_retryTransientErrors] != false;
     while (true) {
       if (cancelToken?.isCancelled == true) {
         throw cancelToken!.cancelError ?? DioException.requestCancelled(requestOptions: RequestOptions(path: target), reason: 'cancelled');
       }
-      final extra = <String, dynamic>{'cfFallback': allowChallengeFallback && challengeFallback != null, if (allowChallengeFallback) 'challengeOwner': owner};
+      final extra = <String, dynamic>{
+        'sessionEpoch': owner.epoch,
+        'allowReplay': retryErrors,
+        'cfFallback': allowChallengeFallback && challengeFallback != null,
+        if (allowChallengeFallback) 'challengeOwner': owner,
+      };
       try {
         final response = await dio.get(
           target,
@@ -353,14 +381,14 @@ class Wenku8Client {
         if (retryTransient && e.status == 429 && ++rateLimitTries < 3 && cancelToken?.isCancelled != true) {
           continue;
         }
-        if (retryTransient && (e.status == 502 || e.status == 504) && ++transientTries <= 1 && cancelToken?.isCancelled != true) {
+        if (retryErrors && (e.status == 502 || e.status == 504) && ++transientTries <= 1 && cancelToken?.isCancelled != true) {
           await _delayOrCancel(transientRetryDelay, cancelToken);
           continue;
         }
         rethrow;
       } on DioException catch (e) {
         if (e is CloudflareChallengeException || e is Cloudflare403Exception) rethrow;
-        if (retryTransient && _isTransientDioError(e) && ++transientTries <= 1 && cancelToken?.isCancelled != true) {
+        if (retryErrors && _isTransientDioError(e) && ++transientTries <= 1 && cancelToken?.isCancelled != true) {
           await _delayOrCancel(transientRetryDelay, cancelToken);
           continue;
         }
@@ -394,14 +422,15 @@ class Wenku8Client {
   /// [data] 可以是 Map（由 dio 编码），也可以是已经编码好的字符串。
   Future<String> postForm(String url, Object? data, {CancelToken? cancelToken}) async {
     final currentCharset = charset();
+    final extra = {'allowReplay': false, 'sessionEpoch': _sessionEpoch};
     final response = await dio.post(
       url,
       data: data,
       cancelToken: cancelToken,
-      options: Options(contentType: Headers.formUrlEncodedContentType),
+      options: Options(contentType: Headers.formUrlEncodedContentType, extra: extra),
     );
     // 成功提交常用 302/303 跳到结果页；只用 GET 确认，不重发 POST。跳到登录页不能冒充成功。
-    final bytes = await _followRedirect(response, submitting: true, cancelToken: cancelToken);
+    final bytes = await _followRedirect(response, submitting: true, cancelToken: cancelToken, extra: extra);
     return Wenku8Charset.decode(bytes, currentCharset);
   }
 
@@ -450,23 +479,56 @@ class Wenku8Client {
 
 /// 手动处理跳转时，Set-Cookie 只属于签发它的响应。默认插件还会复制到 Location。
 class _OriginCookieManager extends CookieManager {
-  _OriginCookieManager(super.cookieJar);
+  _OriginCookieManager(this.client) : super(client._cookieJar);
+
+  final Wenku8Client client;
 
   @override
-  Future<void> saveCookies(Response response) {
+  Future<void> saveCookies(Response response) async {
     final status = response.statusCode ?? 0;
     final cookies = response.headers['set-cookie'];
-    if (status < 300 || status >= 400 || cookies == null) return super.saveCookies(response);
-    return super.saveCookies(Response<void>(
-      requestOptions: response.requestOptions,
-      redirects: response.redirects,
-      statusCode: status,
-      headers: Headers.fromMap({'set-cookie': cookies}),
-    ));
+    if (cookies == null || cookies.isEmpty) return;
+    await client._writeCookies(() async {
+      if (!client._current(response.requestOptions)) return;
+      if (status < 300 || status >= 400) return super.saveCookies(response);
+      return super.saveCookies(Response<void>(
+        requestOptions: response.requestOptions,
+        redirects: response.redirects,
+        statusCode: status,
+        headers: Headers.fromMap({'set-cookie': cookies}),
+      ));
+    });
   }
 }
 
+/// 调用方可以观察真正开始传输的时刻，排队中取消不占用搜索冷却时间。
+final _onDispatch = Object();
+final _retryTransientErrors = Object();
+T withWenku8Dispatch<T>(void Function() sent, T Function() body, {bool retryTransientErrors = true}) =>
+    runZoned(body, zoneValues: {_onDispatch: sent, _retryTransientErrors: retryTransientErrors});
+
+class _DispatchAdapter implements HttpClientAdapter {
+  _DispatchAdapter(this.inner, this.current);
+
+  final HttpClientAdapter inner;
+  final bool Function(RequestOptions) current;
+
+  @override
+  Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) {
+    if (options.cancelToken?.cancelError case final error?) throw error;
+    if (!current(options)) throw DioException.requestCancelled(requestOptions: options, reason: '账号会话已结束');
+    (Zone.current[_onDispatch] as void Function()?)?.call();
+    return inner.fetch(options, requestStream, cancelFuture);
+  }
+
+  @override
+  void close({bool force = false}) => inner.close(force: force);
+}
+
 class _ChallengeOwner {
+  _ChallengeOwner(this.inflight, this.epoch);
+  final _InflightGet? inflight;
+  final int epoch;
   late final gate = Completer<void>();
   String? host;
   bool closed = false;
@@ -477,7 +539,27 @@ class _InflightGet {
 
   final CancelToken internalCancel;
   late Future<String> future;
-  int waiters = 0;
+  int _waiters = 0;
+  int _challengeWaiters = 0;
+  bool get allowChallengeFallback => _challengeWaiters > 0;
+  bool handlingChallenge = false;
+  bool foreground = false;
+  void Function()? moveToFront;
+
+  void attach(bool allowFallback) {
+    _waiters++;
+    if (allowFallback) _challengeWaiters++;
+    if (!isWenku8Background && !foreground) {
+      foreground = true;
+      moveToFront?.call();
+    }
+  }
+
+  // 只统计共享请求完成前尚未取消的调用。最后一个允许验证的调用离开时，静默任务不得继续占用验证锁。
+  bool drop(bool allowFallback) {
+    if (allowFallback) _challengeWaiters--;
+    return --_waiters == 0 || (handlingChallenge && !allowChallengeFallback);
+  }
 }
 
 Future<DioException?> _waitFutureOrCancel(Future<void> future, CancelToken? cancelToken) {
@@ -561,6 +643,11 @@ class _CloudflareInterceptor extends Interceptor {
 }
 
 const _backgroundKey = #wenku8Background;
+bool get isWenku8Background => Zone.current[_backgroundKey] == true;
+
+_InflightGet? _inflightOf(RequestOptions options) => (options.extra['challengeOwner'] as _ChallengeOwner?)?.inflight;
+
+bool _usesChallengeGate(RequestOptions options) => options.extra['cfFallback'] == true && (_inflightOf(options)?.allowChallengeFallback ?? true);
 
 /// 让现有的网页验证回调把取消令牌传给无头队列，包括异步准备后的调用。
 T withChallengeCancel<T>(CancelToken? token, T Function() body) => runZoned(body, zoneValues: {_challengeCancelKey: token});
@@ -595,13 +682,12 @@ class _ThrottleInterceptor extends Interceptor {
   @override
   Future<void> onRequest(RequestOptions options, RequestInterceptorHandler handler) async {
     final host = options.uri.host.toLowerCase();
-    final useCfGate = options.extra['cfFallback'] == true;
     while (true) {
       if (options.cancelToken?.isCancelled == true) {
         handler.reject(options.cancelToken!.cancelError!);
         return;
       }
-      if (useCfGate) {
+      if (_usesChallengeGate(options)) {
         final gate = challengeGate?.call(host);
         if (gate != null) {
           final cancelled = await _waitFutureOrCancel(gate, options.cancelToken);
@@ -625,7 +711,7 @@ class _ThrottleInterceptor extends Interceptor {
       }
 
       // 排队期间可能刚触发了该域名的单飞 CF 挑战或冷却：先释放节流槽位，避免白撞 403 或卡住其他域名
-      if (useCfGate) {
+      if (_usesChallengeGate(options)) {
         final gate = challengeGate?.call(host);
         final err = gate == null ? cooldownError?.call(host, options) : null;
         if (gate != null || err != null) {
@@ -650,10 +736,23 @@ class _ThrottleInterceptor extends Interceptor {
 
   Future<bool> _acquireTurn(RequestOptions options) async {
     final turn = Completer<bool>();
-    final isBg = Zone.current[_backgroundKey] == true;
-    final queue = isBg ? _background : _foreground;
+    final entry = _inflightOf(options);
+    final foreground = entry?.foreground ?? !isWenku8Background;
+    var queue = foreground ? _foreground : _background;
     queue.add(turn);
-    if (!isBg && _wake != null && !_wake!.isCompleted) _wake!.complete();
+    void wake() {
+      if (_wake != null && !_wake!.isCompleted) _wake!.complete();
+    }
+    if (foreground) {
+      wake();
+    } else if (entry != null) {
+      entry.moveToFront = () {
+        if (turn.isCompleted || !_background.remove(turn)) return;
+        queue = _foreground;
+        queue.add(turn);
+        wake();
+      };
+    }
     final cancelToken = options.cancelToken;
     final detach = cancelToken == null ? null : listenForCancel(cancelToken, (_) {
       if (!turn.isCompleted) {
@@ -665,6 +764,7 @@ class _ThrottleInterceptor extends Interceptor {
     try {
       return await turn.future;
     } finally {
+      entry?.moveToFront = null;
       detach?.call();
     }
   }

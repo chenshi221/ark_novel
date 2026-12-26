@@ -158,10 +158,13 @@ void main() {
     final label = find.textContaining(RegExp(r'^连载\s*\d+$'), findRichText: true).first;
     await tester.tap(label);
     await tester.pumpAndSettle();
-    expect(Focus.of(tester.element(label)).canRequestFocus, isFalse);
+    expect(Focus.of(tester.element(label)).canRequestFocus, isTrue);
     final searchIcon = find.descendant(of: find.byTooltip('搜索书架'), matching: find.byIcon(Icons.search));
-    expect(Focus.of(tester.element(searchIcon)).canRequestFocus, isFalse);
+    expect(Focus.of(tester.element(searchIcon)).canRequestFocus, isTrue);
+    expect(FocusManager.instance.primaryFocus?.debugLabel, 'shelf-spine');
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    expect(FocusManager.instance.primaryFocus?.debugLabel, isNot('shelf-spine'));
     await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);

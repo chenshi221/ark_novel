@@ -28,21 +28,34 @@ class _LoginPageState extends ConsumerState<LoginPage> {
   late final _proxy = TextEditingController(text: ref.read(sessionStoreProvider).proxy);
   late int _keepSeconds = ref.read(sessionStoreProvider).keepSeconds;
   bool _remember = false;
+  bool _usernameEdited = false;
+  bool _passwordEdited = false;
+  bool _rememberEdited = false;
   bool _showPassword = false;
   bool _busy = false;
+  Wenku8Node? _switchingTo;
+  Future<void>? _nodeChange;
   String? _error;
 
   @override
   void initState() {
     super.initState();
-    ref.read(sessionStoreProvider).loadLogin().then((saved) {
-      if (saved == null || !mounted) return;
+    _loadLogin();
+  }
+
+  Future<void> _loadLogin() async {
+    try {
+      final saved = await ref.read(sessionStoreProvider).loadLogin();
+      if (saved == null || !mounted || _busy) return;
       setState(() {
-        _remember = true;
-        _username.text = saved.$1;
-        _password.text = saved.$2;
+        if (!_usernameEdited) _username.text = saved.$1;
+        // 不把旧账号的密码填给另一个用户名，也不替用户决定记住新输入的凭据。
+        if (!_passwordEdited && _username.text.trim() == saved.$1) _password.text = saved.$2;
+        if (!_rememberEdited && !_usernameEdited && !_passwordEdited) _remember = true;
       });
-    });
+    } catch (_) {
+      // 安全存储暂时不可读时仍允许手动登录。
+    }
   }
 
   @override
@@ -54,6 +67,7 @@ class _LoginPageState extends ConsumerState<LoginPage> {
   }
 
   Future<void> _run(Future<void> Function() action) async {
+    if (_busy) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -67,27 +81,49 @@ class _LoginPageState extends ConsumerState<LoginPage> {
     }
   }
 
+  Future<void> _switchNode(Set<Wenku8Node> nodes) async {
+    if (_busy || _nodeChange != null) return;
+    final node = nodes.first;
+    setState(() {
+      _switchingTo = node;
+      _error = null;
+    });
+    try {
+      _nodeChange = ref.read(nodeProvider.notifier).set(node);
+      await _nodeChange;
+    } catch (e) {
+      if (mounted) setState(() => _error = friendlyError(e));
+    } finally {
+      _nodeChange = null;
+      if (mounted) setState(() => _switchingTo = null);
+    }
+  }
+
   Future<void> _submit() => _run(() async {
     final store = ref.read(sessionStoreProvider);
-    final username = _username.text.trim();
-    if (username.isEmpty || _password.text.isEmpty) throw '请输入用户名和密码';
+    final (username, password, remember, keepSeconds) = (_username.text.trim(), _password.text, _remember, _keepSeconds);
+    if (username.isEmpty || password.isEmpty) throw '请输入用户名和密码';
     final cleanProxy = _proxy.text.replaceFirst(RegExp(r'^https?://', caseSensitive: false), '').trim();
     if (cleanProxy != _proxy.text) _proxy.text = cleanProxy;
+    // 线路持久化后才会更新 nodeProvider。按钮和键盘提交都必须等待同一次写入。
+    if (_nodeChange != null) await _nodeChange;
+    if (!mounted) return;
+    final loginUrl = '${siteBase(ref.read(nodeProvider))}/login.php';
     await ref.read(proxyProvider.notifier).set(cleanProxy);
-    await store.setKeepSeconds(_keepSeconds);
+    await store.setKeepSeconds(keepSeconds);
+    if (!mounted) return;
     if (isWebPreview) {
-      await ref.read(sessionProvider.notifier).loginWithPassword(username, _password.text, _keepSeconds);
+      await ref.read(sessionProvider.notifier).loginWithPassword(username, password, keepSeconds);
     } else {
-      if (!mounted) return;
       final result = await Navigator.of(context).push<WebSessionResult>(
         MaterialPageRoute(
-          builder: (_) => LoginWebViewPage(url: '${siteBase(ref.read(nodeProvider))}/login.php', title: '登录轻小说文库', username: username, password: _password.text, keepSeconds: _keepSeconds),
+          builder: (_) => LoginWebViewPage(url: loginUrl, title: '登录轻小说文库', username: username, password: password, keepSeconds: keepSeconds),
         ),
       );
-      if (result == null) return;
+      if (result == null || !mounted) return;
       await ref.read(sessionProvider.notifier).loginWithCookie(result.cookies, userAgent: result.userAgent, origin: result.origin);
     }
-    await store.saveLogin(_remember ? username : null, _remember ? _password.text : null);
+    await store.saveLogin(remember ? username : null, remember ? password : null);
     // 从详情、搜索等子页面点进来登录时返回原页面；否则回书架
     if (mounted) {
       if (context.canPop()) {
@@ -158,6 +194,7 @@ class _LoginPageState extends ConsumerState<LoginPage> {
           children: [
             TextField(
               controller: _username,
+              onChanged: (_) => _usernameEdited = true,
               enabled: !_busy,
               decoration: const InputDecoration(label: Text('用户名')),
               textInputAction: TextInputAction.next,
@@ -166,6 +203,7 @@ class _LoginPageState extends ConsumerState<LoginPage> {
             const SizedBox(height: 14),
             TextField(
               controller: _password,
+              onChanged: (_) => _passwordEdited = true,
               enabled: !_busy,
               obscureText: !_showPassword,
               decoration: InputDecoration(
@@ -195,7 +233,12 @@ class _LoginPageState extends ConsumerState<LoginPage> {
         controlAffinity: ListTileControlAffinity.leading,
         title: const Text('记住用户名和密码'),
         value: _remember,
-        onChanged: _busy ? null : (v) => setState(() => _remember = v ?? false),
+        onChanged: _busy
+            ? null
+            : (v) => setState(() {
+                _rememberEdited = true;
+                _remember = v ?? false;
+              }),
       ),
       if (!isWebPreview) ...[
         const SizedBox(height: 8),
@@ -206,12 +249,8 @@ class _LoginPageState extends ConsumerState<LoginPage> {
             ButtonSegment(value: Wenku8Node.wwwWenku8Net, label: Text('wenku8.net')),
             ButtonSegment(value: Wenku8Node.wwwWenku8Cc, label: Text('wenku8.cc')),
           ],
-          selected: {ref.watch(nodeProvider)},
-          onSelectionChanged: _busy
-              ? null
-              : (s) async {
-                  await ref.read(nodeProvider.notifier).set(s.first);
-                },
+          selected: {_switchingTo ?? ref.watch(nodeProvider)},
+          onSelectionChanged: _busy || _switchingTo != null ? null : _switchNode,
         ),
         const SizedBox(height: 16),
         TextField(
@@ -220,15 +259,20 @@ class _LoginPageState extends ConsumerState<LoginPage> {
           decoration: const InputDecoration(label: Text('HTTP 代理（可选）'), hint: Text('127.0.0.1:7890', maxLines: 1, overflow: TextOverflow.ellipsis)),
         ),
         const SizedBox(height: 4),
-        Text('连不上时填写（无需加 http://）。App 不会自动读取系统代理。', style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
-        const SizedBox(height: 8),
-        SwitchListTile(
-          contentPadding: EdgeInsets.zero,
-          title: const Text('系统网络栈'),
-          subtitle: Text('更容易通过 Cloudflare 验证，切换后立即生效（设了代理时不启用）', style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
-          value: ref.watch(nativeNetProvider),
-          onChanged: _busy ? null : (v) => ref.read(nativeNetProvider.notifier).set(v),
+        Text(
+          '连不上时填写（无需加 http://）。${webViewUsesSystemProxy ? webViewProxyNote : 'App 不会自动读取系统代理。'}',
+          style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant),
         ),
+        if (nativeNetworkSupported) ...[
+          const SizedBox(height: 8),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('系统网络栈'),
+            subtitle: Text('更容易通过 Cloudflare 验证，切换后立即生效（设了代理时不启用）', style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant)),
+            value: ref.watch(nativeNetProvider),
+            onChanged: _busy ? null : (v) => ref.read(nativeNetProvider.notifier).set(v),
+          ),
+        ],
       ],
       const SizedBox(height: 24),
       SizedBox(

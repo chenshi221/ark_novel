@@ -46,7 +46,7 @@ class _RuinsSceneState extends State<RuinsScene> with SingleTickerProviderStateM
   static const _minFrameDelta = 1.0 / (90.0 * 24.0);
 
   late final _t = AnimationController(vsync: this, duration: const Duration(seconds: 90));
-  final _frame = ValueNotifier<double>(0);
+  final _frame = _RuinsFrame();
   double _lastEmitted = -1;
   bool _active = true;
 
@@ -54,8 +54,8 @@ class _RuinsSceneState extends State<RuinsScene> with SingleTickerProviderStateM
     final v = _t.value;
     final delta = v >= _lastEmitted ? (v - _lastEmitted) : (1.0 - _lastEmitted + v);
     if (_lastEmitted < 0 || delta >= _minFrameDelta) {
+      _frame.advance(v, _lastEmitted < 0 ? v : delta);
       _lastEmitted = v;
-      _frame.value = v;
     }
   }
 
@@ -177,12 +177,26 @@ class _StaticSkyPainter extends CustomPainter {
   bool shouldRepaint(_StaticSkyPainter old) => old.c != c || old.dark != dark;
 }
 
+/// 每个场景独立记录两层云的像素位移。调整窗口只改变下一帧的速度，不缩放已经走过的路程。
+class _RuinsFrame extends ValueNotifier<double> {
+  _RuinsFrame() : super(0);
+
+  double width = 0;
+  double far = 0, near = 0;
+
+  void advance(double phase, double delta) {
+    far += delta * width * .35;
+    near += delta * width * .7;
+    value = phase;
+  }
+}
+
 /// 动态双层云带：预缓存完整平铺周期的 [Path]，重绘时仅按水平偏移平移并复用同一 [Paint]，零逐帧 Path 分配。
 class _DynamicCloudsPainter extends CustomPainter {
   _DynamicCloudsPainter(this.c, this.t) : super(repaint: t);
 
   final RuinsColors c;
-  final ValueNotifier<double> t;
+  final _RuinsFrame t;
 
   static final _paint = Paint()..isAntiAlias = true;
   static final _pathCache = <(int, int, int, int), (double, Path)>{};
@@ -191,14 +205,14 @@ class _DynamicCloudsPainter extends CustomPainter {
   void paint(Canvas canvas, Size size) {
     final w = size.width, h = size.height;
     if (w <= 0 || h <= 0) return;
-    final drift = t.value * w;
+    t.width = w;
     // 远处一层淡紫的云，飘得慢；近处奶油色的云带一层偏紫的阴影，飘得快一点
-    _cloudBand(canvas, w, h * 0.6, h * 0.17, c.cloudBack, c.cloudBack, drift * 0.35, 3);
-    _cloudBand(canvas, w, h * 0.46, h * 0.15, c.cloud, c.cloudShade, drift * 0.7, 11);
+    t.far = _cloudBand(canvas, w, h * 0.6, h * 0.17, c.cloudBack, c.cloudBack, t.far, 3);
+    t.near = _cloudBand(canvas, w, h * 0.46, h * 0.15, c.cloud, c.cloudShade, t.near, 11);
   }
 
   /// 一排起伏的云：底边平，顶上一串大小不一的圆，阴影层整体往右下偏一点；横向循环平移。
-  void _cloudBand(Canvas canvas, double w, double base, double r, Color fill, Color shade, double dx, int seed) {
+  double _cloudBand(Canvas canvas, double w, double base, double r, Color fill, Color shade, double dx, int seed) {
     final key = (w.round(), base.round(), r.round(), seed);
     var cached = _pathCache.remove(key);
     if (cached == null) {
@@ -206,7 +220,8 @@ class _DynamicCloudsPainter extends CustomPainter {
       final rnd = math.Random(seed);
       final bumps = <(double, double, double)>[];
       var x = 0.0;
-      while (x < w * 2) {
+      // 同样高度的云带使用相同平铺周期，加宽窗口只需向右多铺几次。
+      while (x < r * 36) {
         final rr = r * (0.55 + rnd.nextDouble() * 0.6);
         bumps.add((x, base - rr * (0.2 + rnd.nextDouble() * 0.5), rr));
         x += rr * 1.25;
@@ -215,9 +230,9 @@ class _DynamicCloudsPainter extends CustomPainter {
       final totalSpan = period + w + 20;
       final path = Path()..addRect(Rect.fromLTWH(-10, base - r * 0.2, totalSpan + 20, r * 0.75));
       for (final (bx, by, br) in bumps) {
-        for (final k in const [-1, 0, 1]) {
+        for (var k = -1; bx + k * period - br <= totalSpan + 10; k++) {
           final cx = bx + k * period;
-          if (cx + br < -10 || cx - br > totalSpan + 10) continue;
+          if (cx + br < -10) continue;
           path.addOval(Rect.fromCircle(center: Offset(cx, by), radius: br));
           // 下沿也鼓出一点，云才是一团一团的
           path.addOval(Rect.fromCircle(center: Offset(cx + br * 0.5, base + r * 0.5), radius: br * 0.5));
@@ -238,6 +253,7 @@ class _DynamicCloudsPainter extends CustomPainter {
     }
     canvas.drawPath(path, _paint..color = fill);
     canvas.restore();
+    return shift;
   }
 
   @override

@@ -1,3 +1,5 @@
+import 'dart:math' show max;
+
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import 'sync_merge.dart';
@@ -18,9 +20,12 @@ class Bookmark {
   final DateTime time;
 }
 
-/// 书签：全局一个列表，新的在前。同一章同一位置（偏移相差 40 字以内）视为同一个，再加一次就是取消。
+/// 书签：全局一个列表，新的在前。正文允许 40 字偏差，章首和插图只认原位。
 class Bookmarks {
   Bookmarks._();
+
+  static const textTolerance = 40;
+  static const chapterStartExcerpt = '（章首书签）';
 
   static Box get _box => Hive.box('session');
 
@@ -98,24 +103,38 @@ class Bookmarks {
     return List<Bookmark>.of(aid == null ? _cachedAll : (_cachedByAid[aid] ?? const []));
   }
 
-  static Future<void> _save(List<Bookmark> list, [Iterable<String> removed = const []]) {
+  static Future<void> _save(List<Bookmark> list, [Bookmark? removed]) {
     _cachedRaw = _unset;
-    return SyncMerge.writeWithTombstones(removed, {'bookmarks': [
+    final deletions = {if (removed != null) _key(removed): removed.time.millisecondsSinceEpoch};
+    return SyncMerge.writeWithTombstones(deletions.keys, {'bookmarks': [
       for (final b in list) {'aid': b.aid, 'book': b.book, 'cid': b.cid, 'chapter': b.chapter, 'offset': b.offset, 'excerpt': b.excerpt, 'time': b.time.millisecondsSinceEpoch},
-    ]});
+    ]}, minimumTimes: deletions);
   }
 
-  static bool _near(Bookmark b, String aid, String cid, int offset) => b.aid == aid && b.cid == cid && (b.offset - offset).abs() <= 40;
-
-  static bool has(String aid, String cid, int offset) {
+  static int? _target(String aid, String cid, int offset, int? textLength) {
     _ensureCache();
     final offsets = _cachedByChapter[(aid, cid)];
-    if (offsets == null) return false;
-    for (var i = 0; i < offsets.length; i++) {
-      if ((offsets[i] - offset).abs() <= 40) return true;
-    }
-    return false;
+    return offsets == null ? null : nearestOffset(offsets, offset, textLength: textLength);
   }
+
+  /// 本机和同步共用位置规则。正文只命中最近的一枚，同距取靠前的。
+  static int? nearestOffset(Iterable<int> offsets, int offset, {int? textLength}) {
+    int? best;
+    var distance = textTolerance + 1;
+    for (final candidate in offsets) {
+      if (candidate == offset) return candidate;
+      if (offset == 0 || candidate == 0) continue;
+      if (textLength != null && (offset > textLength || candidate > textLength)) continue;
+      final delta = (candidate - offset).abs();
+      if (delta < distance || (delta == distance && best != null && candidate < best)) {
+        best = candidate;
+        distance = delta;
+      }
+    }
+    return best;
+  }
+
+  static bool has(String aid, String cid, int offset, {int? textLength}) => _target(aid, cid, offset, textLength) != null;
 
   /// 有书签的书号集合（书架筛选直接查，不逐本构造对象）。
   static Set<String> bookmarkedAids() {
@@ -130,20 +149,49 @@ class Bookmarks {
   }
 
   /// 已有就删除，没有就添加；返回添加后是否存在。
-  static Future<bool> toggle(String aid, String book, String cid, String chapter, int offset, String excerpt) async {
+  static Future<bool> toggle(String aid, String book, String cid, String chapter, int offset, String excerpt, {int? textLength}) async {
+    final target = _target(aid, cid, offset, textLength);
     final list = all();
-    final removed = list.where((b) => _near(b, aid, cid, offset)).toSet();
-    if (removed.isNotEmpty) {
-      await _save(list.where((b) => !removed.contains(b)).toList(), removed.map(_key));
+    if (target != null) {
+      final index = list.indexWhere((b) => b.aid == aid && b.cid == cid && b.offset == target);
+      final removed = list.removeAt(index);
+      await _save(list, removed);
       return false;
     }
-    await _save([Bookmark(aid: aid, book: book, cid: cid, chapter: chapter, offset: offset, excerpt: excerpt, time: DateTime.now()), ...list]);
+    final deleted = SyncMerge.tombs()['b:$aid:$cid:$offset'] ?? 0;
+    await _save([Bookmark(aid: aid, book: book, cid: cid, chapter: chapter, offset: offset, excerpt: excerpt, time: _after(deleted)), ...list]);
     return true;
   }
 
   static String _key(Bookmark b) => 'b:${b.aid}:${b.cid}:${b.offset}';
 
+  static DateTime _after(int time) => DateTime.fromMillisecondsSinceEpoch(max(DateTime.now().millisecondsSinceEpoch, time + 1));
+
   static Future<void> remove(Bookmark b) async {
-    await _save(all().where((e) => !(e.aid == b.aid && e.cid == b.cid && e.offset == b.offset)).toList(), [_key(b)]);
+    await removeWithUndo(b);
+  }
+
+  /// 只删除列表显示的那个版本。撤销绑定本次墓碑，允许原本共存的相邻插图，保留随后同步的变更。
+  static Future<Future<bool> Function()?> removeWithUndo(Bookmark b) async {
+    final key = _key(b);
+    final list = all();
+    final index = list.indexWhere((e) => _key(e) == key && e.time.millisecondsSinceEpoch == b.time.millisecondsSinceEpoch);
+    if (index < 0) return null;
+    list.removeAt(index);
+    bool near(Bookmark e) => e.aid == b.aid && e.cid == b.cid &&
+        (e.offset == b.offset || e.offset != 0 && b.offset != 0 && (e.offset - b.offset).abs() <= textTolerance);
+    final neighbors = {for (final e in list.where(near)) (e.offset, e.time)};
+    final write = _save(list, b);
+    // writeWithTombstones 在首个 await 前写入 Hive 内存，等待落盘期间同步可能再次修改墓碑。
+    final deleted = SyncMerge.tombs()[key]!;
+    await write;
+    return () async {
+      if (SyncMerge.tombs()[key] != deleted || SyncMerge.isDeleted(key, deleted + 1)) return false;
+      final current = all();
+      if (current.where(near).any((e) => e.offset == b.offset || !neighbors.contains((e.offset, e.time)))) return false;
+      final restored = Bookmark(aid: b.aid, book: b.book, cid: b.cid, chapter: b.chapter, offset: b.offset, excerpt: b.excerpt, time: _after(deleted));
+      await _save([restored, ...current]);
+      return true;
+    };
   }
 }

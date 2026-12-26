@@ -36,14 +36,14 @@ class VolumeCoverQueue {
   final _bgmQueue = <String>[];
   var _bgmRunning = 0;
   final _bgmFailed = <String>{}; // 连不上 Bangumi、图下不下来的书，这次运行不再试
-  final _emptyTried = <(String, String)>{}; // 之前记成 '' 但现在有插图章的卷，本次运行重抓一次
+  final _emptyTried = <(String, String, String?)>{}; // 之前记成 '' 但现在有插图章的卷，每个插图 cid 重抓一次
   final _tempCovers = <(String, String), String>{}; // 文库图床/章节拉取失败时临时用 Bangumi 兜底（不落库，恢复后换回原站）
   final _tempRequested = <(String, String)>{}; // 需要临时兜底的卷（(aid, '') 表示整本书缺目录时的兜底）
   final _tempTried = <(String, String)>{};
   final _tempFilling = <String>{};
   final _tempQueue = <String>[];
   var _tempRunning = 0;
-  final _officialTried = <(String, String)>{}; // 本轮已经尝试过原站取封面的卷，避免 build 反复入队
+  final _officialTried = <(String, String, String?)>{}; // 原站按书、卷名与插图 cid 去重，换章后仍可入队
   final _failedUrls = <String>{}; // 本轮实际下载失败的封面地址（如旧缓存没命中或站点小封面被拦），刷新或重启后清空重试
   bool _netBlocked = false; // 连着几本失败时先熔断，本轮直接走 Bangumi 兜底；刷新或下次启动再试原站
   int _bgPauseCount = 0;
@@ -102,7 +102,7 @@ class VolumeCoverQueue {
     for (final aid in aids) {
       final v = Volumes.of(aid).firstOrNull;
       if (v != null && Volumes.cover(aid, v.title) == null) {
-        _addBounded(_officialTried, (aid, v.title));
+        _addBounded(_officialTried, (aid, v.title, v.illus));
         if (!_bg.contains((aid, v.title)) && !_queue.contains((aid, v.title))) _bg.add((aid, v.title));
       }
     }
@@ -161,7 +161,7 @@ class VolumeCoverQueue {
         _ref.read(imageStoreProvider).allowAutoSr(url);
         return url;
       }
-      if (v.illus != null && !_netBlocked && _addBounded(_emptyTried, (aid, v.title)) && !_queue.contains((aid, v.title))) {
+      if (v.illus != null && !_netBlocked && _addBounded(_emptyTried, (aid, v.title, v.illus)) && !_queue.contains((aid, v.title))) {
         _queue.add((aid, v.title));
         Future.microtask(_pump);
       }
@@ -171,8 +171,7 @@ class VolumeCoverQueue {
     final temp = _tempCovers[(aid, v.title)];
     if (_netBlocked) {
       if (temp == null) _requestTemp(aid, v.title);
-    } else if (_addBounded(_officialTried, (aid, v.title)) && !_queue.contains((aid, v.title))) {
-      _bg.remove((aid, v.title));
+    } else if ((_bg.remove((aid, v.title)) || _addBounded(_officialTried, (aid, v.title, v.illus))) && !_queue.contains((aid, v.title))) {
       _queue.add((aid, v.title));
       Future.microtask(_pump);
     }
@@ -238,6 +237,12 @@ class VolumeCoverQueue {
 
   Future<void> _pump() => _pumping ??= _runPump().whenComplete(() => _pumping = null);
 
+  bool _unchanged(String aid, Vol original, String? url) {
+    if (!LibraryStore.contains(aid) || Volumes.cover(aid, original.title) != url || Volumes.isManualCover(aid, original.title)) return false;
+    final latest = Volumes.of(aid).where((v) => v.title == original.title).firstOrNull;
+    return latest != null && latest.illus == original.illus;
+  }
+
   Future<void> _runPump() async {
     var failures = 0;
     // 单本出错就跳过并尝试临时用 Bangumi 兜底；连着几本都出错多半是网络问题或被限流，先停并把队列里剩余的排入受控 Bangumi 兜底队列
@@ -265,7 +270,7 @@ class VolumeCoverQueue {
       final (aid, title) = key;
       final v = Volumes.of(aid).where((v) => v.title == title).firstOrNull;
       final existing = Volumes.cover(aid, title);
-      if (v == null || (existing != null && (existing.isNotEmpty || v.illus == null))) continue;
+      if (v == null || (existing != null && (existing.isNotEmpty || v.illus == null)) || Volumes.isManualCover(aid, title)) continue;
       if (v.illus == null) {
         await Volumes.setCover(aid, title, '');
         _enqueueBangumi(aid);
@@ -279,7 +284,10 @@ class VolumeCoverQueue {
           content = await runInBackground<Future<Content>>(() => _ref.read(apiProvider).chapter(aid, v.illus!));
         } on ChapterLockedException {
           // 受限书：哪一卷的插图都取不到，不用一卷一卷去试；没取过的都记成没插图，再一次按卷号从 Bangumi 补上
-          await Volumes.setCovers(aid, {for (final x in Volumes.of(aid)) if (Volumes.cover(aid, x.title) == null) x.title: ''});
+          if (!_unchanged(aid, v, existing)) continue;
+          await Volumes.setCovers(aid, {
+            for (final x in Volumes.of(aid)) if (Volumes.cover(aid, x.title) == null && !Volumes.isManualCover(aid, x.title)) x.title: '',
+          });
           _queue.removeWhere((e) => e.$1 == aid);
           _bg.removeWhere((e) => e.$1 == aid);
           _enqueueBangumi(aid);
@@ -299,6 +307,7 @@ class VolumeCoverQueue {
         continue;
       }
       failures = 0;
+      if (!_unchanged(aid, v, existing)) continue;
       _tempCovers.remove((aid, title));
       _tempCovers.remove((aid, ''));
       await Volumes.setCover(aid, title, url);
@@ -421,17 +430,22 @@ class VolumeCoverQueue {
     }
     try {
       final s = await _ref.read(bangumiProvider).series(aid);
-      // 补的时候又有卷变成没插图的（比如受限书一次记了一整本），接着补
+      // 任务内去重不能受 512 项会话缓存淘汰影响，否则超长目录会一直重复扫描。
+      final visited = <String>{};
       while (true) {
         final vols = Volumes.of(aid);
-        final empty = {for (final v in vols) if (Volumes.cover(aid, v.title) == '' && _addBounded(_bgmTried, (aid, v.title))) v.title};
+        final empty = {
+          for (final v in vols)
+            if (Volumes.cover(aid, v.title) == '' && visited.add(v.title) && _addBounded(_bgmTried, (aid, v.title))) v.title: v,
+        };
         if (empty.isEmpty || s == null) break;
         // 拿所有卷去对（Bangumi 认不出卷号时要按全部正卷的顺序对），只用没插图的那些；正卷之外的（8.5 卷、外传）再按外传对
         final titles = [for (final v in vols) v.title];
         for (final MapEntry(key: title, value: img) in {...matchExtraCovers(titles, s), ...matchVolumeCovers(titles, s.vols)}.entries) {
-          if (!empty.contains(title)) continue;
+          final volume = empty[title];
+          if (volume == null) continue;
           final url = await _trimmed(img);
-          if (Volumes.cover(aid, title) == '') await Volumes.setCover(aid, title, url); // 下载期间手动换过的不动
+          if (_unchanged(aid, volume, '')) await Volumes.setCover(aid, title, url);
         }
       }
     } catch (_) {
@@ -450,8 +464,9 @@ class VolumeCoverQueue {
     final manualOn = AppPrefs.read(P.coverTrim, false);
     for (final aid in aids) {
       for (final MapEntry(key: title, value: saved) in Volumes.covers(aid).entries) {
-        final manual = saved.contains('#crop=');
+        final manual = Volumes.isManualCover(aid, title);
         if (saved.isEmpty || (manual && !manualOn)) continue;
+        final original = Volumes.of(aid).where((v) => v.title == title).firstOrNull;
         final (:url, :crop) = splitCrop(saved);
         final bytes = await store.cached(url);
         if (bytes == null) continue;
@@ -459,7 +474,9 @@ class VolumeCoverQueue {
           final from = crop ?? const ui.Rect.fromLTWH(0, 0, 1, 1);
           final px = await CoverPixels.decode(bytes, maxSide: manual ? 1600 : 800);
           final r = await px.trimAsync(from, maxTrim: manual ? 0.15 : 0.1);
-          if (r != from) await Volumes.setCover(aid, title, withCrop(url, r, auto: !manual));
+          if (r == from || Volumes.cover(aid, title) != saved || Volumes.isManualCover(aid, title) != manual) continue;
+          final current = Volumes.of(aid).where((v) => v.title == title).firstOrNull;
+          if (current?.illus == original?.illus) await Volumes.setCover(aid, title, withCrop(url, r, auto: !manual));
         } catch (_) {} // 解码不了就保持原样
       }
     }

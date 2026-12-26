@@ -16,12 +16,15 @@ import '../models/common/charset_type.dart';
 import '../models/cat_volume.dart';
 import '../models/comment_item.dart';
 import '../models/content.dart';
+import '../models/custom_exception.dart';
 import '../models/novel_cover.dart';
 import '../models/recommend_block.dart';
 import '../models/reply_item.dart';
 import 'cache.dart';
+import 'diag_log.dart';
 import 'session.dart';
 import 'unlock.dart';
+import 'volumes.dart';
 
 /// 最近一次解析失败的搜索页原文（只读兼容入口，实际归属 [Api] 维护），供搜索页"复制页面源码"排查网站结构变化。
 String? get lastFailedHtml => Api.lastFailedHtml;
@@ -39,6 +42,20 @@ class NovelPage {
 
   final Wenku8NovelDetail detail;
   final List<CatVolume> catalogue;
+}
+
+/// 一个请求一个令牌，避免 Dio 将请求信息长时间留在共用的会话令牌上。
+/// 会话令牌就是本次登录的代号。取消监听异步触发之前，发包检查也能同步读到换号。
+class _AccountRequest extends CancelToken {
+  _AccountRequest(this.session);
+
+  final CancelToken session;
+
+  @override
+  DioException? get cancelError => session.cancelError ?? super.cancelError;
+
+  @override
+  bool get isCancelled => session.isCancelled || super.isCancelled;
 }
 
 /// 所有网络请求的入口：每个方法 = 请求页面 + 交给解析层。页面结构不对（多半是没登录）时抛出
@@ -72,11 +89,12 @@ class Api {
   final String _scope;
   final Future<CancelToken> Function(String uid)? shelfSession;
 
-  Future<T> _withShelfSession<T>(Future<T> Function(CancelToken? token) action) async {
+  Future<T> _withAccountSession<T>(Future<T> Function(CancelToken? token) action) async {
     final acquire = shelfSession;
     if (acquire == null) return action(null);
     final session = await acquire(_scope);
-    final request = CancelToken();
+    if (session.cancelError case final error?) throw error;
+    final request = _AccountRequest(session);
     final detach = listenForCancel(session, (e) => request.cancel(e.error));
     try {
       final result = await action(request);
@@ -113,8 +131,19 @@ class Api {
   static Future<List<CatVolume>> _parseCatalogue(String html) =>
       !kIsWeb && html.length > _asyncParseThreshold ? compute(Wenku8Parser.catalogue, html) : Future.value(Wenku8Parser.catalogue(html));
 
+  static Future<List<CatVolume>> _parseOfflineCatalogue(String html) async => OfflineCatalogue(await _parseCatalogue(html));
+
   static Future<Content> _parseChapterContent(String html) =>
       !kIsWeb && html.length > _asyncParseThreshold ? compute(Wenku8Parser.chapterContent, html) : Future.value(Wenku8Parser.chapterContent(html));
+
+  static Future<String?> _readBackup(String key) async {
+    try {
+      return await PageStore.get(key);
+    } catch (e, st) {
+      DiagLog.record('api.pages.read', e, st);
+      return null;
+    }
+  }
 
   /// 取页面并解析，带离线备份：
   /// - 联网且解析成功：返回结果并更新备份（解析失败的页面——登录页、错误页、结构变了——绝不写进备份）
@@ -125,34 +154,68 @@ class Api {
     FutureOr<T> Function(String html) parse, {
     bool private = false,
     String? referer,
+    FutureOr<T> Function(String html)? parseBackup,
+    Future<void> Function(String? previous, String html, T result)? validateBackup,
     bool fresh = false,
     CancelToken? cancelToken,
   }) async {
     final key = private ? '$_scope|$url' : url;
     final String html;
     try {
-      html = await _client.getPage(url, charsetParam: false, referer: referer, cancelToken: cancelToken, deduplicate: !private);
+      html = await _client.getPage(
+        url,
+        charsetParam: false,
+        referer: referer,
+        cancelToken: cancelToken,
+        deduplicate: !private,
+        allowChallengeFallback: !isWenku8Background,
+      );
     } on Wenku8UnexpectedPageException {
       rethrow;
     } catch (e) {
       if (cancelToken?.cancelError case final error?) throw error;
       if (e is DioException && e.type == DioExceptionType.cancel) rethrow;
       if (needsHumanVerification(e)) onCloudflare?.call();
-      final saved = fresh ? null : await PageStore.get(key);
+      // 批量任务须在首次拦截时停止，不能因为有离线页面就继续请求下一本。
+      if (isWenku8Background && (isCloudflare(e) || accessDenied(e))) rethrow;
+      final saved = fresh ? null : await _readBackup(key);
+      if (cancelToken?.cancelError case final error?) throw error;
       if (saved == null) rethrow;
-      return await parse(saved);
+      try {
+        return await (parseBackup ?? parse)(saved);
+      } catch (backupError, st) {
+        DiagLog.record('api.pages.parse', backupError, st);
+      }
+      rethrow;
     }
     final result = await parse(html);
     if (cancelToken?.cancelError case final error?) throw error;
-    await PageStore.put(key, html, isCurrent: private && cancelToken != null ? () => !cancelToken.isCancelled : null);
+    var validated = false;
+    try {
+      await PageStore.put(
+        key,
+        html,
+        isCurrent: cancelToken == null ? null : () => !cancelToken.isCancelled,
+        validatePrevious: validateBackup == null ? null : (old) async {
+          await validateBackup(old, html, result);
+          validated = true;
+        },
+      );
+    } on Wenku8UnexpectedPageException {
+      rethrow;
+    } catch (e, st) {
+      DiagLog.record('api.pages.write', e, st);
+      // 页面库打不开时仍需对照本地卷数据，但不能将同一响应当作两次刷新。
+      if (!validated && validateBackup != null) await validateBackup(null, html, result);
+    }
     if (cancelToken?.cancelError case final error?) throw error;
     return result;
   }
 
   /// 提交表单；返回"出现错误！"页（太频繁、没权限等）当失败处理，让界面保留用户输入。
-  Future<void> _submit(String url, Object data) async {
-    _checkAction(await _client.postForm(url, data));
-  }
+  Future<void> _submit(String url, Object data) => _withAccountSession((token) async {
+    _checkAction(await _client.postForm(url, data, cancelToken: token));
+  });
 
   void _checkAction(String html, {bool confirmShelf = false}) {
     final doc = parse(html);
@@ -245,10 +308,14 @@ class Api {
             await waitWithCancel(Future<void>.delayed(wait), cancelToken);
           }
         }
-        _lastSearch = DateTime.now();
         _setFailedSearchHtml(null);
         try {
-          return await _search(keyword, byAuthor: byAuthor, page: page, cancelToken: cancelToken);
+          return await withWenku8Dispatch(
+            () => _lastSearch = DateTime.now(),
+            () => _search(keyword, byAuthor: byAuthor, page: page, cancelToken: cancelToken),
+            // 搜索由外层按 5 秒窗口重试，保留前台 Cloudflare 兜底。
+            retryTransientErrors: false,
+          );
         } on Wenku8LoginRequiredException {
           rethrow;
         } catch (e) {
@@ -260,6 +327,9 @@ class Api {
               (e is DioException && e.type == DioExceptionType.cancel)) {
             rethrow;
           }
+        } finally {
+          // 以最后一轮响应为准，包含限流等待和重试。发送前取消不推进基准。
+          if (cancelToken?.isCancelled != true) _lastSearch = DateTime.now();
         }
       }
     }
@@ -282,27 +352,27 @@ class Api {
     }
     final only = Wenku8Parser.singleSearchResultDoc(doc);
     if (only != null) return PageResult([only], 1);
-    final result = PageResult(Wenku8Parser.novelListDoc(doc, baseUrl: _base), Wenku8Parser.maxPageDoc(doc));
-    if (result.items.isEmpty && page == 1) {
-      // 正常的搜索结果页有 #content，只是没有匹配的书：返回空结果让界面显示友好的空状态
-      if (doc.getElementById('content') != null) return const PageResult([], 0);
+    try {
+      final result = PageResult(Wenku8Parser.novelListDoc(doc, baseUrl: _base), Wenku8Parser.maxPageDoc(doc));
+      return result.items.isEmpty && page == 1 ? const PageResult([], 0) : result;
+    } on Wenku8UnexpectedPageException {
       final title = doc.querySelector('title')?.text.trim() ?? '';
       final text = doc.body?.text.replaceAll(_wsRe, ' ').trim() ?? '';
       _setFailedSearchHtml(html);
       throw Wenku8UnexpectedPageException('搜索页面返回异常：$title ${text.length > 100 ? text.substring(0, 100) : text}');
     }
-    return result;
   }
 
   Future<List<RecommendBlock>> recommend({CancelToken? cancelToken}) => _cached(_urls.home(), Wenku8Parser.recommend, cancelToken: cancelToken);
 
   /// 存过的详情和目录（不联网），没存过或解析失败为 null。详情页先显示它，再联网刷新。
   Future<NovelPage?> saved(String aid) async {
-    final detail = await PageStore.get(_urls.novelDetail(aid));
-    final cat = await PageStore.get(_urls.catalogue(aid));
+    final detail = await _readBackup(_urls.novelDetail(aid));
+    final cat = await _readBackup(_urls.catalogue(aid));
     if (detail == null || cat == null) return null;
     try {
-      return NovelPage(await _parseNovelDetail(detail), await _parseCatalogue(cat));
+      final catalogue = await _parseOfflineCatalogue(cat);
+      return NovelPage(await _parseNovelDetail(detail), catalogue);
     } catch (_) {
       return null;
     }
@@ -315,28 +385,63 @@ class Api {
   Future<NovelPage> novel(String aid, {CancelToken? cancelToken}) async => NovelPage(await detail(aid, cancelToken: cancelToken), await catalogue(aid, cancelToken: cancelToken));
 
   /// 只取目录（检查更新用，比 [novel] 少一次请求）。
-  Future<List<CatVolume>> catalogue(String aid, {bool fresh = false, CancelToken? cancelToken}) =>
-      _cached(_urls.catalogue(aid), _parseCatalogue, referer: '$_base/book/$aid.htm', fresh: fresh, cancelToken: cancelToken);
+  Future<List<CatVolume>> catalogue(String aid, {bool fresh = false, CancelToken? cancelToken}) {
+    final revision = Volumes.catalogueRevision;
+    return _cached(
+      _urls.catalogue(aid),
+      _parseCatalogue,
+      parseBackup: _parseOfflineCatalogue,
+      referer: '$_base/book/$aid.htm',
+      fresh: fresh,
+      cancelToken: cancelToken,
+      validateBackup: (previous, html, cat) async {
+        List<Vol>? old;
+        if (previous != null && previous != html) {
+          try {
+            old = (await _parseCatalogue(previous)).map(Vol.from).toList();
+          } on Wenku8UnexpectedPageException {
+            // 损坏的旧备份不作为基准，仍需对照已保存的分卷。
+          }
+        }
+        if (cancelToken?.cancelError case final error?) throw error;
+        Volumes.validateCatalogue(aid, cat, previous: old, requestRevision: revision);
+      },
+    );
+  }
 
   Future<Content> chapter(String aid, String cid) => fetchChapter(aid, cid);
 
   /// 拉取单章正文并支持透传 [cancelToken]（保持 [chapter] 签名不变以兼容既有测试桩）。
   Future<Content> fetchChapter(String aid, String cid, {CancelToken? cancelToken}) async {
-    final html = await _client.getPage(_urls.chapterContent(aid, cid), charsetParam: false, referer: _urls.catalogue(aid), cancelToken: cancelToken);
+    final bookGen = unlock == null ? null : ChapterCache.snapshot(aid);
+    final String html;
+    try {
+      html = await _client.getPage(
+        _urls.chapterContent(aid, cid),
+        charsetParam: false,
+        referer: _urls.catalogue(aid),
+        cancelToken: cancelToken,
+        allowChallengeFallback: !isWenku8Background,
+      );
+    } on CloudflareChallengeException {
+      if (cancelToken?.isCancelled != true) onCloudflare?.call();
+      rethrow;
+    }
     final content = await _parseChapterContent(html);
     if (!isLockedContent(content) || !(unlock?.enabled ?? false)) return content;
-    return unlock!.chapter(aid, cid, (token) => catalogue(aid, cancelToken: token), cancelToken: cancelToken);
+    return unlock!.chapter(aid, cid, (token) => catalogue(aid, cancelToken: token), cancelToken: cancelToken, bookGen: bookGen);
   }
 
-  Future<Bookshelf> bookshelf(int classId, {bool fresh = false}) =>
-      _withShelfSession((token) => _cached(_urls.bookshelf(classId), (html) => Wenku8Parser.bookshelf(html, classId), private: true, fresh: fresh, cancelToken: token));
+  Future<Bookshelf> bookshelf(int classId, {bool fresh = false}) => _withAccountSession(
+    (token) => _cached(_urls.bookshelf(classId), (html) => Wenku8Parser.bookshelf(html, classId), private: true, fresh: fresh, cancelToken: token),
+  );
 
   /// 加入默认书架。wenku8 返回"出现错误！"页时说明失败（例如书架满了）。
   Future<void> addToBookshelf(String aid) => _writeShelf(_urls.addToBookshelf(aid));
 
   Future<void> removeFromBookshelf(String bid) => _writeShelf(_urls.removeFromBookshelf(bid));
 
-  Future<void> _writeShelf(String url) => _withShelfSession((token) async {
+  Future<void> _writeShelf(String url) => _withAccountSession((token) async {
     final String html;
     try {
       html = await _client.getPage(url, charsetParam: false, retryTransient: false, cancelToken: token);
@@ -348,12 +453,12 @@ class Api {
     _checkAction(html, confirmShelf: true);
   });
 
-  Future<String> vote(String aid) async {
-    final html = await _client.getPage(_urls.vote(aid), charsetParam: false, retryTransient: false);
+  Future<String> vote(String aid) => _withAccountSession((token) async {
+    final html = await _client.getPage(_urls.vote(aid), charsetParam: false, retryTransient: false, cancelToken: token);
     final doc = parse(html);
     if (Wenku8Parser.needsLoginDoc(doc)) throw const Wenku8LoginRequiredException('登录后才能推荐投票');
     return Wenku8Parser.voteResultDoc(doc);
-  }
+  });
 
   Future<List<CommentItem>> comments(String aid, int page, {CancelToken? cancelToken}) async =>
       Wenku8Parser.comments(await _client.getPage(_urls.comments(aid, page), charsetParam: false, cancelToken: cancelToken));

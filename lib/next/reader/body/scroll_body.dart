@@ -20,6 +20,7 @@ class ScrollBody extends StatefulWidget {
     this.headingAccent,
     this.titleOptions = defaultTitleOptions,
     required this.startOffset,
+    this.reportInitialPosition = true,
     required this.onOffset,
     required this.onEnd,
     required this.onNext,
@@ -31,6 +32,7 @@ class ScrollBody extends StatefulWidget {
     this.userHighlights = const [],
     this.onHighlightTap,
     this.follow,
+    this.canFollow,
     this.nav,
     required this.hasSelection,
     this.tapZone = 0,
@@ -73,6 +75,8 @@ class ScrollBody extends StatefulWidget {
   final (Color, Widget Function(double width))? headingAccent;
   final TitleOptions titleOptions;
   final int startOffset;
+  /// 从书签预览时，初次恢复位置不应改写实际阅读进度。
+  final bool reportInitialPosition;
   final ValueChanged<int> onOffset;
 
   /// 滚到章末
@@ -92,6 +96,7 @@ class ScrollBody extends StatefulWidget {
 
   /// 朗读正在读的位置（字符偏移）：不在当前屏幕内时自动翻页 / 滚动过去
   final int? follow;
+  final bool Function()? canFollow;
   final ReaderNav? nav;
   final bool Function() hasSelection;
 
@@ -100,8 +105,9 @@ class ScrollBody extends StatefulWidget {
 }
 
 class _ScrollBodyState extends State<ScrollBody> {
-  final _controller = ScrollController();
+  final _controller = ScrollController(keepScrollOffset: false);
   final _viewportKey = GlobalKey();
+  final _textList = GlobalKey();
   final _imageList = GlobalKey();
   bool _internalJump = false;
   double? _scrollTarget;
@@ -113,8 +119,42 @@ class _ScrollBodyState extends State<ScrollBody> {
   Duration? _lastAutoReport;
   bool _reportScheduled = false;
   int _restoreToken = 0;
+  int? _settlingToken;
   Object? _layout;
   int? _layoutAnchor;
+  int? _pendingOffset;
+
+  int _navigate({bool auto = false}) {
+    _scrollTarget = null;
+    _layoutAnchor = null;
+    _pendingOffset = null;
+    if (!auto) _autoOffsetPending = false;
+    return ++_restoreToken;
+  }
+
+  void _afterLayout(int token, VoidCallback action) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (_ownsNav && token == _restoreToken && _controller.hasClients && _controller.position.hasContentDimensions) action();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  // 高度估算回落时 Flutter 还可能回弹并再次通知滚动结束，等最终布局稳定后只提交一次。
+  void _settle(int token, {bool report = true, int? restoredImage}) {
+    if (_settlingToken == token) return;
+    _settlingToken = token;
+    void finish() {
+      final pos = _controller.position;
+      if (pos.isScrollingNotifier.value) return _afterLayout(token, finish);
+      _settlingToken = null;
+      _pendingOffset = null;
+      if (!report) return;
+      // 末图较矮时即使滚到底，视口顶部仍有上一段文字。保留已经核实可见的目标图号。
+      widget.onOffset(restoredImage == null ? _charAtTop() : widget.chapter.text.length + 1 + restoredImage);
+      if (_ownsNav && token == _restoreToken && pos.pixels >= pos.maxScrollExtent - 40) widget.onEnd();
+    }
+    _afterLayout(token, finish);
+  }
 
   void _syncBlocks() {
     final text = widget.chapter.text;
@@ -157,92 +197,79 @@ class _ScrollBodyState extends State<ScrollBody> {
     if (cur != null && identical(cur.key, key)) _mountedBlocks.remove(index);
   }
 
-  double? _mountedContentYForOffset(int offset) {
-    if (_blocks.isEmpty || !_controller.hasClients) return null;
-    final scrollRo = _viewportKey.currentContext?.findRenderObject();
-    if (scrollRo is! RenderBox) return null;
-    final target = offset.clamp(0, widget.chapter.text.length);
-    final scrollTopGlobal = scrollRo.localToGlobal(Offset.zero).dy;
-    final pixels = _controller.position.pixels;
+  RenderSliverMultiBoxAdaptor? get _textSliver => _textList.currentContext?.findRenderObject() as RenderSliverMultiBoxAdaptor?;
 
+  double get _textExtent {
+    final images = _imageSliver;
+    if (images != null && images.geometry != null) return images.constraints.precedingScrollExtent;
+    final text = _textSliver;
+    if (text != null && text.geometry != null) return text.constraints.precedingScrollExtent + text.geometry!.scrollExtent;
+    return _controller.position.maxScrollExtent;
+  }
+
+  double? _mountedContentYForOffset(int target) {
     for (final entry in _mountedBlocks.values) {
-      // 字符偏移正好落在块末换行符时也归属该块末尾
-      if (target >= entry.start && target <= entry.end) {
-        final ro = _paragraphForKey(entry.key);
-        if (ro == null) continue;
-        final localOff = (target - entry.start).clamp(0, entry.end - entry.start);
-        final dy = ro.getOffsetForCaret(TextPosition(offset: localOff), Rect.zero).dy;
-        return pixels + (ro.localToGlobal(Offset.zero).dy - scrollTopGlobal) + dy;
-      }
+      // 字符偏移正好落在块末换行符时也归属该块末尾。
+      if (target < entry.start || target > entry.end) continue;
+      final ro = _paragraphForKey(entry.key);
+      if (ro == null || !ro.attached || !ro.hasSize) continue;
+      final dy = ro.getOffsetForCaret(TextPosition(offset: target - entry.start), Rect.zero).dy;
+      // 同一帧连续跳转时 pixels 已变而绘制坐标仍旧，直接用 Sliver 内的绝对位置。
+      return RenderAbstractViewport.of(ro).getOffsetToReveal(ro, 0).offset + dy;
     }
     return null;
   }
 
-  void _jumpToOffset(int offset, {bool animate = false, int hopsLeft = 3, int? token, double? firstGuess, bool restoringLayout = false}) {
-    if (!mounted || !_controller.hasClients) return;
-    final tok = token ?? ++_restoreToken;
+  void _jumpToOffset(int offset, int token, {bool animate = false, bool report = true, int attempt = 0, double? lower, double? upper, double? firstGuess}) {
     final pos = _controller.position;
     final max = pos.maxScrollExtent;
-    final target = offset.clamp(0, widget.chapter.text.length);
-
-    final jump = restoringLayout ? _jumpWithoutReporting : _controller.jumpTo;
+    final target = offset.clamp(0, _blocks.isEmpty ? 0 : _blocks.last.$2);
     final exactY = _mountedContentYForOffset(target);
     if (exactY != null) {
+      if (animate && exactY >= pos.pixels && exactY <= pos.pixels + pos.viewportDimension - 120) {
+        // 已可见的新句也要打断上一句尚未结束的 animateTo，否则旧动画会把它带出视口。
+        if (pos.isScrollingNotifier.value && pos.userScrollDirection == ScrollDirection.idle) _jumpWithoutReporting(pos.pixels);
+        if (attempt > 0) _settle(token, report: report);
+        return;
+      }
       final to = (animate ? exactY - 80 : exactY).clamp(0.0, max);
-      if (animate) {
-        if (exactY < pos.pixels || exactY > pos.pixels + pos.viewportDimension - 120) {
-          if (AppMotion.reduce(context)) {
-            _controller.jumpTo(to);
-          } else {
-            _controller.animateTo(to, duration: AppMotion.standard, curve: AppMotion.decelerate);
-          }
-        }
+      if (animate && !AppMotion.reduce(context) && (to - pos.pixels).abs() > 0.5) {
+        _pendingOffset = null;
+        _controller.animateTo(to, duration: AppMotion.standard, curve: AppMotion.decelerate);
       } else {
-        jump(to);
+        _jumpWithoutReporting(to);
+        _settle(token, report: report);
       }
       return;
     }
 
-    if (hopsLeft <= 0 || max <= 0 || widget.chapter.text.isEmpty) return;
-    final frac = (target / widget.chapter.text.length).clamp(0.0, 1.0);
-    final double guess;
-    if (hopsLeft == 3) {
-      guess = (firstGuess ?? frac * max).clamp(0.0, max);
-    } else {
-      // 已挂载块在目标前/后时，按当前视口步长继续逼近目标块
-      var minStart = widget.chapter.text.length;
-      var maxEnd = 0;
-      for (final e in _mountedBlocks.values) {
-        if (e.start < minStart) minStart = e.start;
-        if (e.end > maxEnd) maxEnd = e.end;
-      }
-      final step = math.max(pos.viewportDimension * 0.8, 240.0);
-      guess = target < minStart ? (pos.pixels - step).clamp(0.0, max) : (pos.pixels + step).clamp(0.0, max);
+    final sliver = _textSliver;
+    if (attempt >= 20 || max <= 0 || sliver == null || sliver.geometry == null || _blocks.isEmpty) {
+      return _settle(token, report: report);
     }
-    jump(guess);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && tok == _restoreToken) {
-        _jumpToOffset(target, animate: animate, hopsLeft: hopsLeft - 1, token: tok, restoringLayout: restoringLayout);
-      }
-    });
+    _pendingOffset = target;
+    final start = sliver.constraints.precedingScrollExtent;
+    final end = _textExtent;
+    // 初估只取正文范围。后续按已布局的块缩小上下界，未触及的另一端跟随懒列表的高度估算。
+    final first = sliver.firstChild, last = sliver.lastChild;
+    if (first != null && target < _blocks[sliver.indexOf(first)].$1) {
+      upper = math.min(upper ?? double.infinity, start + sliver.childScrollOffset(first)!);
+    }
+    if (last != null && target > _blocks[sliver.indexOf(last)].$2) {
+      lower = math.max(lower ?? 0, start + sliver.childScrollOffset(last)! + last.size.height);
+    }
+    final hi = math.min(max, math.min(upper ?? end, math.max(0.0, end - 1)));
+    final lo = math.min(hi, lower ?? start);
+    final estimate = firstGuess ?? start + target / widget.chapter.text.length * (end - start);
+    final guess = attempt == 0 ? estimate.clamp(lo, hi) : (lo + hi) / 2;
+    if ((guess - pos.pixels).abs() < .5) return _settle(token, report: report);
+    _jumpWithoutReporting(guess);
+    _afterLayout(token, () => _jumpToOffset(target, token, animate: animate, report: report, attempt: attempt + 1, lower: lower, upper: upper));
   }
 
   void _followOffset(int f) {
-    if (!mounted || !_controller.hasClients) return;
-    final y = _mountedContentYForOffset(f);
-    if (y != null) {
-      final view = _controller.position;
-      if (y < view.pixels || y > view.pixels + view.viewportDimension - 120) {
-        final to = (y - 80).clamp(0.0, view.maxScrollExtent);
-        if (AppMotion.reduce(context)) {
-          _controller.jumpTo(to);
-        } else {
-          _controller.animateTo(to, duration: AppMotion.standard, curve: AppMotion.decelerate);
-        }
-      }
-      return;
-    }
-    _jumpToOffset(f, animate: true);
+    if (!_ownsNav || widget.canFollow?.call() == false || !_controller.hasClients || !_controller.position.hasContentDimensions) return;
+    _jumpToOffset(f, _navigate(), animate: true);
   }
 
   void _onHighlight() {
@@ -264,13 +291,13 @@ class _ScrollBodyState extends State<ScrollBody> {
 
   bool? _autoStep(double dy) {
     if (!_ownsNav || !_controller.hasClients) return null;
+    _navigate(auto: true);
     final pos = _controller.position;
     if (pos.maxScrollExtent <= 0 || pos.pixels >= pos.maxScrollExtent - 1.5) {
       widget.onEnd();
       return false;
     }
     final next = (pos.pixels + dy).clamp(0.0, pos.maxScrollExtent);
-    _layoutAnchor = null;
     _jumpWithoutReporting(next);
     _autoOffsetPending = true;
     final now = WidgetsBinding.instance.currentSystemFrameTimeStamp;
@@ -293,8 +320,7 @@ class _ScrollBodyState extends State<ScrollBody> {
     if (!_ownsNav || !_controller.hasClients || !_controller.position.hasContentDimensions || !widget.chapter.hasBodyText) return null;
     final pos = _controller.position;
     final target = fraction * pos.maxScrollExtent;
-    final imageSliver = _imageSliver;
-    final textExtent = imageSliver?.geometry != null ? imageSliver!.constraints.precedingScrollExtent : pos.maxScrollExtent + pos.viewportDimension;
+    final textExtent = _textExtent;
     if (target >= textExtent || textExtent <= 0) return null;
     return (target / textExtent * widget.chapter.text.length).floor().clamp(0, widget.chapter.text.length - 1);
   }
@@ -309,11 +335,16 @@ class _ScrollBodyState extends State<ScrollBody> {
     },
     toFraction: (f) {
       if (!_ownsNav || !_controller.hasClients) return;
+      final token = _navigate();
       final target = _scrubTextOffset(f);
       if (target != null && f > 0 && f < 1) {
-        _jumpToOffset(target, firstGuess: f * _controller.position.maxScrollExtent);
+        _jumpToOffset(target, token, firstGuess: f * _controller.position.maxScrollExtent);
+      } else if (f >= 1) {
+        _pendingOffset = kToEnd;
+        _restore(kToEnd, token, report: true);
       } else {
-        _controller.jumpTo(f.clamp(0.0, 1.0) * _controller.position.maxScrollExtent);
+        _jumpWithoutReporting(f.clamp(0.0, 1.0) * _controller.position.maxScrollExtent);
+        _settle(token);
       }
     },
   );
@@ -323,7 +354,6 @@ class _ScrollBodyState extends State<ScrollBody> {
     super.initState();
     widget.highlight?.addListener(_onHighlight);
     _bindNav();
-    WidgetsBinding.instance.addPostFrameCallback((_) => _restore());
   }
 
   @override
@@ -355,6 +385,7 @@ class _ScrollBodyState extends State<ScrollBody> {
     if (!_ownsNav || !_controller.hasClients) return;
     final p = _controller.position;
     final pending = _scrollTarget;
+    _navigate();
     final to = ((pending ?? p.pixels) + dy).clamp(0.0, p.maxScrollExtent);
     if (AppMotion.reduce(context)) {
       _controller.jumpTo(to);
@@ -370,7 +401,10 @@ class _ScrollBodyState extends State<ScrollBody> {
     if (!_ownsNav) return;
     if (!_controller.hasClients) return;
     final p = _controller.position;
-    if (dir > 0 && p.pixels >= p.maxScrollExtent - 2) return widget.onNext?.call();
+    if (dir > 0 && p.pixels >= p.maxScrollExtent - 2) {
+      _navigate();
+      return widget.onNext?.call();
+    }
     _nudge(dir * p.viewportDimension * 0.9);
   }
 
@@ -386,18 +420,26 @@ class _ScrollBodyState extends State<ScrollBody> {
   // 通过 Sliver 的已布局子项识别图片，无需为每张图持有 GlobalKey。
   RenderSliverMultiBoxAdaptor? get _imageSliver => _imageList.currentContext?.findRenderObject() as RenderSliverMultiBoxAdaptor?;
 
-  void _restoreImage(int index, int token, {double? lower, double? upper}) {
-    if (!mounted || token != _restoreToken || !_controller.hasClients) return;
+  static const _maxRestoreAttempts = 32;
+
+  void _restoreImage(int index, int token, {required bool report, int attempt = 0, double? lower, double? upper}) {
     final sliver = _imageSliver;
-    if (sliver == null || sliver.firstChild == null || sliver.geometry == null) return;
+    if (attempt >= _maxRestoreAttempts || sliver == null || sliver.geometry == null) return _settle(token, report: false);
     final pos = _controller.position;
     final start = sliver.constraints.precedingScrollExtent;
+    void retry(double target, {double? lo, double? hi}) {
+      _jumpWithoutReporting(target.clamp(0.0, pos.maxScrollExtent));
+      _afterLayout(token, () => _restoreImage(index, token, report: report, attempt: attempt + 1, lower: lo, upper: hi));
+    }
+    if (sliver.firstChild == null) return retry(start);
     final first = sliver.firstChild!;
     final last = sliver.lastChild!;
     for (RenderBox? child = first; child != null; child = sliver.childAfter(child)) {
       if (sliver.indexOf(child) == index) {
-        _jumpWithoutReporting((start + sliver.childScrollOffset(child)!).clamp(0.0, pos.maxScrollExtent));
-        return;
+        // 首图在正文未布局完时就可能挂载。每次跳转后重新核对图片索引和前置正文实际高度。
+        final target = (start + sliver.childScrollOffset(child)!).clamp(0.0, pos.maxScrollExtent);
+        if (attempt > 0 && (pos.pixels - target).abs() < .5) return _settle(token, report: report, restoredImage: index);
+        return retry(target);
       }
     }
     // 图片高度各异，用最近已布局的图片作为锚点逼近；每次布局后重新读取实际位置。
@@ -409,36 +451,31 @@ class _ScrollBodyState extends State<ScrollBody> {
       lower = pos.pixels;
     }
     final guess = lower != null && upper != null ? (lower + upper) / 2 : estimate;
-    final target = guess.clamp(0.0, pos.maxScrollExtent);
-    if ((target - pos.pixels).abs() < 1) return;
-    _jumpWithoutReporting(target);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _restoreImage(index, token, lower: lower, upper: upper));
+    retry(guess, lo: lower, hi: upper);
   }
 
-  void _restore() {
-    if (!mounted || !_controller.hasClients) return;
-    final max = _controller.position.maxScrollExtent;
-    final off = widget.startOffset;
+  void _restoreEnd(int token, {required bool report, int attempt = 0}) {
+    final pos = _controller.position;
+    if (attempt >= _maxRestoreAttempts || (attempt > 0 && (pos.maxScrollExtent - pos.pixels).abs() < .5)) {
+      return _settle(token, report: report);
+    }
+    _jumpWithoutReporting(pos.maxScrollExtent);
+    _afterLayout(token, () => _restoreEnd(token, report: report, attempt: attempt + 1));
+  }
+
+  void _restore(int off, int token, {required bool report, bool relayout = false}) {
+    final pos = _controller.position;
     if (off >= kToEnd) {
-      final tok = ++_restoreToken;
-      _controller.jumpTo(max);
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !_controller.hasClients || tok != _restoreToken) return;
-        final nextMax = _controller.position.maxScrollExtent;
-        if ((nextMax - _controller.position.pixels).abs() > 1) {
-          _controller.jumpTo(nextMax);
-        }
-        widget.onOffset(_charAtTop());
-      });
-      return;
-    }
-    if (off > widget.chapter.text.length && widget.chapter.images.isNotEmpty) {
+      _restoreEnd(token, report: report);
+    } else if (off > widget.chapter.text.length && widget.chapter.images.isNotEmpty) {
       final idx = (off - widget.chapter.text.length - 1).clamp(0, widget.chapter.images.length - 1);
-      _restoreImage(idx, ++_restoreToken);
-    } else if (off > 0) {
-      _jumpToOffset(off);
+      _restoreImage(idx, token, report: report);
+    } else if (off > 0 || (relayout && pos.pixels > 0)) {
+      _jumpToOffset(off, token, report: report);
+    } else {
+      _pendingOffset = null;
+      if (report && pos.maxScrollExtent <= 40) widget.onEnd();
     }
-    if (max <= 0 || _controller.position.pixels >= max - 40) widget.onEnd();
   }
 
   int _charAtTop() {
@@ -478,28 +515,35 @@ class _ScrollBodyState extends State<ScrollBody> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(builder: _buildBody);
+
+  Widget _buildBody(BuildContext context, BoxConstraints box) {
+    final width = box.maxWidth - widget.margin * 2;
+    final height = box.maxHeight - widget.marginV * 2;
+    if (!width.isFinite || !height.isFinite || width <= 0 || height <= 0) {
+      if (_layout != null && _controller.hasClients) {
+        _layoutAnchor ??= _pendingOffset ?? (_controller.position.pixels > 0 ? _charAtTop() : 0);
+        _restoreToken++;
+        _layout = null;
+        _scrollTarget = null;
+      }
+      return const SizedBox.shrink();
+    }
     final c = widget.chapter;
     _syncBlocks();
     final hasText = c.hasBodyText;
-    final mediaSize = MediaQuery.sizeOf(context);
-    final width = mediaSize.width - widget.margin * 2;
     // 连续调整排版时保留第一次调整前的字符，直到用户实际移动读位。
-    final layout = (width, PaginateCache.normalizeStyle(widget.style), widget.indent, widget.marginV, widget.paragraphSpacing, widget.textAlign, hasText ? widget.titleOptions : null);
-    if (_layout != null && _layout != layout && _controller.hasClients && _controller.position.pixels > 0) {
-      final anchor = _layoutAnchor ??= _charAtTop();
+    final layout = (width, PaginateCache.normalizeStyle(widget.style), widget.indent, widget.marginV,
+        widget.paragraphSpacing, widget.textAlign, hasText ? widget.titleOptions : null);
+    if (_layout == null || (_layout != layout && _controller.hasClients && (_controller.position.pixels > 0 || _pendingOffset != null))) {
+      final initial = _layout == null && _layoutAnchor == null;
+      final anchor = initial ? widget.startOffset : (_layoutAnchor ??= _pendingOffset ?? _charAtTop());
+      _pendingOffset = anchor;
       final token = ++_restoreToken;
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!_ownsNav || token != _restoreToken) return;
-        if (anchor > c.text.length && c.images.isNotEmpty) {
-          _restoreImage((anchor - c.text.length - 1).clamp(0, c.images.length - 1), token);
-        } else {
-          _jumpToOffset(anchor, token: token, restoringLayout: true);
-        }
-      });
+      _afterLayout(token, () => _restore(anchor, token, report: initial && widget.reportInitialPosition, relayout: !initial));
     }
     _layout = layout;
-    final imgDecodeSize = Size(math.max(1.0, width), math.max(1.0, mediaSize.height));
+    final imgDecodeSize = Size(width, height);
     final head = hasText ? PaginateCache.headingHeightCached(widget.title, widget.style, width, options: widget.titleOptions) : 0.0;
     final viewPadding = MediaQuery.viewPaddingOf(context);
     final padTop = viewPadding.top + (widget.showHeader ? 36 : 24);
@@ -510,18 +554,16 @@ class _ScrollBodyState extends State<ScrollBody> {
 
     return NotificationListener<ScrollNotification>(
       onNotification: (n) {
-        if (n is ScrollEndNotification || (n is ScrollStartNotification && n.dragDetails != null)) _scrollTarget = null;
-        if (n is ScrollUpdateNotification && !_internalJump) _layoutAnchor = null;
+        if (n.depth != 0 || _internalJump) return false;
         if (n is ScrollStartNotification && n.dragDetails != null) {
-          _restoreToken++;
+          _navigate();
           widget.onUserInteract?.call();
-        } else if (n is ScrollEndNotification && !_internalJump) {
-          // 跳转与最后一次拖动均可能先通知、后布局；用完成布局的可见子项保存进度。
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (_ownsNav) widget.onOffset(_charAtTop());
-          });
-          WidgetsBinding.instance.ensureVisualUpdate();
-          if (n.metrics.maxScrollExtent <= 0 || n.metrics.pixels >= n.metrics.maxScrollExtent - 40) widget.onEnd();
+        } else if (n is UserScrollNotification && n.direction != ScrollDirection.idle) {
+          // 鼠标滚轮和触控板滚动未必附带 dragDetails。
+          _navigate();
+        } else if (n is ScrollEndNotification) {
+          _scrollTarget = null;
+          if (_pendingOffset == null) _settle(_restoreToken);
         }
         return false;
       },
@@ -582,6 +624,7 @@ class _ScrollBodyState extends State<ScrollBody> {
                   SliverPadding(
                     padding: EdgeInsets.fromLTRB(widget.margin, 0, widget.margin, textBottomPad),
                     sliver: SliverList.builder(
+                      key: _textList,
                       itemCount: _blocks.length,
                       itemBuilder: (context, idx) {
                         final (start, end) = _blocks[idx];

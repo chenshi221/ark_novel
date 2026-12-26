@@ -18,7 +18,7 @@ import 'diag_log.dart';
 import 'image_cache.dart';
 import 'library.dart';
 import 'read_state.dart';
-import 'session.dart' show friendlyError;
+import 'session.dart' show accessDenied, friendlyError, isCloudflare;
 import 'unlock.dart';
 
 Uint8List _gzipEncodeString(String text) =>
@@ -27,7 +27,23 @@ Uint8List _gzipEncodeString(String text) =>
 String _gzipDecodeString(Uint8List bytes) => kIsWeb ? utf8.decode(GZipDecoder().decodeBytes(bytes)) : utf8.decode(gzip.decode(bytes));
 
 class _BookGeneration {
-  final chapters = <String, int>{};
+  int sequence = 0;
+  final chapters = <String, ({int version, int deletedAt})>{};
+}
+
+/// 目录返回前还不知道有哪些章。只保存起始序号，不为每次主站请求复制整本书的删除记录。
+class BookCacheSnapshot {
+  BookCacheSnapshot._(this._book) : _sequence = _book.sequence;
+
+  final _BookGeneration _book;
+  final int _sequence;
+  Object get book => _book;
+
+  (Object, int) ticket(String cid) {
+    final chapter = _book.chapters[cid];
+    // -1 永远不匹配当前版本。用户删除后即使重下，旧请求也不能覆盖新内容。
+    return (_book, chapter == null ? 0 : (chapter.deletedAt > _sequence ? -1 : chapter.version));
+  }
 }
 
 /// 离线章节缓存。正文放在 LazyBox（只在读的时候才从磁盘取，不常驻内存），
@@ -75,19 +91,26 @@ class ChapterCache {
   // 无在途请求的书及其章代号可一起回收。
   static final _books = <String, WeakReference<_BookGeneration>>{};
   static int _issued = 0;
-  static (Object, int) ticket(String aid, String cid) {
+  static _BookGeneration _generation(String aid) {
     var book = _books[aid]?.target;
     if (book == null) {
       if (++_issued % 128 == 0) _books.removeWhere((_, ref) => ref.target == null);
       book = _BookGeneration();
       _books[aid] = WeakReference(book);
     }
-    return (book, book.chapters[cid] ?? 0);
+    return book;
+  }
+
+  static BookCacheSnapshot snapshot(String aid) => BookCacheSnapshot._(_generation(aid));
+
+  static (Object, int) ticket(String aid, String cid) {
+    final book = _generation(aid);
+    return (book, book.chapters[cid]?.version ?? 0);
   }
 
   static void _invalidateChapter(String aid, String cid) {
-    final chapters = _books[aid]?.target?.chapters;
-    if (chapters != null) chapters[cid] = (chapters[cid] ?? 0) + 1;
+    final book = _books[aid]?.target;
+    if (book != null) book.chapters[cid] = (version: (book.chapters[cid]?.version ?? 0) + 1, deletedAt: ++book.sequence);
   }
 
   // 两个 Box 的写入和回滚不能与下一次写入、删除交错。
@@ -100,6 +123,13 @@ class ChapterCache {
 
   @visibleForTesting
   static Future<void> Function(Box, Map<String, int>)? indexWriter;
+
+  @visibleForTesting
+  static Future<void> Function(Box, List<String>)? indexDeleter;
+
+  // Hive 在磁盘写完前就会发 watch 事件。按批次在计数和热缓存一致后再通知一次。
+  static final _changes = StreamController<String>.broadcast();
+  static Stream<String> get changes => _changes.stream;
 
   static void _tally(String aid, int n, int chars) {
     _counts[aid] = (_counts[aid] ?? 0) + n;
@@ -139,6 +169,7 @@ class ChapterCache {
     }
     PageStore._lastWrite = lastWrite;
     PageStore.invalidateLooseCount();
+    _changes.add(''); // 整库重建
   }
 
   /// 冷启动只同步打开很小的 `chapter_index`；两个大 LazyBox（`chapters`/`pages`）异步在后台打开，
@@ -196,6 +227,9 @@ class ChapterCache {
         await _idx.put('migrated', true);
         checkGeneration();
       }
+      // 迁移完成且普通读写仍在等 textReady，核对键即可，不反序列化正文。
+      await _reconcileKeys(box, _idx);
+      checkGeneration();
       _text = box;
       unawaited(_refreshFileBytes(box, gen));
       _setOpenError('chapters', false);
@@ -311,6 +345,19 @@ class ChapterCache {
     }
   }
 
+  static bool _chapterKey(String key) =>
+      !key.startsWith('pt|') && !key.startsWith('oimg|') && !key.startsWith('meta:') && key.indexOf(':') > 0;
+
+  static Future<void> _reconcileKeys(LazyBox text, Box index) async {
+    final orphans = [for (final k in text.keys.whereType<String>()) if (_chapterKey(k) && !index.containsKey(k)) k];
+    final stale = [for (final k in index.keys.whereType<String>()) if (_chapterKey(k) && !text.containsKey(k)) k];
+    if (orphans.isNotEmpty) await text.deleteAll(orphans);
+    if (stale.isNotEmpty) {
+      await index.deleteAll(stale);
+      _rebuildCountsFromIndex();
+    }
+  }
+
   /// 插图墙只读图片地址，跳过正文解压。缺少缓存时由调用方决定是否提示联网。
   static Future<List<String>?> cachedImages(String aid, String cid) async {
     final hot = _hotChapters['$aid:$cid'];
@@ -331,6 +378,7 @@ class ChapterCache {
       return hot;
     }
     final textBox = await ensureTextReady();
+    if (!_idx.containsKey(key)) return null;
     final v = await textBox.get(key);
     if (v is! Map) return null;
     try {
@@ -383,9 +431,10 @@ class ChapterCache {
     Map<String, ({int length, List<String> images, Uint8List? gzipped, String? text})> entries, {
     Object? bookTicket,
     Map<String, (Object, int)>? tickets,
+    bool Function()? isCurrent,
   }) {
     final expected = tickets ?? {for (final cid in entries.keys) cid: ticket(aid, cid)};
-    return _mutate(() => _putBatch(aid, entries, bookTicket, expected));
+    return _mutate(() => _putBatch(aid, entries, bookTicket, expected, isCurrent));
   }
 
   static Future<int> _putBatch(
@@ -393,9 +442,11 @@ class ChapterCache {
     Map<String, ({int length, List<String> images, Uint8List? gzipped, String? text})> entries,
     Object? bookTicket,
     Map<String, (Object, int)> tickets,
+    bool Function()? isCurrent,
   ) async {
+    bool stale() => isCurrent?.call() == false || (bookTicket != null && ticket(aid, '').$1 != bookTicket);
     final textBox = await ensureTextReady();
-    if (bookTicket != null && ticket(aid, '').$1 != bookTicket) return 0;
+    if (stale()) return 0;
     final idx = _idx;
     final textPuts = <String, Object>{};
     final indexPuts = <String, int>{};
@@ -421,7 +472,17 @@ class ChapterCache {
     for (final key in textPuts.keys.where(textBox.containsKey)) {
       oldText[key] = await textBox.get(key);
     }
+    Future<void> restoreText() async {
+      if (oldText.isNotEmpty) await textBox.putAll(oldText);
+      await textBox.deleteAll(textPuts.keys.where((key) => !oldText.containsKey(key)));
+    }
+
+    if (stale()) return 0;
     await textBox.putAll(textPuts);
+    if (stale()) {
+      await restoreText();
+      return 0;
+    }
     try {
       final writer = indexWriter;
       if (writer == null) {
@@ -430,9 +491,14 @@ class ChapterCache {
         await writer(idx, indexPuts);
       }
     } catch (_) {
-      if (oldText.isNotEmpty) await textBox.putAll(oldText);
-      await textBox.deleteAll(textPuts.keys.where((key) => !oldText.containsKey(key)));
+      await restoreText();
       rethrow;
+    }
+    if (stale()) {
+      await restoreText();
+      await idx.deleteAll(oldLengths.keys.where((key) => oldLengths[key] == null));
+      await idx.putAll({for (final e in oldLengths.entries) if (e.value != null) e.key: e.value!});
+      return 0;
     }
     for (final MapEntry(key: key, value: len) in indexPuts.entries) {
       final old = oldLengths[key];
@@ -444,6 +510,7 @@ class ChapterCache {
         _hotChapters.remove(key);
       }
     }
+    _changes.add(aid);
     unawaited(_refreshFileBytes(textBox));
     return indexPuts.keys.where((key) {
       final cid = key.substring(aid.length + 1);
@@ -530,6 +597,44 @@ class ChapterCache {
     };
   }
 
+  /// 先删除索引，正文删除中断时残留的孤儿不会被读取，下一次打开时一并清理。
+  static Future<void> _deleteKeys(LazyBox text, List<String> keys) async {
+    final idx = _idx;
+    final removed = <String, (int, int)>{};
+    for (final key in keys) {
+      if (!_chapterKey(key)) continue;
+      final chars = idx.get(key) as int?;
+      if (chars == null) continue;
+      final aid = key.substring(0, key.indexOf(':'));
+      final (count, total) = removed[aid] ?? (0, 0);
+      removed[aid] = (count + 1, total + chars);
+    }
+    try {
+      final deleter = indexDeleter;
+      if (deleter == null) {
+        await idx.deleteAll(keys);
+      } else {
+        await deleter(idx, keys);
+      }
+      await text.deleteAll(keys);
+    } catch (_) {
+      _hotChapters.clear();
+      _rebuildCountsFromIndex();
+      rethrow;
+    }
+    for (final key in keys) {
+      _hotChapters.remove(key);
+    }
+    for (final e in removed.entries) {
+      _tally(e.key, -e.value.$1, -e.value.$2);
+      if (count(e.key) == 0) {
+        _counts.remove(e.key);
+        _charsOf.remove(e.key);
+      }
+      _changes.add(e.key);
+    }
+  }
+
   static Future<void> remove(String aid, {bool compact = true}) async {
     _books.remove(aid);
     await _mutate(() => _remove(aid, compact));
@@ -537,37 +642,23 @@ class ChapterCache {
 
   static Future<void> _remove(String aid, bool compact) async {
     final textBox = await ensureTextReady();
-    final idx = _idx;
-    final keys = [..._keys(aid), 'meta:$aid', 'oimg|$aid'];
-    _counts.remove(aid);
-    final removedChars = _charsOf.remove(aid) ?? 0;
-    _totalChars -= removedChars;
-    if (_totalChars < 0) _totalChars = 0;
-    _hotChapters.removeWhere((k, _) => k.startsWith('$aid:'));
-    await idx.deleteAll(keys);
-    await textBox.deleteAll(keys);
+    await _deleteKeys(textBox, [..._keys(aid), 'meta:$aid', 'oimg|$aid']);
     if (Hive.isBoxOpen('session')) await Hive.box('session').delete('unlock:txt:$aid');
     if (compact) await textBox.compact();
     unawaited(_refreshFileBytes(textBox));
   }
 
   static Future<void> removeChapters(String aid, Iterable<String> cids, {bool compact = true}) async {
-    for (final c in cids) {
+    final unique = Set<String>.of(cids);
+    for (final c in unique) {
       _invalidateChapter(aid, c);
     }
-    await _mutate(() => _removeChapters(aid, cids, compact));
+    await _mutate(() => _removeChapters(aid, unique, compact));
   }
 
   static Future<void> _removeChapters(String aid, Iterable<String> cids, bool compact) async {
     final textBox = await ensureTextReady();
-    final idx = _idx;
-    for (final c in cids) {
-      _hotChapters.remove('$aid:$c');
-    }
-    final keys = [for (final c in cids) '$aid:$c'].where(idx.containsKey).toList();
-    _tally(aid, -keys.length, -_chars(keys));
-    await idx.deleteAll(keys);
-    await textBox.deleteAll(keys);
+    await _deleteKeys(textBox, [for (final c in cids) '$aid:$c']);
     if (compact) await textBox.compact();
     unawaited(_refreshFileBytes(textBox));
   }
@@ -594,11 +685,8 @@ class ChapterCache {
       if (!read.contains(key.substring(sep + 1))) continue;
       keys.add(key);
       _invalidateChapter(aid, key.substring(sep + 1));
-      _hotChapters.remove(key);
-      _tally(aid, -1, -(_idx.get(key) as int));
     }
-    await _idx.deleteAll(keys);
-    await textBox.deleteAll(keys);
+    await _deleteKeys(textBox, keys);
     await textBox.compact();
     unawaited(_refreshFileBytes(textBox));
     return keys.length;
@@ -609,32 +697,23 @@ class ChapterCache {
 
   static Future<int> _clearAuto() async {
     final textBox = await ensureTextReady();
-    final aids = _counts.keys.where((a) => !offline(a)).toSet();
+    final aids = {..._counts.keys, ..._books.keys}.where((a) => !offline(a)).toSet();
     final keys = <String>[];
     for (final key in _idx.keys.whereType<String>()) {
       final sep = key.indexOf(':');
       if (sep <= 0 || !aids.contains(key.substring(0, sep))) continue;
       keys.add(key);
-      _hotChapters.remove(key);
     }
     final n = keys.length;
     for (final aid in aids) {
       _books.remove(aid);
-      _counts.remove(aid);
-      _totalChars -= _charsOf.remove(aid) ?? 0;
       keys.add('oimg|$aid');
     }
-    await _idx.deleteAll(keys);
-    await textBox.deleteAll(keys);
+    await _deleteKeys(textBox, keys);
     if (Hive.isBoxOpen('session')) await Hive.box('session').deleteAll(aids.map((aid) => 'unlock:txt:$aid'));
     await textBox.compact();
     unawaited(_refreshFileBytes(textBox));
     return n;
-  }
-
-  static int _chars(Iterable keys) {
-    final idx = _idx;
-    return keys.fold<int>(0, (a, k) => a + ((idx.get(k) as int?) ?? 0));
   }
 
   static Future<void> _refreshFileBytes([LazyBox? box, int? gen]) async {
@@ -679,9 +758,17 @@ class ChapterCache {
   static String sizeLabel(String aid) => sizeText(bytesOf(aid));
 }
 
-final chapterCacheChangesProvider = StreamProvider.autoDispose<BoxEvent>(
-  (ref) => Hive.box('chapter_index').watch().where((e) => e.key is! String || !(e.key as String).startsWith('pt|')),
-);
+final chapterCacheChangesProvider = StreamProvider.autoDispose<BoxEvent>((ref) {
+  final events = StreamController<BoxEvent>();
+  final index = Hive.box('chapter_index').watch().where((e) => e.key is! String || !(e.key as String).startsWith('pt|')).listen(events.add);
+  final counts = ChapterCache.changes.listen((aid) => events.add(BoxEvent(aid, ChapterCache.count(aid), false)));
+  ref.onDispose(() {
+    index.cancel();
+    counts.cancel();
+    events.close();
+  });
+  return events.stream;
+});
 
 String sizeText(int bytes) => bytes > 1 << 20 ? '${(bytes / (1 << 20)).toStringAsFixed(1)} MB' : '${(bytes / 1024).round()} KB';
 
@@ -721,7 +808,8 @@ class PageStore {
           return await compute(_gzipDecodeString, bytes);
         }
         return _gzipDecodeString(bytes);
-      } catch (_) {
+      } catch (e, st) {
+        DiagLog.record('cache.pages.decode', e, st);
         return null;
       }
     }
@@ -743,7 +831,30 @@ class PageStore {
     return m != null && LibraryStore.contains(m[1]!);
   }
 
-  static Future<void> put(String key, String html, {bool Function()? isCurrent}) async {
+  // 同一目录并发刷新时，后一份必须和前一份实际落盘的内容比较。
+  static final _writes = <String, Future<void>>{};
+
+  static Future<void> put(String key, String html, {bool Function()? isCurrent, Future<void> Function(String? old)? validatePrevious}) {
+    final sep = key.indexOf('|');
+    if (sep < 1 && validatePrevious == null) return _put(key, html, isCurrent);
+    // 首次写 LazyBox 时，原生写入尚未完成的键对 keys 不可见。退出账号也排在同一条队列里。
+    return _serialize(sep > 0 ? key.substring(0, sep + 1) : key, () async {
+      if (isCurrent?.call() == false) return;
+      if (validatePrevious != null) await validatePrevious(await get(key));
+      await _put(key, html, isCurrent);
+    });
+  }
+
+  static Future<void> _serialize(String key, Future<void> Function() action) {
+    final previous = _writes[key] ?? Future<void>.value();
+    final result = previous.then((_) => action());
+    final tail = _writes[key] = result.then<void>((_) {}, onError: (_) {});
+    return result.whenComplete(() {
+      if (identical(_writes[key], tail)) _writes.remove(key);
+    });
+  }
+
+  static Future<void> _put(String key, String html, bool Function()? isCurrent) async {
     final box = await ChapterCache.ensurePagesReady();
     final stamp = _stampBox;
     final existed = box.containsKey(key);
@@ -779,14 +890,14 @@ class PageStore {
     }
   }
 
-  static Future<void> removeScope(String scope) async {
+  static Future<void> removeScope(String scope) => _serialize('$scope|', () async {
     final box = await ChapterCache.ensurePagesReady();
     final stamp = _stampBox;
     final keys = box.keys.where((k) => k is String && k.startsWith('$scope|')).toList();
     await box.deleteAll(keys);
     await stamp.deleteAll([for (final k in keys) 'pt|$k']);
     invalidateLooseCount();
-  }
+  });
 
   /// 清空全部网页离线备份并整理磁盘文件。
   static Future<void> clear() async {
@@ -802,12 +913,13 @@ class PageStore {
 }
 
 class DownloadState {
-  const DownloadState({this.done = 0, this.total = 0, this.running = false, this.error});
+  const DownloadState({this.done = 0, this.total = 0, this.running = false, this.error, this.challengeBlocked = false});
 
   final int done;
   final int total;
   final bool running;
   final String? error;
+  final bool challengeBlocked;
 }
 
 class _DownloadTask {
@@ -819,6 +931,7 @@ class _DownloadTask {
   final int run;
   final cancelToken = CancelToken();
   final activeImages = <String>{};
+  ImageStore? images;
   final done = Completer<void>();
 }
 
@@ -834,19 +947,50 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
   bool _pumping = false;
   static const _imageBatchSize = 3;
   static const _offlineImageFlushInterval = 10;
+  ({String message, bool denied})? _block;
+  bool get challengeBlocked => _block != null;
+  bool get accessBlocked => _block?.denied ?? false;
+
+  /// 验证后允许再次发起下载。已暂停的书保留进度，按用户的选择重试。
+  void resumeAfterVerification() {
+    if (!challengeBlocked) return;
+    _block = null;
+    state = {
+      for (final MapEntry(:key, :value) in state.entries)
+        key: value.challengeBlocked ? DownloadState(done: value.done, total: value.total) : value,
+    };
+  }
+
+  void _pauseForChallenge(String aid, int total) {
+    state = {...state, aid: DownloadState(done: ChapterCache.count(aid), total: total, error: _block?.message, challengeBlocked: true)};
+  }
 
   @override
-  Map<String, DownloadState> build() => {};
+  Map<String, DownloadState> build() {
+    ref.onDispose(() {
+      _runs.clear();
+      _cancelled.clear();
+      for (final task in [..._queue.values, ..._activeTasks.values]) {
+        _abort(task);
+        if (!task.done.isCompleted) task.done.complete();
+      }
+      _queue.clear();
+      _activeTasks.clear();
+    });
+    return {};
+  }
 
   void _abortActiveTask(String aid) {
     final active = _activeTasks[aid];
-    if (active == null) return;
+    if (active != null) _abort(active);
+  }
+
+  void _abort(_DownloadTask active) {
     if (!active.cancelToken.isCancelled) active.cancelToken.cancel('DownloadController.cancel');
     if (active.activeImages.isNotEmpty) {
-      final images = ref.read(imageStoreProvider);
       for (final url in active.activeImages.toList()) {
         try {
-          images.cancel(url);
+          active.images?.cancel(url);
         } on Object {
           // 兼容单测中的简化 ImageStore 测试桩
         }
@@ -887,6 +1031,13 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
   Future<void> start(String aid, String title, List<CatChapter> chapters, {int? total, String img = '', String firstCid = ''}) async {
     if (state[aid]?.running ?? false) return;
     final all = total ?? chapters.length;
+    if (challengeBlocked) {
+      if (state[aid]?.challengeBlocked != true) {
+        _pauseForChallenge(aid, all);
+        return;
+      }
+      resumeAfterVerification(); // 用户显式重试已暂停的书
+    }
     _cancelled.remove(aid);
     final run = _runs[aid] = ++_nextRun;
     try {
@@ -928,6 +1079,11 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
       while (_queue.isNotEmpty && ref.mounted) {
         final key = _queue.keys.first;
         final task = _queue.remove(key)!;
+        if (challengeBlocked) {
+          _pauseForChallenge(key, task.total);
+          task.done.complete();
+          continue;
+        }
         await _runTask(task);
       }
     } finally {
@@ -940,8 +1096,6 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
     final aid = task.aid;
     final all = task.total;
     final run = task.run;
-    final api = ref.read(apiProvider);
-    final images = ref.read(imageStoreProvider);
     bool stale() => _runs[aid] != run;
     bool locked(Content content) => isLockedContent(content) || (content.images.isEmpty && Wenku8Parser.isCopyrightLockedText(content.text));
     void emit({bool running = true, String? error}) {
@@ -953,9 +1107,9 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
     final pendingImages = <String>{};
     var chaptersSinceFlush = 0;
     var unavailable = 0;
-    final bookTicketAtStart = ChapterCache.ticket(aid, '').$1;
+    late final Object bookTicketAtStart;
     Future<void> flushImages() async {
-      if (pendingImages.isEmpty) return;
+      if (pendingImages.isEmpty || stale() || !ref.mounted) return;
       chaptersSinceFlush = 0;
       if (ChapterCache.ticket(aid, '').$1 != bookTicketAtStart) return;
       await ChapterCache.addOfflineImages(aid, pendingImages);
@@ -963,6 +1117,10 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
     }
 
     try {
+      bookTicketAtStart = ChapterCache.ticket(aid, '').$1;
+      final api = ref.read(apiProvider);
+      final images = ref.read(imageStoreProvider);
+      task.images = images;
       await runInBackground(() async {
         for (final c in task.chapters) {
           if (_cancelled.contains(aid) || task.cancelToken.isCancelled || stale() || !ref.mounted || ChapterCache.ticket(aid, '').$1 != bookTicketAtStart) break;
@@ -1024,6 +1182,9 @@ class DownloadController extends Notifier<Map<String, DownloadState>> {
       } catch (_) {}
       if (_cancelled.contains(aid) || task.cancelToken.isCancelled) {
         emit(running: false);
+      } else if (ref.mounted && !stale() && (isCloudflare(e) || accessDenied(e))) {
+        _block = (message: friendlyError(e), denied: accessDenied(e));
+        _pauseForChallenge(aid, all);
       } else {
         emit(running: false, error: friendlyError(e));
       }

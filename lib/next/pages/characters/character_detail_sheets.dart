@@ -209,7 +209,15 @@ class _CharacterDetailSheetState extends ConsumerState<_CharacterDetailSheet> {
                 TextButton(
                   style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                   onPressed: () async {
-                    final next = await BookCharacters.upsert(_char, enableHighlight: !hlOn);
+                    final latest = BookCharacters.byId(widget.aid, _char.id);
+                    if (latest == null) {
+                      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('该人物已被删除')));
+                      Navigator.pop(context);
+                      return;
+                    }
+                    final next = BookCharacters.isHighlightActive(latest) == hlOn
+                        ? await BookCharacters.upsert(latest, enableHighlight: !hlOn)
+                        : latest;
                     if (mounted) setState(() => _char = next);
                   },
                   child: Text(hlOn ? '关闭高亮' : '开启高亮'),

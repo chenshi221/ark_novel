@@ -154,7 +154,8 @@ Widget volumeHeroShuttle(BuildContext context, Animation<double> animation, Hero
 }
 
 /// 打开这一卷从哪章读：进度在这卷就接着读，不然从第一章没读过的正文开始，全读过就从头。
-String startCid(String aid, Vol v) {
+String? startCid(String aid, Vol v) {
+  if (v.cids.isEmpty) return null;
   final p = ReadingProgress.of(aid);
   if (p != null && v.cids.contains(p.cid)) return p.cid;
   final read = ReadState.readView(aid);
@@ -170,7 +171,7 @@ int readingVolume(String aid) {
   final vols = Volumes.of(aid);
   final done = Volumes.done(aid);
   for (var j = i; j < vols.length; j++) {
-    if (!done.containsKey(vols[j].title)) return j;
+    if (vols[j].cids.isNotEmpty && !done.containsKey(vols[j].title)) return j;
   }
   return -1;
 }

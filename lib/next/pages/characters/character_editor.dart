@@ -2,11 +2,10 @@ part of '../characters_page.dart';
 
 /// 添加 / 编辑人物与设定词条弹窗。
 class _CharacterEditorSheet extends ConsumerStatefulWidget {
-  const _CharacterEditorSheet({required this.aid, this.initial, required this.catalogue});
+  const _CharacterEditorSheet({required this.aid, this.initial});
 
   final String aid;
   final BookCharacter? initial;
-  final List<CatVolume> catalogue;
 
   @override
   ConsumerState<_CharacterEditorSheet> createState() => _CharacterEditorSheetState();
@@ -20,16 +19,29 @@ class _CharacterEditorSheetState extends ConsumerState<_CharacterEditorSheet> {
   late final TextEditingController _aliasInput = TextEditingController();
   late final TextEditingController _summary = TextEditingController(text: widget.initial?.summary ?? '');
   late final TextEditingController _cnSummary = TextEditingController(text: widget.initial?.cnSummary ?? '');
-  late final TextEditingController _note = TextEditingController(text: widget.initial == null ? '' : BookCharacters.noteOf(widget.initial!));
+  late final String _initialNote;
+  late final bool _initialHighlight;
+  late final TextEditingController _note = TextEditingController(text: _initialNote);
   late final List<String> _aliases = List<String>.of(widget.initial?.aliases ?? const []);
   late String _role = widget.initial?.role ?? CharacterRole.support;
   late int _color = widget.initial?.color ?? _pickNextColor();
-  late bool _highlight = widget.initial == null ? true : BookCharacters.isHighlightActive(widget.initial!);
+  late bool _highlight = _initialHighlight;
   late int _spoilerVol = widget.initial?.spoilerVol ?? 0;
   late final String _avatarUrl = widget.initial?.avatarUrl ?? '';
   late String _localAvatar = widget.initial?.localAvatar ?? '';
   Uint8List? _pendingAvatarBytes;
   String? _nameError;
+  String? _saveError;
+  bool _saving = false;
+
+  @override
+  void initState() {
+    super.initState();
+    // 词条本身由 initial 保存，笔记和高亮开关另存，必须在打开时一起取快照。
+    final initial = widget.initial;
+    _initialNote = initial == null ? '' : BookCharacters.noteOf(initial);
+    _initialHighlight = initial == null || BookCharacters.isHighlightActive(initial);
+  }
 
   int _pickNextColor() {
     final used = {for (final c in BookCharacters.of(widget.aid)) c.color};
@@ -73,7 +85,7 @@ class _CharacterEditorSheetState extends ConsumerState<_CharacterEditorSheet> {
   Future<void> _pickBookIllustrationAvatar() async {
     if (kIsWeb) return;
     final url = await Navigator.of(context).push<String>(
-      MaterialPageRoute(builder: (_) => _BookIllustrationPickerPage(aid: widget.aid, catalogue: widget.catalogue)),
+      MaterialPageRoute(builder: (_) => _BookIllustrationPickerPage(aid: widget.aid)),
     );
     if (url == null || !mounted) return;
     try {
@@ -95,46 +107,62 @@ class _CharacterEditorSheetState extends ConsumerState<_CharacterEditorSheet> {
   }
 
   Future<void> _save() async {
+    if (_saving) return;
     final name = _name.text.trim();
     if (name.isEmpty) {
       setState(() => _nameError = '请输入名称');
       return;
     }
     if (_aliasInput.text.trim().isNotEmpty) _addAlias();
-    final oldLocal = widget.initial?.localAvatar ?? '';
-    final base = widget.initial ?? BookCharacter(id: '', aid: widget.aid, name: name);
-    var targetLocalAvatar = _localAvatar;
-    if (_pendingAvatarBytes != null && _pendingAvatarBytes!.isNotEmpty) {
-      final key = base.id.isNotEmpty ? base.id : 'new';
-      targetLocalAvatar = await BookCharacters.saveLocalAvatar(key, _pendingAvatarBytes!);
-    }
+    final initial = widget.initial;
+    final bytes = _pendingAvatarBytes;
+    String? savedAvatar;
+    setState(() {
+      _saving = true;
+      _saveError = null;
+    });
     try {
+      if (bytes != null && bytes.isNotEmpty) {
+        savedAvatar = await BookCharacters.saveLocalAvatar(initial?.id ?? 'new', bytes);
+        if (!mounted) return;
+      }
+      // 写头像也可能跨过一次同步。最后一次等待结束后再按 ID 重读，未改字段由 copyWith 保留。
+      final base = initial == null ? BookCharacter(id: '', aid: widget.aid, name: name) : BookCharacters.byId(widget.aid, initial.id);
+      if (base == null) {
+        setState(() => _saveError = '该人物已被删除，无法保存更改');
+        return;
+      }
+      final latestNote = BookCharacters.noteOf(base);
+      final targetAvatar = savedAvatar ?? (_localAvatar != initial?.localAvatar ? _localAvatar : base.localAvatar);
+      final nameChanged = name != initial?.name.trim();
+      final aliasesChanged = !listEquals(_aliases, initial?.aliases);
+      final colorChanged = _color != initial?.color;
+      final highlightChanged = initial == null || _highlight != _initialHighlight;
       await BookCharacters.upsert(
         base.copyWith(
-          name: name,
-          originalName: _orig.text.trim(),
-          aliases: _aliases,
-          role: _role,
-          avatarUrl: _avatarUrl,
-          localAvatar: targetLocalAvatar,
-          summary: _summary.text.trim(),
-          cnSummary: _cnSummary.text.trim(),
-          spoilerVol: _spoilerVol,
-          color: _color,
+          name: nameChanged ? name : null,
+          originalName: _orig.text == initial?.originalName ? null : _orig.text.trim(),
+          aliases: aliasesChanged ? _aliases : null,
+          role: _role == initial?.role ? null : _role,
+          localAvatar: targetAvatar,
+          summary: _summary.text == initial?.summary ? null : _summary.text.trim(),
+          cnSummary: _cnSummary.text == initial?.cnSummary ? null : _cnSummary.text.trim(),
+          spoilerVol: _spoilerVol == initial?.spoilerVol ? null : _spoilerVol,
+          color: colorChanged ? _color : null,
         ),
-        enableHighlight: _highlight,
-        note: _note.text,
+        enableHighlight: highlightChanged ? _highlight : null,
+        keepHighlightRule: !highlightChanged && !nameChanged && !aliasesChanged && !colorChanged,
+        note: _note.text == _initialNote || _note.text == latestNote ? null : _note.text,
       );
-    } catch (_) {
-      if (targetLocalAvatar.isNotEmpty && targetLocalAvatar != oldLocal) {
-        await BookCharacters.deleteLocalAvatar(targetLocalAvatar);
-      }
-      rethrow;
+      savedAvatar = null;
+      if (base.localAvatar.isNotEmpty && base.localAvatar != targetAvatar) await BookCharacters.deleteLocalAvatar(base.localAvatar);
+      if (mounted) Navigator.pop(context, true);
+    } catch (e) {
+      if (mounted) setState(() => _saveError = '保存失败：$e');
+    } finally {
+      if (savedAvatar != null) await BookCharacters.deleteLocalAvatar(savedAvatar);
+      if (mounted) setState(() => _saving = false);
     }
-    if (oldLocal.isNotEmpty && oldLocal != targetLocalAvatar) {
-      await BookCharacters.deleteLocalAvatar(oldLocal);
-    }
-    if (mounted) Navigator.pop(context, true);
   }
 
   Future<void> _delete() async {
@@ -189,7 +217,7 @@ class _CharacterEditorSheetState extends ConsumerState<_CharacterEditorSheet> {
                   if (widget.initial != null)
                     TextButton(
                       style: TextButton.styleFrom(foregroundColor: theme.colorScheme.error),
-                      onPressed: _delete,
+                      onPressed: _saving ? null : _delete,
                       child: const Text('删除'),
                     ),
                 ],
@@ -358,9 +386,10 @@ class _CharacterEditorSheetState extends ConsumerState<_CharacterEditorSheet> {
                 decoration: const InputDecoration(label: Text('个人笔记（与高亮备注互通）')),
               ),
               const SizedBox(height: 18),
+              if (_saveError != null) Text(_saveError!, style: TextStyle(color: theme.colorScheme.error)),
               FilledButton(
                 style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
-                onPressed: _save,
+                onPressed: _saving ? null : _save,
                 child: const Text('保存'),
               ),
             ],
@@ -373,32 +402,43 @@ class _CharacterEditorSheetState extends ConsumerState<_CharacterEditorSheet> {
 
 /// 从本书已缓存插图和卷封面中挑选一张图片用于裁剪人物头像。
 class _BookIllustrationPickerPage extends ConsumerStatefulWidget {
-  const _BookIllustrationPickerPage({required this.aid, required this.catalogue});
+  const _BookIllustrationPickerPage({required this.aid});
 
   final String aid;
-  final List<CatVolume> catalogue;
 
   @override
   ConsumerState<_BookIllustrationPickerPage> createState() => _BookIllustrationPickerPageState();
 }
 
 class _BookIllustrationPickerPageState extends ConsumerState<_BookIllustrationPickerPage> {
-  late final Future<List<String>> _images = _collectCachedImages();
+  late Future<List<String>> _images;
+
+  @override
+  void initState() {
+    super.initState();
+    _images = _collectCachedImages();
+  }
+
+  void _retry() {
+    setState(() {
+      _images = _collectCachedImages();
+    });
+  }
 
   Future<List<String>> _collectCachedImages() async {
+    final aid = widget.aid;
+    final catalogue = await _loadCharacterCatalogue(ref, aid);
+    if (!mounted) return const [];
     final urls = <String>{};
-    for (final v in widget.catalogue) {
+    for (final v in catalogue) {
       for (final c in v.chapters) {
-        if (!ChapterCache.has(widget.aid, c.cid)) continue;
-        final Content? content = await ChapterCache.get(widget.aid, c.cid);
-        if (content != null) {
-          for (final u in content.images) {
-            if (u.isNotEmpty) urls.add(u);
-          }
-        }
+        if (!ChapterCache.has(aid, c.cid)) continue;
+        final images = await ChapterCache.cachedImages(aid, c.cid);
+        if (!mounted) return const [];
+        if (images != null) urls.addAll(images.where((url) => url.isNotEmpty));
       }
     }
-    for (final u in Volumes.covers(widget.aid).values) {
+    for (final u in Volumes.covers(aid).values) {
       final clean = splitCrop(u).url;
       if (clean.isNotEmpty) urls.add(clean);
     }
@@ -414,8 +454,15 @@ class _BookIllustrationPickerPageState extends ConsumerState<_BookIllustrationPi
         future: _images,
         builder: (context, snap) => AppCrossfade(
           fill: true,
-          child: !snap.hasData
+          child: snap.connectionState != ConnectionState.done
               ? const Center(key: ValueKey('loading'), child: CircularProgressIndicator())
+              : snap.hasError
+              ? StatePanel(
+                  key: const ValueKey('error'),
+                  title: '加载插图失败',
+                  error: snap.error,
+                  onRetry: _retry,
+                )
               : snap.data!.isEmpty
               ? Center(
                   key: const ValueKey('empty'),

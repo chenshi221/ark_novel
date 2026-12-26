@@ -2,7 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/gestures.dart' show PointerDeviceKind, PointerHoverEvent, PointerScrollEvent, PointerScrollInertiaCancelEvent, PointerSignalEvent;
 import 'package:flutter/material.dart' hide Text;
-import 'package:flutter/scheduler.dart' show Ticker;
+import 'package:flutter/scheduler.dart' show SchedulerBinding, Ticker;
 import 'package:flutter/services.dart' show HardwareKeyboard, HapticFeedback, KeyDownEvent, KeyEvent, KeyRepeatEvent, LogicalKeyboardKey;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -11,6 +11,7 @@ import 'library.dart';
 import 'motion.dart';
 import 'pages/cover_picker_page.dart' show kCoverAspect;
 import 'pages/volumes_page.dart' show volumeHeroShuttle;
+import 'spine/jacket.dart' show shelfBookDataProvider;
 import 'text.dart';
 import 'volumes.dart' show volumeChangeForProvider;
 import 'widgets.dart';
@@ -240,6 +241,73 @@ class Shelf3DView extends StatefulWidget {
   State<Shelf3DView> createState() => _Shelf3DViewState();
 }
 
+/// 等幅滚轮每隔一段时间可再翻一本，触控板递减的惯性尾音仍只翻一次。
+class ShelfWheel {
+  Duration? _lastEvent, _lastStep;
+  double _accum = 0, _lastDelta = 0;
+  bool _locked = false;
+
+  int step(PointerSignalEvent event) {
+    if (event is PointerScrollInertiaCancelEvent) _lastEvent = null;
+    if (event is! PointerScrollEvent) return 0;
+    final scroll = event.scrollDelta;
+    final delta = scroll.dx.abs() > scroll.dy.abs() ? scroll.dx : scroll.dy;
+    if (delta == 0) return 0;
+    final now = event.timeStamp == Duration.zero ? SchedulerBinding.instance.currentSystemFrameTimeStamp : event.timeStamp;
+    final gap = _lastEvent == null || now - _lastEvent! > const Duration(milliseconds: 140);
+    final reversed = delta.sign != _lastDelta.sign;
+    final previous = _lastDelta.abs();
+    _lastEvent = now;
+    _lastDelta = delta;
+    if (gap || reversed) {
+      _accum = 0;
+      _locked = false;
+    }
+    if (_locked) {
+      final sustained = delta.abs() == previous || (delta.abs() > previous * 1.8 && delta.abs() >= 12);
+      if (!sustained || now - _lastStep! < const Duration(milliseconds: 240)) return 0;
+      _locked = false;
+    }
+    _accum += delta;
+    if (_accum.abs() < 18 || (!reversed && _lastStep != null && now - _lastStep! < const Duration(milliseconds: 220))) return 0;
+    _lastStep = now;
+    _locked = true;
+    _accum = 0;
+    return delta.sign.toInt();
+  }
+}
+
+/// 舞台中多本书绘制顺序随帧改变，按书和解码尺寸复用每本书的静态 child。
+class ShelfCoverFaces {
+  final _faces = <(LibBook, Size), Widget>{};
+
+  void clear() => _faces.clear();
+
+  Widget of(LibBook book, Size size, String Function(LibBook) coverOf) {
+    final key = (book, size);
+    final hit = _faces[key];
+    if (hit != null) return hit;
+    if (_faces.length >= 8) _faces.remove(_faces.keys.first);
+    return _faces[key] = Consumer(builder: (context, ref, _) {
+      ref.watch(volumeChangeForProvider(book.aid));
+      ref.watch(shelfBookDataProvider(book.aid).select((s) => s.catalogue));
+      return _coverBody(context, coverOf(book), size);
+    });
+  }
+}
+
+/// 舞台只缓存订阅者，角标从无到有也能单独更新。
+Widget shelfBookBadge(LibBook book, Widget? Function(LibBook) badgeOf) => Consumer(builder: (context, ref, _) {
+  ref.watch(shelfBookDataProvider(book.aid));
+  return badgeOf(book) ?? const SizedBox.shrink();
+});
+
+Widget _coverBody(BuildContext context, String url, Size? size) {
+  final dark = Theme.of(context).brightness == Brightness.dark;
+  final backing = (url.isEmpty ? null : savedCoverColor(url)) ?? (dark ? const Color(0xFF2A2927) : const Color(0xFFEAE4D8));
+  return CoverImage(url, decodeSize: size, framed: false, backgroundColor: backing);
+}
+
 class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStateMixin {
   int _cur = 0;
   int _dir = 1;
@@ -247,14 +315,11 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
   double _fraction = 0;
   final _focus = FocusNode(debugLabel: 'shelf-3d');
   final _stageKey = GlobalKey();
-  DateTime _lastScrollEvent = DateTime(0);
-  DateTime _lastWheelStep = DateTime(0);
-  double _wheelAccum = 0;
-  double _lastAbsDelta = 0;
-  bool _wheelLocked = false;
+  final _wheel = ShelfWheel();
+  final _faces = ShelfCoverFaces();
   double _lastCoverWidth = 0;
   double _coverW = 240;
-  final _precached = <String>{};
+  final _precached = ImagePrecacheWindow();
   int _lastPrecachedCur = -1;
 
   // 桌面端鼠标微交互：中央封面 3D 视差倾转 + 相邻封面悬停抬升（空闲时自动停帧，不耗电也不阻塞测试）
@@ -372,19 +437,18 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
   }
 
   void _precacheAround(int center) {
-    if (!mounted || widget.books.isEmpty || _lastCoverWidth <= 0) return;
+    if (!mounted || widget.books.isEmpty || _lastCoverWidth <= 0 || center != _cur || !widget.heroEnabled) return;
     _lastPrecachedCur = center;
     final size = Size(_lastCoverWidth, _lastCoverWidth / kCoverAspect);
+    final urls = <String>{};
     for (var d = 1; d <= 2; d++) {
       for (final idx in [center + d, center - d]) {
         if (idx < 0 || idx >= widget.books.length) continue;
         final url = widget.coverOf(widget.books[idx]);
-        if (url.isEmpty || _precached.contains(url)) continue;
-        if (_precached.length >= 128) _precached.remove(_precached.first);
-        _precached.add(url);
-        NetImage.precache(context, url, size).ignore();
+        if (url.isNotEmpty) urls.add(url);
       }
     }
+    _precached.replace({for (final url in urls) url: (active) => NetImage.precache(context, url, size, active: active)});
   }
 
   @override
@@ -411,6 +475,11 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
   @override
   void didUpdateWidget(Shelf3DView old) {
     super.didUpdateWidget(old);
+    if (old.coverOf != widget.coverOf || old.heroEnabled != widget.heroEnabled) _faces.clear();
+    if (!widget.heroEnabled || widget.books.isEmpty) {
+      _precached.clear();
+      _lastPrecachedCur = -1;
+    }
     // 换了排序、筛选、加减了书：停在原来那本上；那本没了就停在原来的位置
     if (old.books.isEmpty || widget.books.isEmpty) return;
     final aid = old.books[_cur.clamp(0, old.books.length - 1)].aid;
@@ -437,6 +506,7 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
 
   @override
   void dispose() {
+    _precached.clear();
     _ticker.dispose();
     _motion.dispose();
     _pc?.dispose();
@@ -503,48 +573,12 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
   }
 
   void _onWheel(PointerSignalEvent e) {
-    if (e is PointerScrollInertiaCancelEvent) {
-      _wheelAccum = 0;
-      _wheelLocked = false;
-      _lastAbsDelta = 0;
-      return;
-    }
-    if (e is! PointerScrollEvent) return;
-    final delta = e.scrollDelta.dx.abs() > e.scrollDelta.dy.abs() ? e.scrollDelta.dx : e.scrollDelta.dy;
-    if (delta == 0) return;
-    final now = DateTime.now();
-    // 超过 140ms 无连续滚轮事件，视为新一次手势，解除 macOS 触控板惯性锁
-    if (now.difference(_lastScrollEvent) > const Duration(milliseconds: 140)) {
-      _wheelAccum = 0;
-      _wheelLocked = false;
-      _lastAbsDelta = 0;
-    }
-    _lastScrollEvent = now;
-    if (_wheelAccum != 0 && delta.sign != _wheelAccum.sign) {
-      _wheelAccum = 0;
-      _wheelLocked = false;
-    }
-    final absDelta = delta.abs();
-    if (_wheelLocked) {
-      final reaccelerated = absDelta > _lastAbsDelta * 1.8 && absDelta >= 12;
-      _lastAbsDelta = absDelta;
-      if (!reaccelerated || now.difference(_lastWheelStep) < const Duration(milliseconds: 240)) return;
-      _wheelLocked = false;
-      _wheelAccum = 0;
-    }
-    _lastAbsDelta = absDelta;
-    _wheelAccum += delta;
-    if (_wheelAccum.abs() < 18) return;
-    if (now.difference(_lastWheelStep) < const Duration(milliseconds: 220)) return;
-    _lastWheelStep = now;
-    _wheelLocked = true;
-    final step = _wheelAccum > 0 ? 1 : -1;
-    _wheelAccum = 0;
-    _go(_cur + step);
+    final step = _wheel.step(e);
+    if (step != 0) _go(_cur + step);
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent e) {
-    if (e is! KeyDownEvent && e is! KeyRepeatEvent) return KeyEventResult.ignored;
+    if (!node.hasPrimaryFocus || (e is! KeyDownEvent && e is! KeyRepeatEvent)) return KeyEventResult.ignored;
     final key = e.logicalKey;
     if (key == LogicalKeyboardKey.arrowRight) {
       _go(_cur + 1);
@@ -626,11 +660,8 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
     final cur = _cur.clamp(0, books.length - 1);
     final h = w / kCoverAspect;
     final persp = 1 / (w * 3.2);
-    // 在 AnimatedBuilder 外预计算可视区各书角标，避免滑动/悬停每帧重复构建角标子树
-    final badges = <String, Widget?>{
-      for (var i = math.max(0, cur - 3); i <= math.min(books.length - 1, cur + 3); i++) books[i].aid: widget.badgeOf(books[i]),
-    };
-    Widget? badgeFor(LibBook book) => badges.containsKey(book.aid) ? badges[book.aid] : (badges[book.aid] = widget.badgeOf(book));
+    final badges = <String, Widget>{};
+    Widget badgeFor(LibBook book) => badges.putIfAbsent(book.aid, () => shelfBookBadge(book, widget.badgeOf));
     // 裁掉左右伸出去的书：TabBarView 切标签时不画到相邻标签上。上下不裁，封面的影子要完整
     return MouseRegion(
       cursor: _pointerOverBook ? SystemMouseCursors.click : SystemMouseCursors.basic,
@@ -651,7 +682,8 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
                 child: IgnorePointer(
                   child: AnimatedBuilder(
                     animation: Listenable.merge([pc, _motion]),
-                    builder: (context, _) {
+                    child: _faces.of(books[cur], Size(w, h), widget.coverOf),
+                    builder: (context, current) {
                       final p = _page;
                       final shown = [for (var i = math.max(0, p.floor() - 2); i <= math.min(books.length - 1, p.ceil() + 2); i++) i]
                         ..sort((a, b) => (b - p).abs().compareTo((a - p).abs())); // 远的先画，近的压在上面
@@ -660,7 +692,8 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
                         clipBehavior: Clip.none,
                         children: [
                           for (final i in shown)
-                            if (Shelf3DLayout.pose(i - p, w).opacity > 0.01) _book(i, i - p, w, h, persp, badgeFor(books[i])),
+                            if (Shelf3DLayout.pose(i - p, w).opacity > 0.01)
+                              _book(i, i - p, w, h, persp, badgeFor(books[i]), i == cur ? current! : _faces.of(books[i], Size(w, h), widget.coverOf)),
                         ],
                       );
                     },
@@ -701,40 +734,33 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
     );
   }
 
-  Widget _book(int i, double d, double w, double h, double persp, Widget? badge) {
+  Widget _book(int i, double d, double w, double h, double persp, Widget? badge, Widget body) {
     final book = widget.books[i];
     final pose = Shelf3DLayout.pose(d, w);
-    final front = d.abs() < 0.5;
+    final front = i == _cur;
     final lift = _reduceMotion ? 0.0 : (_lifts[i] ?? 0.0);
     final t = (1 - d.abs()).clamp(0.0, 1.0);
     final frontWeight = t * t * (3 - 2 * t);
     final tiltX = _reduceMotion ? 0.0 : _tiltX * frontWeight;
     final tiltY = _reduceMotion ? 0.0 : _tiltY * frontWeight;
     final effShade = pose.shade * (1 - lift * 0.35);
-    Widget cover = Consumer(
-      builder: (context, ref, _) {
-        ref.watch(volumeChangeForProvider(book.aid));
-        return ShelfCoverCard(
-          url: widget.coverOf(book),
-          decodeSize: Size(w, h),
+    final cover = HeroMode(
+      enabled: front && widget.heroEnabled,
+      child: Hero(
+        tag: 'vols:${book.aid}',
+        flightShuttleBuilder: volumeHeroShuttle,
+        child: ShelfCoverCard(
+          body: body,
           shade: effShade,
           selected: widget.selected.contains(book.aid),
-          // 中间那本影子深一点，像被抽出来一点
           shadowOpacity: 0.55 + 0.45 * (1 - math.min(d.abs(), 1.0)),
-        );
-      },
+        ),
+      ),
     );
-    // 只有中间那本带 Hero：点开时这张封面飞到卷册页最前面那卷
-    if (front) {
-      cover = HeroMode(
-        enabled: widget.heroEnabled,
-        child: Hero(tag: 'vols:${book.aid}', flightShuttleBuilder: volumeHeroShuttle, child: cover),
-      );
-    }
     final matrix = Matrix4.identity()..setEntry(3, 2, persp);
     if (tiltX != 0) matrix.rotateX(tiltX);
     matrix.rotateY(pose.angle + tiltY);
-    Widget card = Transform.translate(
+    final card = Transform.translate(
       offset: Offset(pose.dx, -lift * h * 0.045),
       child: Transform(
         alignment: Alignment.center,
@@ -756,8 +782,7 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
         ),
       ),
     );
-    if (pose.opacity < 0.995) card = Opacity(opacity: pose.opacity, child: card);
-    return KeyedSubtree(key: ValueKey(book.aid), child: card);
+    return Opacity(key: ValueKey(book.aid), opacity: pose.opacity, child: card);
   }
 
   Widget _info(LibBook book, int cur, double textScale) {
@@ -842,7 +867,8 @@ class _Shelf3DViewState extends State<Shelf3DView> with SingleTickerProviderStat
 class ShelfCoverCard extends StatelessWidget {
   const ShelfCoverCard({
     super.key,
-    required this.url,
+    this.url = '',
+    this.body,
     required this.shade,
     required this.selected,
     required this.shadowOpacity,
@@ -851,6 +877,7 @@ class ShelfCoverCard extends StatelessWidget {
   });
 
   final String url;
+  final Widget? body;
   final double shade;
   final bool selected;
   final double shadowOpacity;
@@ -860,15 +887,13 @@ class ShelfCoverCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final radius = join.corners(BookCoverFrame.corner);
-    final dark = Theme.of(context).brightness == Brightness.dark;
-    final backing = (url.isEmpty ? null : savedCoverColor(url)) ?? (dark ? const Color(0xFF2A2927) : const Color(0xFFEAE4D8));
     return Stack(
       fit: StackFit.expand,
       children: [
         BookCoverFrame(
           join: join,
           shadowOpacity: shadowOpacity,
-          child: CoverImage(url, decodeSize: decodeSize, framed: false, backgroundColor: backing),
+          child: body ?? _coverBody(context, url, decodeSize),
         ),
         if (shade > 0.005)
           DecoratedBox(

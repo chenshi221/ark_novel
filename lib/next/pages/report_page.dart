@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -15,7 +16,7 @@ import '../read_state.dart';
 import '../stats.dart';
 import '../theme.dart';
 import '../volume_covers.dart';
-import '../volumes.dart' show Volumes, volumeChangeForProvider;
+import '../volumes.dart' show Vol, Volumes, volumeChangeForProvider;
 import '../widgets.dart';
 import 'cover_picker_page.dart';
 import '../text.dart';
@@ -37,15 +38,44 @@ class ReportPage extends ConsumerStatefulWidget {
   /// 一打开就显示第几卷（书籍墙点进来时），null 显示全书
   final int? vol;
 
+  /// 目录可能已插卷、改名或追加章节。优先按原对象和章节定位，重名且无法区分时不猜卷序。
+  static int? volumeIndex(String aid, Vol target) {
+    final vols = Volumes.of(aid);
+    final same = vols.indexOf(target);
+    if (same >= 0) return same;
+    final cids = target.cids.toSet();
+    final exact = <int>[];
+    final matches = <int>[];
+    for (final (i, v) in vols.indexed) {
+      if (cids.isEmpty) {
+        if (v.title == target.title) matches.add(i);
+      } else if (listEquals(v.cids, target.cids)) {
+        exact.add(i);
+      } else if (v.cids.any(cids.contains)) {
+        matches.add(i);
+      }
+    }
+    // 有章节依据时，卷名只能用来区分候选，不能抢占已经改名的目标卷。
+    final candidates = exact.isNotEmpty ? exact : matches;
+    if (candidates.length == 1) return candidates.single;
+    final named = candidates.where((i) => vols[i].title == target.title).toList();
+    return named.length == 1 ? named.single : null;
+  }
+
   @override
   ConsumerState<ReportPage> createState() => _ReportPageState();
 }
 
 class _ReportPageState extends ConsumerState<ReportPage> {
   final _shot = GlobalKey();
-  late int _page = (widget.vol ?? -1) + 1; // 0 是全书，i + 1 是第 i 卷
+  late int _page = _initialPage(); // 0 是全书，i + 1 是第 i 卷
   late final _pager = PageController(initialPage: _page);
   bool _capturing = false; // 截图时不画翻页指示
+
+  int _initialPage() {
+    final index = widget.vol;
+    return index != null && index >= 0 && index < Volumes.of(widget.aid).length ? index + 1 : 0;
+  }
 
   @override
   void dispose() {

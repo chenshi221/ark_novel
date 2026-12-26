@@ -66,12 +66,11 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
   DateTime _lastBack = DateTime(0);
   bool _reconnecting = false;
 
-  // 桌面小组件：阅读历史、更新变了过一会儿写一次；冷启动时的点击只处理一次（换账号重建主界面时别再跳）
+  // 桌面小组件：阅读历史、更新变了过一会儿写一次；每次点击由原生端保留到主界面确认接收。
   Timer? _widgetTimer;
   ValueListenable<Box>? _widgetWatch;
   ValueListenable<Box>? _unreadWatch;
   StreamSubscription<Uri>? _widgetClicks;
-  static bool _widgetLaunchHandled = false;
 
   StatefulNavigationShell get shell => widget.shell;
 
@@ -141,15 +140,8 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
       _widgetWatch = Hive.box('session').listenable(keys: ['history2', 'updates', 'updates:seen'])..addListener(_scheduleWidget);
       Volumes.changes.addListener(_scheduleWidget); // 封面取到了、换了
       _scheduleWidget();
-      if (!_widgetLaunchHandled) {
-        ReadingWidget.initialUri().then((uri) {
-          // 主界面可能刚建好又被换掉（登录状态变化），等真正处理了才记下
-          if (!mounted || _widgetLaunchHandled) return;
-          _widgetLaunchHandled = true;
-          _openFromWidget(uri);
-        }, onError: (_) {});
-      }
-      _widgetClicks = ReadingWidget.clicked.listen(_openFromWidget, onError: (_) {});
+      _widgetClicks = ReadingWidget.clicked.listen((_) => _checkWidgetLaunch());
+      _checkWidgetLaunch();
     }
   }
 
@@ -170,6 +162,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
   }
 
   void _scheduleWidget() {
+    ReadingWidget.invalidatePendingRefresh();
     _widgetTimer?.cancel();
     _widgetTimer = Timer(const Duration(seconds: 2), _pushWidget);
   }
@@ -179,14 +172,38 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
     ReadingWidget.push(ref.read(volumeCoverQueueProvider), ref.read(imageStoreProvider), appPalettes[ref.read(paletteProvider)], ref.read(themeModeProvider));
   }
 
-  Future<void> _openFromWidget(Uri? uri) async {
-    final r = ReadingWidget.route(uri);
-    if (r == null) return;
+  Future<void> _checkWidgetLaunch() async {
     await ref.read(sessionProvider.notifier).ready; // 冷启动时 cookie 可能还没放好
     if (!mounted) return;
-    if (r == Routes.bookshelf) return _go(0);
-    if (r == Routes.updates) return _go(2);
-    unawaited(context.push(r));
+    await ReadingWidget.receiveLaunch((uri) async {
+      if (!mounted) return false;
+      final route = ReadingWidget.route(uri);
+      if (route == null) return false;
+      if (route == Routes.bookshelf) {
+        _go(0);
+      } else if (route == Routes.updates) {
+        _go(2);
+      } else {
+        // 上一个点击可能刚提交给 GoRouter，等 Navigator 挂载页面后再检查实际路由栈。
+        await WidgetsBinding.instance.endOfFrame;
+        if (!mounted) return false;
+        final router = GoRouter.of(context);
+        bool hasReader() => router.routerDelegate.currentConfiguration.matches.any((match) => match.matchedLocation.startsWith('/reader/'));
+        if (hasReader()) {
+          // 阅读器 dispose 会注销全局按键通道、重置亮度。等它彻底退出，再让下一本书接管。
+          Future<void>? dismissed;
+          Navigator.of(context, rootNavigator: true).popUntil((page) {
+            if (page.isFirst || !hasReader()) return true;
+            if (page is TransitionRoute) dismissed = page.completed;
+            return false;
+          });
+          await dismissed;
+          if (!mounted || hasReader()) return false;
+        }
+        unawaited(router.push<void>(route));
+      }
+      return true;
+    });
   }
 
   @override
@@ -215,6 +232,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
       Sync.auto(adapter: ref.read(sharedHttpAdapterProvider));
       if (ReadingWidget.supported) _pushWidget();
     } else if (state == AppLifecycleState.resumed) {
+      if (ReadingWidget.supported) _checkWidgetLaunch();
       Sync.auto(adapter: ref.read(sharedHttpAdapterProvider));
       final s = ref.read(sessionProvider);
       if (s is SessionLoggedIn && s.offline && !s.needsVerify) {
@@ -533,9 +551,25 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
             )
           : body;
       final cur = libRoute == null ? shell.currentIndex : -1; // 打开资料库页面时主导航不选中
-      final sourceList = Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
+      // SafeArea 和键盘扣掉的高度要在栏内测量。至少给固定区域和一个导航项留出空间，否则整栏滚动。
+      Widget sidebar({required List<Widget> header, required List<Widget> items, required List<Widget> footer}) => LayoutBuilder(
+        builder: (context, constraints) {
+          final minHeight = (mac ? 46 : 16) + 2 * kMinInteractiveDimension + 14 + 4 * MediaQuery.textScalerOf(context).scale(18);
+          final scrollAll = constraints.maxHeight < minHeight;
+          final column = Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ...header,
+              if (scrollAll) ...items else Expanded(child: ListView(primary: false, padding: EdgeInsets.zero, children: items)),
+              if (roomy && constraints.maxHeight >= 680) const SidebarResume(),
+              ...footer,
+            ],
+          );
+          return scrollAll ? SingleChildScrollView(primary: false, child: column) : column;
+        },
+      );
+      final sourceList = sidebar(
+        header: [
           SizedBox(height: mac ? 40 : 14),
           Padding(
             padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
@@ -552,20 +586,23 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
               ),
             ),
           ),
+        ],
+        items: [
           // 「我的」的内容在宽侧栏里拆开了：资料库一组 + 底部账号行，这里不再单列
           for (final (i, item) in _items.indexed)
             if (item.$3 != '我的')
-            _SourceItem(
-              label: item.$3,
-              selected: cur == i,
-              icon: rawIcon(i, cur == i),
-              badge: item.$3 == '更新' && _unreadWatch != null ? _SourceUnreadBadge(_unreadWatch!) : null,
-              onTap: () => _go(i),
-            ),
+              _SourceItem(
+                label: item.$3,
+                selected: cur == i,
+                icon: rawIcon(i, cur == i),
+                badge: item.$3 == '更新' && _unreadWatch != null ? _SourceUnreadBadge(_unreadWatch!) : null,
+                onTap: () => _go(i),
+              ),
           const _SourceSection('资料库'),
-          for (final (ic, label, route) in _library) _SourceItem(label: label, selected: libRoute == route, icon: Icon(ic), onTap: () => shellLibraryPage.value = route),
-          const Spacer(),
-          if (size.height >= 680) const SidebarResume(),
+          for (final (ic, label, route) in _library)
+            _SourceItem(label: label, selected: libRoute == route, icon: Icon(ic), onTap: () => shellLibraryPage.value = route),
+        ],
+        footer: [
           _SidebarAccount(settingsSelected: cur == 4, onSettings: () => _go(4)),
           const SizedBox(height: 10),
         ],
@@ -577,7 +614,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
               key: const ValueKey('desktop-sidebar'),
               duration: AppMotion.dur(context, AppMotion.standard),
               curve: AppMotion.curve,
-              width: roomy ? 200 : 78,
+              width: (roomy ? 200 : 78) + MediaQuery.paddingOf(context).left,
               decoration: BoxDecoration(
                 color: railBg,
                 border: Border(right: BorderSide(color: scheme.outline.withValues(alpha: dark ? 0.5 : 0.42))),
@@ -602,9 +639,9 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
                             minWidth: 78,
                             maxWidth: 78,
                             alignment: AlignmentDirectional.topStart,
-                            child: Column(
-                              children: [
-                                SizedBox(height: mac ? 46 : 16),
+                            child: sidebar(
+                              header: [SizedBox(height: mac ? 46 : 16)],
+                              items: [
                                 for (final (i, item) in _items.indexed) ...[
                                   if (i > 0) const SizedBox(height: 6),
                                   _SidebarTile(
@@ -614,7 +651,8 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
                                     onTap: () => _go(i),
                                   ),
                                 ],
-                                const Spacer(),
+                              ],
+                              footer: [
                                 _SidebarTile(
                                   key: const ValueKey('sidebar-settings'),
                                   label: '设置',

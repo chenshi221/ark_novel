@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import 'sync_validation.dart';
 import 'theme.dart';
 
 Box get _box => Hive.box('session');
@@ -12,7 +13,10 @@ Box get _box => Hive.box('session');
 /// 深浅色：跟随系统 / 浅色 / 深色，记在本地。
 class ThemeModeController extends Notifier<ThemeMode> {
   @override
-  ThemeMode build() => ThemeMode.values[(_box.get('themeMode') as int?) ?? 0];
+  ThemeMode build() {
+    final index = _box.get('themeMode');
+    return index is int && index >= 0 && index < ThemeMode.values.length ? ThemeMode.values[index] : ThemeMode.system;
+  }
 
   void set(ThemeMode mode) {
     _box.putAll({'themeMode': mode.index, 'sync:appearanceTs': DateTime.now().millisecondsSinceEpoch});
@@ -41,7 +45,10 @@ final paletteProvider = NotifierProvider<PaletteController, int>(PaletteControll
 
 /// 屏幕方向：0 锁竖屏（手机默认）1 自动旋转（平板默认）2 锁横屏，记在本地。
 class OrientationController extends Notifier<int> {
-  static int get saved => (_box.get('orientation') as int?) ?? _defaultValue;
+  static int get saved {
+    final value = _box.get('orientation');
+    return value is int && value >= 0 && value <= 2 ? value : _defaultValue;
+  }
 
   static int get _defaultValue {
     final view = PlatformDispatcher.instance.views.first;
@@ -332,65 +339,71 @@ class ReaderPrefsController extends Notifier<ReaderPrefs> {
 
   @override
   ReaderPrefs build() {
+    const defaults = ReaderPrefs();
+    T read<T>(String key, T fallback, {bool clamp = false}) {
+      final value = readerPreference(key, _box.get(key), clamp: clamp);
+      return value is T ? value : fallback;
+    }
+
     final loaded = ReaderPrefs(
-      fontSize: (_box.get('r.fontSize') as num?)?.toDouble() ?? 17,
-      lineHeight: (_box.get('r.lineHeight') as num?)?.toDouble() ?? 1.6,
-      letterSpacing: ((_box.get('r.letterSpacing') as num?)?.toDouble() ?? 0).clamp(-0.5, 4.0),
-      paragraphSpacing: ((_box.get('r.paragraphSpacing') as num?)?.toDouble() ?? 8).clamp(0.0, 24.0),
-      theme: (_box.get('r.theme') as int?) ?? 5,
-      mode: (_box.get('r.mode') as int?) ?? 3,
-      ttsRate: (_box.get('r.ttsRate') as num?)?.toDouble() ?? 0.5,
-      margin: (_box.get('r.margin') as num?)?.toDouble() ?? 20,
-      font: (_box.get('r.font') as int?) ?? 1,
-      ttsPitch: (_box.get('r.ttsPitch') as num?)?.toDouble() ?? 1.0,
-      ttsVoice: (_box.get('r.ttsVoice') as String?) ?? '',
-      ttsHighlight: (_box.get('r.ttsHighlight') as bool?) ?? true,
-      ttsAutoNext: (_box.get('r.ttsAutoNext') as bool?) ?? true,
-      dual: (_box.get('r.dual') as bool?) ?? true,
-      wideSidebar: (_box.get('r.wideSidebar') as bool?) ?? false,
-      dim: (_box.get('r.dim') as num?)?.toDouble() ?? 0,
-      volumeKeys: (_box.get('r.volumeKeys') as bool?) ?? true,
-      tapZone: (_box.get('r.tapZone') as int?) ?? 0,
-      tapInvert: (_box.get('r.tapInvert') as int?) ?? 0,
-      keepScreenOn: (_box.get('r.keepScreenOn') as bool?) ?? true,
-      fullscreen: (_box.get('r.fullscreen') as bool?) ?? true,
-      showStatus: (_box.get('r.showStatus') as bool?) ?? true,
-      skipRead: (_box.get('r.skipRead') as bool?) ?? false,
-      chapterToast: (_box.get('r.chapterToast') as bool?) ?? false,
-      warm: (_box.get('r.warm') as num?)?.toDouble() ?? 0,
-      grayscale: (_box.get('r.grayscale') as bool?) ?? false,
-      invert: (_box.get('r.invert') as bool?) ?? false,
-      customBrightness: (_box.get('r.customBrightness') as bool?) ?? false,
-      brightness: (_box.get('r.brightness') as num?)?.toDouble() ?? 0.5,
-      volumeInvert: (_box.get('r.volumeInvert') as bool?) ?? false,
-      pageAnim: (_box.get('r.pageAnim') as bool?) ?? true,
-      prefetch: (_box.get('r.prefetch') as int?) ?? 2,
-      prefetchWifi: (_box.get('r.prefetchWifi') as bool?) ?? false,
-      prefetchBook: (_box.get('r.prefetchBook') as bool?) ?? const ReaderPrefs().prefetchBook,
-      hant: (_box.get('r.hant') as bool?) ?? false,
-      autoScrollSpeed: ((_box.get('r.autoScrollSpeed') as num?)?.toDouble() ?? 60).clamp(20, 220),
-      autoTurnSeconds: ((_box.get('r.autoTurnSeconds') as int?) ?? 8).clamp(3, 30),
-      bgTexture: ((_box.get('r.bgTexture') as int?) ?? 0).clamp(0, 3),
-      bgImageOpacity: ((_box.get('r.bgImageOpacity') as num?)?.toDouble() ?? 0.35).clamp(0.05, 0.85),
-      headerLeft: ((_box.get('r.headerLeft') as int?) ?? 1).clamp(0, 9),
-      headerRight: ((_box.get('r.headerRight') as int?) ?? 0).clamp(0, 9),
-      footerLeft: ((_box.get('r.footerLeft') as int?) ?? 8).clamp(0, 9),
-      footerRight: ((_box.get('r.footerRight') as int?) ?? 9).clamp(0, 9),
-      dayTheme: ((_box.get('r.dayTheme') as int?) ?? 5).clamp(0, 5),
-      nightImageDim: ((_box.get('r.nightImageDim') as num?)?.toDouble() ?? 0.2).clamp(0.0, 0.6),
-      headerCenter: ((_box.get('r.headerCenter') as int?) ?? 0).clamp(0, 9),
-      footerCenter: ((_box.get('r.footerCenter') as int?) ?? 0).clamp(0, 9),
-      frameStyle: ((_box.get('r.frameStyle') as int?) ?? 0).clamp(0, 3),
-      frameOpacity: ((_box.get('r.frameOpacity') as num?)?.toDouble() ?? 0.35).clamp(0.1, 1.0),
-      ruleStyle: ((_box.get('r.ruleStyle') as int?) ?? 0).clamp(0, 3),
-      ruleOpacity: ((_box.get('r.ruleOpacity') as num?)?.toDouble() ?? 0.3).clamp(0.1, 1.0),
-      justify: (_box.get('r.justify') as bool?) ?? true,
-      indent: ((_box.get('r.indent') as int?) ?? 2).clamp(0, 2),
-      marginV: ((_box.get('r.marginV') as num?)?.toDouble() ?? 0).clamp(0.0, 48.0),
-      titleStyle: ((_box.get('r.titleStyle') as num?)?.toInt() ?? 0).clamp(0, 8),
-      titleAlign: ((_box.get('r.titleAlign') as num?)?.toInt() ?? 0).clamp(0, 2),
-      titleTop: ((_box.get('r.titleTop') as num?)?.toInt() ?? 0).clamp(0, 3),
-      titleBottom: ((_box.get('r.titleBottom') as num?)?.toDouble() ?? 1.2).clamp(0, 3.0),
+      fontSize: read('r.fontSize', defaults.fontSize),
+      lineHeight: read('r.lineHeight', defaults.lineHeight),
+      letterSpacing: read('r.letterSpacing', defaults.letterSpacing, clamp: true),
+      paragraphSpacing: read('r.paragraphSpacing', defaults.paragraphSpacing, clamp: true),
+      theme: read('r.theme', defaults.theme),
+      mode: read('r.mode', defaults.mode),
+      ttsRate: read('r.ttsRate', defaults.ttsRate),
+      margin: read('r.margin', defaults.margin),
+      font: read('r.font', defaults.font),
+      ttsPitch: read('r.ttsPitch', defaults.ttsPitch),
+      ttsVoice: read('r.ttsVoice', defaults.ttsVoice),
+      ttsHighlight: read('r.ttsHighlight', defaults.ttsHighlight),
+      ttsAutoNext: read('r.ttsAutoNext', defaults.ttsAutoNext),
+      dual: read('r.dual', defaults.dual),
+      wideSidebar: read('r.wideSidebar', defaults.wideSidebar),
+      dim: read('r.dim', defaults.dim),
+      volumeKeys: read('r.volumeKeys', defaults.volumeKeys),
+      tapZone: read('r.tapZone', defaults.tapZone),
+      tapInvert: read('r.tapInvert', defaults.tapInvert),
+      keepScreenOn: read('r.keepScreenOn', defaults.keepScreenOn),
+      fullscreen: read('r.fullscreen', defaults.fullscreen),
+      showStatus: read('r.showStatus', defaults.showStatus),
+      skipRead: read('r.skipRead', defaults.skipRead),
+      chapterToast: read('r.chapterToast', defaults.chapterToast),
+      warm: read('r.warm', defaults.warm),
+      grayscale: read('r.grayscale', defaults.grayscale),
+      invert: read('r.invert', defaults.invert),
+      customBrightness: read('r.customBrightness', defaults.customBrightness),
+      brightness: read('r.brightness', defaults.brightness),
+      volumeInvert: read('r.volumeInvert', defaults.volumeInvert),
+      pageAnim: read('r.pageAnim', defaults.pageAnim),
+      prefetch: read('r.prefetch', defaults.prefetch),
+      prefetchWifi: read('r.prefetchWifi', defaults.prefetchWifi),
+      prefetchBook: read('r.prefetchBook', defaults.prefetchBook),
+      hant: read('r.hant', defaults.hant),
+      autoScrollSpeed: read('r.autoScrollSpeed', defaults.autoScrollSpeed, clamp: true),
+      autoTurnSeconds: read('r.autoTurnSeconds', defaults.autoTurnSeconds, clamp: true),
+      bgTexture: read('r.bgTexture', defaults.bgTexture, clamp: true),
+      bgImageOpacity: read('r.bgImageOpacity', defaults.bgImageOpacity, clamp: true),
+      headerLeft: read('r.headerLeft', defaults.headerLeft, clamp: true),
+      headerRight: read('r.headerRight', defaults.headerRight, clamp: true),
+      footerLeft: read('r.footerLeft', defaults.footerLeft, clamp: true),
+      footerRight: read('r.footerRight', defaults.footerRight, clamp: true),
+      dayTheme: read('r.dayTheme', defaults.dayTheme, clamp: true),
+      nightImageDim: read('r.nightImageDim', defaults.nightImageDim, clamp: true),
+      headerCenter: read('r.headerCenter', defaults.headerCenter, clamp: true),
+      footerCenter: read('r.footerCenter', defaults.footerCenter, clamp: true),
+      frameStyle: read('r.frameStyle', defaults.frameStyle, clamp: true),
+      frameOpacity: read('r.frameOpacity', defaults.frameOpacity, clamp: true),
+      ruleStyle: read('r.ruleStyle', defaults.ruleStyle, clamp: true),
+      ruleOpacity: read('r.ruleOpacity', defaults.ruleOpacity, clamp: true),
+      justify: read('r.justify', defaults.justify),
+      indent: read('r.indent', defaults.indent, clamp: true),
+      marginV: read('r.marginV', defaults.marginV, clamp: true),
+      titleStyle: read('r.titleStyle', defaults.titleStyle, clamp: true),
+      titleAlign: read('r.titleAlign', defaults.titleAlign, clamp: true),
+      titleTop: read('r.titleTop', defaults.titleTop, clamp: true),
+      titleBottom: read('r.titleBottom', defaults.titleBottom, clamp: true),
     );
     _persisted = loaded;
     return loaded;

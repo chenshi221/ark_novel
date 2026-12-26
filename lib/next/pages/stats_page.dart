@@ -76,7 +76,7 @@ typedef _Reading = ({String aid, String title, String img, String cid, int vol, 
 
 /// 统计页昂贵聚合结果的记忆化快照：点击柱状图或热力图单日格子时直接复用，不再全表重算。
 class _StatsSnapshot {
-  const _StatsSnapshot({
+  _StatsSnapshot({
     required this.perDay,
     required this.perBook,
     required this.chapters,
@@ -112,15 +112,35 @@ class _StatsSnapshot {
   /// 日期（`yyyy-MM-dd`）→ {aid → 秒}，单次扫描生成，供柱状图与热力图按日 O(1) 查询。
   final Map<String, Map<String, int>> dayToBooks;
 
-  List<MapEntry<String, int>> booksMatching(bool Function(String day) inDay) {
-    final agg = <String, int>{};
-    for (final e in dayToBooks.entries) {
-      if (!inDay(e.key)) continue;
-      for (final b in e.value.entries) {
-        agg[b.key] = (agg[b.key] ?? 0) + b.value;
-      }
+  final _rankings = <(String, String), List<MapEntry<String, int>>>{};
+  final _monthSeconds = <String, int>{};
+
+  // 月柱的键是 yyyy-MM-。只访问图中月份的日期，短月缺少的日期自然跳过。
+  Iterable<String> _monthDays(String prefix) sync* {
+    for (var i = 1; i <= 31; i++) {
+      yield '$prefix${i.toString().padLeft(2, '0')}';
     }
-    return agg.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+  }
+
+  int monthSeconds(String prefix) => _monthSeconds.putIfAbsent(prefix, () => _monthDays(prefix).fold(0, (sum, day) => sum + (perDay[day] ?? 0)));
+
+  /// 柱子对应连续的天或月。单日直接取索引，月份与整段排名只在当前快照中计算一次。
+  List<MapEntry<String, int>> booksFor(Iterable<String> periods) {
+    final first = periods.first, last = periods.last;
+    return _rankings.putIfAbsent((first, last), () {
+      List<MapEntry<String, int>> rank(Map<String, int> books) => books.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+      if (first == last && !first.endsWith('-')) return rank(dayToBooks[first] ?? const {});
+      final agg = <String, int>{};
+      final days = first.endsWith('-') ? periods.expand(_monthDays) : periods;
+      for (final day in days) {
+        final books = dayToBooks[day];
+        if (books == null) continue;
+        for (final b in books.entries) {
+          agg[b.key] = (agg[b.key] ?? 0) + b.value;
+        }
+      }
+      return rank(agg);
+    });
   }
 }
 
@@ -808,19 +828,12 @@ class _DurationChartCardState extends State<_DurationChartCard> {
   List<(String, int, String, String)> _bars(Map<String, int> perDay, DateTime now) {
     const week = ['一', '二', '三', '四', '五', '六', '日'];
     if (_range == 2) {
-      final byMonth = <String, int>{};
-      for (final e in perDay.entries) {
-        if (e.key.length >= 8) {
-          final prefix = e.key.substring(0, 8);
-          byMonth[prefix] = (byMonth[prefix] ?? 0) + e.value;
-        }
-      }
       return [
         for (var i = 11; i >= 0; i--)
           () {
             final m = DateTime(now.year, now.month - i);
             final prefix = '${m.year}-${m.month.toString().padLeft(2, '0')}-';
-            return ('${m.month}月', byMonth[prefix] ?? 0, '${m.year} 年 ${m.month} 月', prefix);
+            return ('${m.month}月', widget.snap.monthSeconds(prefix), '${m.year} 年 ${m.month} 月', prefix);
           }(),
       ];
     }
@@ -847,9 +860,8 @@ class _DurationChartCardState extends State<_DurationChartCard> {
     const chartH = 120.0;
     final labelH = math.max(20.0, MediaQuery.textScalerOf(context).scale(16));
     final picked = _picked != null && _picked! < bars.length ? bars[_picked!] : null;
-    final from = bars.first.$4;
     final stats = ReadingStatsView();
-    final booksInRange = widget.snap.booksMatching((d) => picked != null ? d.startsWith(picked.$4) : d.compareTo(from) >= 0);
+    final booksInRange = widget.snap.booksFor(picked == null ? bars.map((bar) => bar.$4) : [picked.$4]);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,

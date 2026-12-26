@@ -116,7 +116,7 @@ void main() {
     }
   });
 
-  testWidgets('极长章名仅在样式 1–8 的分页中缩小，默认样式保留原字号与自然高度', (t) async {
+  testWidgets('极长章名在所有分页样式下缩小并给首行正文留位', (t) async {
     const page = Size(180, 110);
     final title = '第十二章 ${'漫长的灯塔来信' * 16}';
     final body = readerStyle(const ReaderPrefs(), Colors.black, family: 'Ahem');
@@ -125,13 +125,13 @@ void main() {
       final natural = headingHeight(title, body, page.width, options: options);
       final reserved = PaginateCache.pageHeadingHeight(title, body, page, options);
       expect(natural, greaterThan(page.height));
-      expect(reserved, id == 0 ? equals(natural) : lessThan(page.height));
+      expect(reserved, lessThanOrEqualTo(page.height - body.fontSize! * body.height!));
       await t.pumpWidget(Directionality(textDirection: TextDirection.ltr, child: SingleChildScrollView(child: Center(
         child: chapterHeading(title, body, page.width, height: reserved, options: options),
       ))));
       final paragraph = t.renderObject<RenderParagraph>(find.byType(RichText).last);
       final scale = paragraph.localToGlobal(const Offset(1, 0)).dx - paragraph.localToGlobal(Offset.zero).dx;
-      expect(scale, id == 0 ? closeTo(1.0, .00001) : lessThan(1.0));
+      expect(scale, lessThan(1.0));
     }
   });
 

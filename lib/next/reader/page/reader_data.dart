@@ -4,6 +4,30 @@ part of '../reader_page.dart';
 /// 复用 `book_search.dart` 中的共享实现，确保阅读器与书内全文搜索偏移完全一致。
 String formatChapter(String raw) => formatChapterText(raw);
 
+/// 先验证 SelectionListener 给出的实际位置。选区不可用时，才按页内位置就近找原文。
+(int, int)? readerSelectionRange(String body, String selected, (int, int)? range, {int? nearOffset}) {
+  final word = selected.trim();
+  if (word.isEmpty) return null;
+  if (range != null && range.$1 >= 0 && range.$1 < range.$2 && range.$2 <= body.length) {
+    final slice = body.substring(range.$1, range.$2);
+    final quote = slice.trim();
+    final space = _ReaderPageState._wsRe;
+    if (quote.isNotEmpty && quote.replaceAll(space, '') == word.replaceAll(space, '')) {
+      final start = range.$1 + slice.length - slice.trimLeft().length;
+      return (start, start + quote.length);
+    }
+  }
+  if (nearOffset == null) return null;
+  final at = nearestTextOffset(body, word, nearOffset);
+  if (at >= 0) return (at, at + word.length);
+  RegExpMatch? closest;
+  for (final match in RegExp(ReplaceRule.selectionPattern(word)).allMatches(body)) {
+    if (closest == null || (match.start - nearOffset).abs() < (closest.start - nearOffset).abs()) closest = match;
+    if (match.start >= nearOffset) break;
+  }
+  return closest == null ? null : (closest.start, closest.end);
+}
+
 /// 将暖色 / 灰度 / 反色滤镜合成为单个 4×5 颜色矩阵（全关闭时返回 null），避免叠加多层全屏 `ColorFiltered` saveLayer。
 List<double>? combineReaderColorMatrix({required double warm, required bool grayscale, required bool invert}) {
   if (warm <= 0 && !grayscale && !invert) return null;
@@ -120,6 +144,8 @@ Future<Content> parseReaderChapter(String html) async {
   return Wenku8Parser.chapterContent(html);
 }
 
+bool _isReaderChapterLocked(Content raw) => (raw.images.isEmpty && Wenku8Parser.isCopyrightLockedText(raw.text)) || isLockedContent(raw);
+
 /// 联网取单章原文（支持 [CancelToken] 在切章/退出阅读器时立即取消在途或排队请求）。
 Future<Content> _fetchChapterRaw(
   Wenku8Client client,
@@ -131,7 +157,9 @@ Future<Content> _fetchChapterRaw(
   CancelToken? cancelToken,
   bool allowChallengeFallback = true,
   VoidCallback? onCloudflare,
+  VoidCallback? onPageReceived,
 }) async {
+  final bookGen = ChapterCache.snapshot(aid);
   try {
     final html = await client.getPage(
       urls.chapterContent(aid, cid),
@@ -140,11 +168,12 @@ Future<Content> _fetchChapterRaw(
       cancelToken: cancelToken,
       allowChallengeFallback: allowChallengeFallback,
     );
+    onPageReceived?.call();
     if (cancelToken?.cancelError case final error?) throw error;
     final content = await parseReaderChapter(html);
     if (cancelToken?.cancelError case final error?) throw error;
     if (!isLockedContent(content) || !unlock.enabled) return content;
-    return await unlock.chapter(aid, cid, catalogue, cancelToken: cancelToken);
+    return await unlock.chapter(aid, cid, catalogue, cancelToken: cancelToken, bookGen: bookGen);
   } catch (e) {
     if (needsHumanVerification(e)) onCloudflare?.call();
     rethrow;
@@ -155,8 +184,26 @@ const _maxKeptChapters = 4;
 const _chapterKeepAliveDuration = Duration(seconds: 90);
 final _keptChapters = <(String, String), ({Object link, VoidCallback close, Timer timer})>{};
 
-/// 当前 ProviderScope 中正在静默下载的原文。读者在下载途中翻入时也使用这份结果。
-final _chapterDownloads = Provider((ref) => <(String, String), Future<Content>>{});
+/// 短时间内完成的预取直接复用解析结果。若网页仍在后台队列，前台以同一 URL 和 referer
+/// 加入 Wenku8Client 的在途 GET，由客户端提升优先级、允许验证，并独立处理前台取消。
+class _ChapterDownload {
+  late final Future<Content> result;
+  bool received = false;
+
+  Future<Content?> join() async {
+    if (!received) {
+      try {
+        return await result.timeout(const Duration(milliseconds: 150));
+      } on TimeoutException {
+        if (!received) return null;
+      }
+    }
+    // 网页已返回，解析、解锁和落盘期间无需再次取页。
+    return result;
+  }
+}
+
+final _chapterDownloads = Provider((ref) => <(String, String), _ChapterDownload>{});
 
 /// 跟随已打开的章节释放，供繁简或规则变化时重新排版。无痕阅读也不必为了换色再请求一次。
 class _ChapterSource {
@@ -165,9 +212,13 @@ class _ChapterSource {
 
 final _chapterSource = Provider.autoDispose.family<_ChapterSource, (String, String)>((ref, key) => _ChapterSource());
 
+// 切回简体后应用会释放全局词表。只在有摘录需要跨字形匹配的阅读页里保留它。
+final _highlightDictionary = FutureProvider.autoDispose<Hant>((ref) => Hant.loaded ?? Hant.load(), retry: (_, _) => null);
+
 /// 收缩章节内存保活队列：[clearAll] 为 true（如内存压力告警）时关闭全部保活章节；
 /// 为 false（如退出阅读器）时仅保留最新 1 章，其余立即关闭释放。
 void trimReaderChapterCache({bool clearAll = false}) {
+  ReplaceRules.clearColorCache();
   final keep = clearAll ? 0 : 1;
   final toClose = <({Object link, VoidCallback close, Timer timer})>[];
   while (_keptChapters.length > keep) {
@@ -201,15 +252,19 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
   final download = ref.read(_chapterDownloads)[key];
   if (raw == null && download != null) {
     try {
-      raw = await download;
+      raw = await download.join();
     } catch (_) {
       // 静默请求没有验证弹窗，失败时由前台按正常流程检查缓存、请求或验证。
     }
     if (cancel.cancelError case final error?) throw error;
   }
-  raw ??= await ChapterCache.get(key.$1, key.$2);
-  if (cancel.cancelError case final error?) throw error;
-  if (raw != null && isLockedContent(raw)) raw = null; // 以前存下的「因版权问题…」，重新取
+  if (raw == null) {
+    raw = await ChapterCache.get(key.$1, key.$2);
+    if (cancel.cancelError case final error?) throw error;
+    // 旧缓存可能存的是版权提示，重新取。刚接管的预取结果则直接判断，避免重复联网。
+    if (raw != null && _isReaderChapterLocked(raw)) raw = null;
+  }
+  (Object, int)? cacheTicket;
   if (raw == null) {
     final ticket = ChapterCache.ticket(key.$1, key.$2);
     try {
@@ -223,16 +278,7 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
         cancelToken: cancel,
         onCloudflare: () => ref.read(sessionProvider.notifier).markNeedsVerify(),
       );
-      if (Wenku8Parser.isCopyrightLockedText(raw.text) && raw.images.isEmpty) {
-        final text = formatChapter(raw.text);
-        return Chapter.marked(text, const [], key.$1, locked: true);
-      }
-      // 读过的章节顺手存下来，断网也能再看；写失败不影响阅读。取的这会儿刚好清了缓存、或者开启了无痕阅读时不写回去
-      if (!Incognito.on) {
-        try {
-          await ChapterCache.put(key.$1, key.$2, raw, ticket: ticket);
-        } catch (_) {}
-      }
+      cacheTicket = ticket;
     } on ChapterLockedException catch (e) {
       // 受限书里取不到的章（多半是插图）：给一句说明照常往后翻；不存缓存，下次还会再试
       final text = formatChapter(e.message);
@@ -245,9 +291,16 @@ final chapterProvider = FutureProvider.autoDispose.family<Chapter, (String, Stri
       });
       ref.onDispose(writes.cancel);
       raw = await ChapterCache.get(key.$1, key.$2);
-      if (raw == null || isLockedContent(raw)) rethrow;
+      if (raw == null || _isReaderChapterLocked(raw)) rethrow;
       await writes.cancel();
     }
+  }
+  if (_isReaderChapterLocked(raw)) return Chapter.marked(formatChapter(raw.text), const [], key.$1, locked: true);
+  // 只有前台新取的有效正文需要落盘。取页期间清了缓存或开启无痕时不写回去。
+  if (cacheTicket != null && !Incognito.on) {
+    try {
+      await ChapterCache.put(key.$1, key.$2, raw, ticket: cacheTicket);
+    } catch (_) {}
   }
   source.raw = raw;
   // 请求完成后加入有界保活队列（上限 4 章、每章 90 秒）：加载中若用户切章或退出，autoDispose 会立刻触发上面的 CancelToken 取消网络请求

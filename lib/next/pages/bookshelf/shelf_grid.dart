@@ -5,6 +5,8 @@ class _Shelf extends ConsumerStatefulWidget {
     super.key,
     required this.catId,
     required this.activeTab,
+    required this.onOpen,
+    required this.revision,
     required this.searching,
     required this.topInset,
     required this.resumeEnabled,
@@ -15,6 +17,8 @@ class _Shelf extends ConsumerStatefulWidget {
   final String catId;
   final ValueListenable<String> activeTab;
   final bool searching;
+  final void Function(String route, String aid) onOpen;
+  final int revision;
   final ValueListenable<double> topInset;
   final bool resumeEnabled;
 
@@ -43,6 +47,37 @@ class _ShelfReading {
   }
 }
 
+/// Hive 的更新列表和总章数按全库保存，只有本书的值改变才通知书格。
+class _ReadingChanges extends ChangeNotifier {
+  _ReadingChanges(this._source, this._snapshot);
+
+  final Listenable _source;
+  final Record Function() _snapshot;
+  late Record _last;
+
+  void _check() {
+    final next = _snapshot();
+    if (_last == next) return;
+    _last = next;
+    notifyListeners();
+  }
+
+  @override
+  void addListener(VoidCallback listener) {
+    if (!hasListeners) {
+      _last = _snapshot();
+      _source.addListener(_check);
+    }
+    super.addListener(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    super.removeListener(listener);
+    if (!hasListeners) _source.removeListener(_check);
+  }
+}
+
 class _ShelfState extends ConsumerState<_Shelf> {
   final _selected = <String>{};
   static final _selecting = <String>{}; // 哪几个标签页正在多选
@@ -50,7 +85,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
   bool _markingRead = false;
 
   // 缓存 _arrange() 结果，避免多选、徽章切换等无关重建重复全量筛选排序
-  (Map<String, LibBook>, ShelfOptions, String, String, bool, int, int)? _arrangeKey;
+  Record? _arrangeKey;
   List<LibBook> _arrangedBooks = const [];
   int _arrangeEpoch = 0;
   bool _lastHasSelected = false;
@@ -79,6 +114,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
     _pendingWarm.clear();
     _warmed.clear();
     _precached.clear();
+    _adjacentWindow.clear();
     _lastPrecacheSpan = null;
     _adjacentTimer?.cancel();
     _adjacentTimer = null;
@@ -132,9 +168,9 @@ class _ShelfState extends ConsumerState<_Shelf> {
   double _layoutTopPadding = 0;
   double _layoutViewportHeight = 0;
   Size _layoutCoverSize = Size.zero;
-  final _precached = <String>{}; // 已预解码的书（aid:显示方式）
+  final _precached = ImagePrecacheWindow();
   (bool, int, int)? _lastPrecacheSpan;
-  DateTime _lastPrecacheAt = DateTime(0);
+  final _adjacentWindow = ImagePrecacheWindow();
 
   // 卷册模式相邻页预解码：各分类页最后停下的滚动位置，以及当前这次预解码的条件
   static final _scrollOffsets = <String, double>{};
@@ -154,6 +190,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
       old.activeTab.removeListener(_onActiveTabChanged);
       widget.activeTab.addListener(_onActiveTabChanged);
     }
+    if (old.revision != widget.revision) _arrangeEpoch++;
     if (old.catId != widget.catId) _flushFocusAid(old.catId);
     if (old.catId != widget.catId || !listEquals(old.adjacentTabs, widget.adjacentTabs)) _adjacentKey = null;
   }
@@ -183,24 +220,17 @@ class _ShelfState extends ConsumerState<_Shelf> {
   }
 
   List<LibBook> _getArranged(LibraryState lib, ShelfOptions o, String query, bool updateRunning, int seed) {
-    final k = _arrangeKey;
-    if (k != null &&
-        identical(k.$1, lib.books) &&
-        k.$2 == o &&
-        k.$3 == query &&
-        k.$4 == widget.catId &&
-        k.$5 == updateRunning &&
-        k.$6 == seed &&
-        k.$7 == _arrangeEpoch) {
-      return _arrangedBooks;
-    }
+    final byRead = o.unread != 0 || o.sort == ShelfSort.unread || o.sort == ShelfSort.total;
+    final revision = byRead && !updateRunning ? ref.watch(_readingRevisionProvider) : null;
+    final key = (lib.books, o, query, widget.catId, updateRunning, seed, _arrangeEpoch, revision);
+    if (_arrangeKey == key) return _arrangedBooks;
     // 后台非活跃保活 Tab 已有缓存结果时延迟到切回可见再重排，避免切标签或搜索时多页同时全量排序
-    if (k != null && widget.activeTab.value != widget.catId) {
+    if (_arrangeKey != null && widget.activeTab.value != widget.catId) {
       return _arrangedBooks;
     }
     _resetWarm();
     final list = _arrange(shelfBooksIn(lib, widget.catId), o, query, widget.catId);
-    _arrangeKey = (lib.books, o, query, widget.catId, updateRunning, seed, _arrangeEpoch);
+    _arrangeKey = key;
     _arrangedBooks = list;
     return list;
   }
@@ -214,8 +244,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
     double viewportHeight = 0,
   }) {
     if ((_layoutCoverSize.width - coverSize.width).abs() > 4 || (_layoutCoverSize.height - coverSize.height).abs() > 4) {
-      _precached.clear();
-      _lastPrecacheSpan = null;
+      _resetWarm();
     }
     _layoutDisplay = display;
     _layoutCols = cols;
@@ -226,15 +255,17 @@ class _ShelfState extends ConsumerState<_Shelf> {
   }
 
   /// 预解码一本书的封面；卷册模式下连同后面露边的几卷一起（只读本地缓存，按 120px 解码，和 [VolumeStack] 显示时一致）。
-  Future<void> _precacheBook(LibBook b, {bool cachedOnly = false, bool Function()? shouldDecode}) async {
+  Future<void> _precacheBook(LibBook b, ValueListenable<bool> active, {bool cachedOnly = false}) async {
+    bool shouldDecode() => mounted && active.value && widget.activeTab.value == widget.catId;
+    if (!shouldDecode()) return;
     final queue = ref.read(volumeCoverQueueProvider);
     final size = _layoutCoverSize;
     final main = queue.cachedBookCover(b.aid, b.img);
-    await NetImage.precache(context, main, size, thumbnail: true, lowPriority: true, cachedOnly: cachedOnly, shouldDecode: shouldDecode);
-    if (_layoutDisplay != 3) return;
+    await NetImage.precache(context, main, size, thumbnail: true, lowPriority: true, cachedOnly: cachedOnly, active: active, shouldDecode: shouldDecode);
+    if (!shouldDecode() || _layoutDisplay != 3) return;
     for (final url in queue.cachedStackBehindCovers(b.aid, b.img)) {
-      if (!mounted || shouldDecode?.call() == false) return;
-      await NetImage.precache(context, url, size, thumbnail: true, lowPriority: true, maxDecodeWidth: 120, cachedOnly: true, shouldDecode: shouldDecode);
+      if (!mounted || !shouldDecode()) return;
+      await NetImage.precache(context, url, size, thumbnail: true, lowPriority: true, maxDecodeWidth: 120, cachedOnly: true, active: active, shouldDecode: shouldDecode);
     }
   }
 
@@ -250,7 +281,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
     _adjacentTimer = Timer(const Duration(milliseconds: 180), () => _runAdjacentPrecache(gen));
   }
 
-  Future<void> _runAdjacentPrecache(int gen) async {
+  void _runAdjacentPrecache(int gen) {
     _adjacentTimer = null;
     bool stillValid() => mounted && gen == _warmGeneration && widget.activeTab.value == widget.catId && _layoutDisplay == 3;
     if (!stillValid() || _layoutRowExtent <= 0) return;
@@ -258,7 +289,8 @@ class _ShelfState extends ConsumerState<_Shelf> {
     final baseOpts = ref.read(shelfOptionsProvider);
     final query = ref.read(shelfQueryProvider);
     final rows = _layoutViewportHeight > 0 ? (_layoutViewportHeight / _layoutRowExtent).ceil() : 4;
-    final limit = (_layoutCols * rows).clamp(4, 15);
+    final limit = (_layoutCols * rows).clamp(4, 6);
+    final window = <String, Future<void> Function(ValueListenable<bool>)>{};
     for (final catId in widget.adjacentTabs) {
       final o = shelfOptionsFor(baseOpts, catId);
       // 相邻页不是卷册模式，或自定义排序自动换成了列表，就不用管
@@ -269,9 +301,10 @@ class _ShelfState extends ConsumerState<_Shelf> {
       final startRow = ((offset - _layoutTopPadding) / _layoutRowExtent).floor().clamp(0, (books.length - 1) ~/ _layoutCols);
       for (final b in books.skip(startRow * _layoutCols).take(limit)) {
         if (!stillValid()) return;
-        await _precacheBook(b, cachedOnly: true, shouldDecode: stillValid);
+        window[b.aid] = (active) => _precacheBook(b, active, cachedOnly: true);
       }
     }
+    _adjacentWindow.replace(window);
   }
 
   /// 监听书架垂直滑动方向，在前进方向前方约 1 屏对封面主动预解码（带节流与去重）；停下时记下位置供相邻页预解码用。
@@ -281,12 +314,9 @@ class _ShelfState extends ConsumerState<_Shelf> {
       _scrollOffsets['${widget.catId}:$_layoutDisplay'] = n.metrics.pixels;
       return false;
     }
-    if (n is! ScrollUpdateNotification) return false;
+    if (n is! ScrollUpdateNotification || _layoutDisplay >= 4) return false;
     final dy = n.scrollDelta ?? 0;
     if (dy == 0 || _layoutRowExtent <= 0 || _layoutCols <= 0 || _layoutCoverSize.isEmpty || _arrangedBooks.isEmpty) return false;
-    final now = DateTime.now();
-    if (now.difference(_lastPrecacheAt) < const Duration(milliseconds: 80)) return false;
-
     final viewport = n.metrics.viewportDimension;
     if (viewport <= 0) return false;
     final pixels = n.metrics.pixels;
@@ -302,28 +332,15 @@ class _ShelfState extends ConsumerState<_Shelf> {
     final span = (forward, startRow, endRow);
     if (_lastPrecacheSpan == span) return false;
     _lastPrecacheSpan = span;
-    _lastPrecacheAt = now;
 
     final startIdx = (startRow * _layoutCols).clamp(0, _arrangedBooks.length - 1);
     final endIdx = math.min(_arrangedBooks.length - 1, (endRow + 1) * _layoutCols - 1);
-    if (_precached.length > 300) _precached.clear();
-
-    var queued = 0;
-    void queue(LibBook b) {
-      if (!_precached.add('${b.aid}:$_layoutDisplay')) return;
-      queued++;
-      _precacheBook(b).ignore();
+    final window = <String, Future<void> Function(ValueListenable<bool>)>{};
+    for (var i = 0; i <= endIdx - startIdx && i < 12; i++) {
+      final book = _arrangedBooks[forward ? startIdx + i : endIdx - i];
+      window[book.aid] = (active) => _precacheBook(book, active);
     }
-
-    if (forward) {
-      for (var i = startIdx; i <= endIdx && queued < 12; i++) {
-        queue(_arrangedBooks[i]);
-      }
-    } else {
-      for (var i = endIdx; i >= startIdx && queued < 12; i--) {
-        queue(_arrangedBooks[i]);
-      }
-    }
+    _precached.replace(window);
     return false;
   }
 
@@ -335,7 +352,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
   @override
   void dispose() {
     widget.activeTab.removeListener(_onActiveTabChanged);
-    _adjacentTimer?.cancel();
+    _resetWarm();
     _flushFocusAid();
     _focus.dispose();
     _selecting.remove(widget.catId);
@@ -473,19 +490,42 @@ class _ShelfState extends ConsumerState<_Shelf> {
   /// 选中的书整本下载离线缓存：一本下完再下一本（同时下会被网站限流），在后台跑，进度在离线缓存页看
   void _download() {
     final aids = [..._selected];
-    final container = ProviderScope.containerOf(context); // 书架页关了也接着下
-    () async {
-      for (final aid in aids) {
-        try {
-          final n = await container.read(apiProvider).novel(aid);
-          final all = [for (final v in n.catalogue) ...v.chapters];
-          if (all.isEmpty) continue;
-          await container.read(downloadProvider.notifier).start(aid, n.detail.title, all, img: n.detail.imgUrl);
-        } catch (_) {} // 这本取不到目录就跳过，下一本照常
-      }
-    }();
+    final container = ProviderScope.containerOf(context, listen: false); // 书架页关了也接着下
+    final downloads = container.read(downloadProvider.notifier);
+    bool blocked() =>
+        downloads.challengeBlocked ||
+        switch (container.read(sessionProvider)) {
+          SessionLoggedIn(needsVerify: true) || SessionLoggedOut(needsVerify: true) => true,
+          _ => false,
+        };
+    void pause([Object? error]) {
+      if (!mounted) return;
+      final message = downloads.accessBlocked || accessDenied(error)
+          ? '网站拒绝了当前请求（HTTP 403），批量下载已暂停。请稍后重试或切换线路。'
+          : '网站拦截了请求，批量下载已暂停。请验证后重新下载剩余书籍。';
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(SnackBar(content: Text(message)));
+    }
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('开始下载 ${aids.length} 本，进度在「离线缓存」里看')));
     setState(_selected.clear);
+    unawaited(runInBackground(() async {
+      for (final aid in aids) {
+        try {
+          if (blocked()) return pause();
+          final n = await container.read(apiProvider).novel(aid);
+          if (blocked()) return pause();
+          final all = [for (final v in n.catalogue) ...v.chapters];
+          if (all.isEmpty) continue;
+          await downloads.start(aid, n.detail.title, all, img: n.detail.imgUrl);
+          // 章节下载失败时控制器可能只写入状态，不向调用方抛出异常。
+          if (blocked()) return pause();
+        } catch (error) {
+          if (isCloudflare(error) || accessDenied(error)) return pause(error);
+          // 普通单书错误仍跳过，下一本照常。
+        }
+      }
+    }));
   }
 
   /// 选中的书全部章节标为已读（要取一次目录）
@@ -595,7 +635,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
       }
       if (o.sort == ShelfSort.custom && query.isEmpty && !o.filtering) {
         _syncLayoutMetrics(display: 2, cols: 1, rowExtent: 72, topPadding: inset, coverSize: const Size(40, 54));
-        return _reorderable(books, autoSwitched: o.display != 2, topPadding: inset);
+        return _reorderable(books, reverse: o.reverse, autoSwitched: o.display != 2, topPadding: inset);
       }
       if (o.display == 2) {
         _syncLayoutMetrics(display: 2, cols: 1, rowExtent: 72, topPadding: inset, coverSize: const Size(40, 54));
@@ -628,12 +668,12 @@ class _ShelfState extends ConsumerState<_Shelf> {
                           heroEnabled: tab == widget.catId,
                           coverOf: _cover,
                           badgeOf: _badge,
-                          infoChangesOf: _readingChanges,
+                          infoChangesOf: (b) => _readingChanges(b, spine: true),
                           subtitleOf: (b) => _reading(b, _ReadingLayout.spine).line,
-                          actionOf: (b) => _reading(b).action,
+                          actionOf: (b) => _reading(b, _ReadingLayout.spine).action,
                           unreadOf: (b) => _unread(b.aid),
                           volumeCountOf: (b) => Volumes.of(b.aid).length,
-                          onOpen: (b) => _openAndRefresh(Routes.volumes(b.aid), b.aid),
+                          onOpen: (b) => widget.onOpen(Routes.volumes(b.aid), b.aid),
                           onRead: _readFromShelf,
                           onToggleSelect: (b) => _toggle(b.aid),
                           menuButtonOf: (b) => _bookMenuButton(b, subtle: true),
@@ -651,7 +691,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
                           infoChangesOf: _readingChanges,
                           subtitleOf: (b) => _reading(b).line,
                           actionOf: (b) => _reading(b).action,
-                          onOpen: (b) => _openAndRefresh(Routes.volumes(b.aid), b.aid),
+                          onOpen: (b) => widget.onOpen(Routes.volumes(b.aid), b.aid),
                           onRead: _readFromShelf,
                           onToggleSelect: (b) => _toggle(b.aid),
                           menuButtonOf: _bookMenuButton,
@@ -740,6 +780,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
       },
       child: Focus(
         focusNode: _focus,
+        skipTraversal: true,
         includeSemantics: false,
         child: PopScope(
           canPop: _selected.isEmpty,
@@ -881,56 +922,33 @@ class _ShelfState extends ConsumerState<_Shelf> {
     _selected.isEmpty ? HapticFeedback.mediumImpact() : HapticFeedback.selectionClick();
     if (_selected.isEmpty && _spineHeight > 0) _holdingSpineHeight = true;
     setState(() => _selected.contains(aid) ? _selected.remove(aid) : _selected.add(aid));
-    if (_selected.isNotEmpty) _focus.requestFocus(); // 保证桌面端按 Esc 可直接退出多选
-  }
-
-  (String?, int, Set<String>, int, int, int, int, int) _bookSnapshot(String aid) => (
-    ReadingProgress.of(aid)?.cid,
-    ReadingProgress.lastRead(aid),
-    ReadState.readView(aid),
-    ChapterCache.count(aid),
-    Bookmarks.bookmarkedCids(aid).length,
-    UpdateStore.known(aid),
-    UpdateStore.updatedAt(aid),
-    Volumes.changes.value,
-  );
-
-  void _openAndRefresh(String route, String aid) {
-    final before = _bookSnapshot(aid);
-    context.push(route).then((_) {
-      if (!mounted) return;
-      final after = _bookSnapshot(aid);
-      final unchanged = after.$1 == before.$1 &&
-          after.$2 == before.$2 &&
-          identical(after.$3, before.$3) &&
-          after.$4 == before.$4 &&
-          after.$5 == before.$5 &&
-          after.$6 == before.$6 &&
-          after.$7 == before.$7 &&
-          after.$8 == before.$8;
-      if (unchanged) return;
-      final o = shelfOptionsFor(ref.read(shelfOptionsProvider), widget.catId);
-      final affectsOrder = o.unread != 0 ||
-          o.started != 0 ||
-          o.cached != 0 ||
-          o.bookmarked != 0 ||
-          o.sort == ShelfSort.lastRead ||
-          o.sort == ShelfSort.updated ||
-          o.sort == ShelfSort.unread ||
-          o.sort == ShelfSort.total;
-      setState(() {
-        if (affectsOrder) _arrangeEpoch++;
-      });
-    });
+    if (_selected.isNotEmpty && !_focus.hasFocus) _focus.requestFocus(); // 保证桌面端按 Esc 可直接退出多选
   }
 
   bool get _tapSelects => _selected.isNotEmpty || HardwareKeyboard.instance.isMetaPressed;
 
-  void _tap(LibBook b) => !_tapSelects ? _openAndRefresh(Routes.novel(b.aid), b.aid) : _toggle(b.aid);
+  void _tap(LibBook b) => !_tapSelects ? widget.onOpen(Routes.novel(b.aid), b.aid) : _toggle(b.aid);
 
-  Listenable _readingChanges(LibBook b) => Hive.box('session').listenable(
-    keys: ['history2', 'progress:${b.aid}', 'read:${b.aid}', 'vols:${b.aid}', 'vdone:${b.aid}', 'updates:known', 'updates'],
-  );
+  Record _readingInputs(LibBook b, _ReadingLayout layout) {
+    final aid = b.aid;
+    final box = Hive.box('session');
+    final saved = ReadingProgress.of(aid)?.cid;
+    return (
+      b.done, saved, box.get('read:$aid'), box.get('vols:$aid'),
+      doneVolumes: layout == _ReadingLayout.list ? null : box.get('vdone:$aid'),
+      chapter: layout == _ReadingLayout.spine && saved != null ? ReadingHistory.chapterFor(aid, saved) : null,
+      known: UpdateStore.known(aid), updates: _updateCids(aid),
+    );
+  }
+
+  Listenable _readingChanges(LibBook b, {bool spine = false, bool list = false}) {
+    final aid = b.aid;
+    final layout = list ? _ReadingLayout.list : spine ? _ReadingLayout.spine : _ReadingLayout.threeD;
+    final source = Hive.box('session').listenable(keys: [
+      'progress:$aid', 'read:$aid', 'vols:$aid', if (!list) 'vdone:$aid', if (spine) 'history2', 'updates:known', 'updates',
+    ]);
+    return _ReadingChanges(source, () => _readingInputs(b, layout));
+  }
 
   // 更新列表至多 300 条。Hive 替换列表时重建一次索引，不在每个可见书格里重复解析。
   Object? _lastFeed;
@@ -940,15 +958,32 @@ class _ShelfState extends ConsumerState<_Shelf> {
     final raw = Hive.box('session').get('updates');
     if (!identical(raw, _lastFeed)) {
       _lastFeed = raw;
-      _updatesByBook.clear();
+      final next = <String, Set<String>>{};
       for (final entry in UpdateStore.feed()) {
-        (_updatesByBook[entry.aid] ??= {}).add(entry.cid);
+        (next[entry.aid] ??= {}).add(entry.cid);
       }
+      _updatesByBook.removeWhere((id, _) => !next.containsKey(id));
+      next.forEach((id, cids) {
+        if (!setEquals(_updatesByBook[id], cids)) _updatesByBook[id] = cids;
+      });
     }
     return _updatesByBook[aid] ?? const {};
   }
 
+  final _summaries = <(String, _ReadingLayout), (Record, _ShelfReading)>{};
+
   _ShelfReading _reading(LibBook b, [_ReadingLayout layout = _ReadingLayout.threeD]) {
+    final key = (b.aid, layout);
+    final inputs = _readingInputs(b, layout);
+    final cached = _summaries[key];
+    if (cached != null && cached.$1 == inputs) return cached.$2;
+    final result = _summarize(b, layout);
+    _summaries[key] = (inputs, result);
+    if (_summaries.length > 64) _summaries.remove(_summaries.keys.first);
+    return result;
+  }
+
+  _ShelfReading _summarize(LibBook b, _ReadingLayout layout) {
     final aid = b.aid;
     final vols = Volumes.of(aid);
     final read = ReadState.readView(aid);
@@ -956,7 +991,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
     final updates = _updateCids(aid);
     String? first, firstUnread;
     var hasPosition = vols.isEmpty && saved != null && saved.isNotEmpty;
-    var finishedVolumes = 0, readChapters = 0, newChapters = 0, total = 0;
+    var finishedVolumes = 0, readChapters = 0, newChapters = 0, total = 0, skippedIllus = 0;
     for (final v in vols) {
       total += v.cids.length;
       var hasText = false, finished = true;
@@ -973,7 +1008,10 @@ class _ShelfState extends ConsumerState<_Shelf> {
           if (updates.contains(cid)) newChapters++;
         }
       }
-      if (hasText && finished) finishedVolumes++;
+      if (hasText && finished) {
+        finishedVolumes++;
+        if (v.illus != null && !read.contains(v.illus)) skippedIllus++;
+      }
     }
 
     // 目录缺失或落后于已知章数时不猜测全书已读。整本读完优先于残留的末章位置。
@@ -988,7 +1026,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
       final cid = position != null && !read.contains(position) ? position : firstUnread;
       return _ShelfReading('更新了 $newChapters 章', cid);
     }
-    final unread = _unread(aid);
+    final unread = _remaining(UpdateStore.known(aid), read.length, skippedIllus);
     String? partial;
     if (position == null && count > 0) {
       partial = finishedVolumes > 0 ? '已读 $finishedVolumes / ${vols.length} 卷' : '已读 $count 章';
@@ -1001,7 +1039,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
       }
     }
     final list = layout == _ReadingLayout.list;
-    final at = position == null ? -1 : readingVolume(aid);
+    final at = list || position == null ? -1 : readingVolume(aid);
     final line = [
       if (b.done || !list) b.done ? '已完结' : '连载中',
       if (partial != null)
@@ -1016,7 +1054,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
 
   void _readFromShelf(LibBook b, String cid) {
     final offset = _reading(b).finished ? 0 : null;
-    _openAndRefresh(Routes.reader(b.aid, cid, offset: offset), b.aid);
+    widget.onOpen(Routes.reader(b.aid, cid, offset: offset), b.aid);
   }
 
   Widget? _resume(LibBook b, {_ShelfReading? reading}) {
@@ -1168,7 +1206,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
       child: MouseRegion(
         cursor: SystemMouseCursors.click,
         child: GestureDetector(
-          onTap: () => !_tapSelects ? _openAndRefresh(Routes.volumes(b.aid), b.aid) : _toggle(b.aid),
+          onTap: () => !_tapSelects ? widget.onOpen(Routes.volumes(b.aid), b.aid) : _toggle(b.aid),
           onLongPress: () => _toggle(b.aid),
           onSecondaryTapUp: (event) => _bookContextMenu(b, event.globalPosition),
           child: _ShelfStackTile(book: b, catId: widget.catId, activeTab: widget.activeTab, badge: badge, coverSize: coverSize),
@@ -1178,7 +1216,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
   }
 
   Widget _listTile(LibBook b) => ListenableBuilder(
-    listenable: _readingChanges(b),
+    listenable: _readingChanges(b, list: true),
     builder: (_, _) => _listEntry(b, _reading(b, _ReadingLayout.list)),
   );
 
@@ -1208,7 +1246,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
   }
 
   /// 自定义排序：列表形式，拖动右侧把手调整，每个分类单独记顺序。
-  Widget _reorderable(List<LibBook> books, {required bool autoSwitched, required double topPadding}) => ReorderableListView.builder(
+  Widget _reorderable(List<LibBook> books, {required bool reverse, required bool autoSwitched, required double topPadding}) => ReorderableListView.builder(
     scrollCacheExtent: const ScrollCacheExtent.pixels(0),
     key: PageStorageKey('shelf:${widget.catId}:custom'),
     padding: EdgeInsets.fromLTRB(0, topPadding, 0, 24),
@@ -1218,7 +1256,7 @@ class _ShelfState extends ConsumerState<_Shelf> {
     onReorderItem: (from, to) {
       final list = [...books];
       list.insert(to, list.removeAt(from));
-      Hive.box('session').put('shelfOrder:lib:${widget.catId}', [for (final b in list) b.aid]);
+      Hive.box('session').put('shelfOrder:lib:${widget.catId}', [for (final b in reverse ? list.reversed : list) b.aid]);
       setState(() => _arrangeEpoch++);
     },
     itemBuilder: (context, i) {
@@ -1253,6 +1291,7 @@ class _ShelfBookCover extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     ref.watch(volumeChangeForProvider(book.aid));
+    ref.watch(shelfBookDataProvider(book.aid).select((s) => s.catalogue));
     return CoverImage(coverOf(book), aid: book.aid, thumbnail: true, decodeSize: decodeSize);
   }
 }
@@ -1270,6 +1309,7 @@ class _ShelfStackTile extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     ref.watch(volumeChangeForProvider(book.aid));
+    ref.watch(shelfBookDataProvider(book.aid).select((s) => s.catalogue));
     final vols = Volumes.of(book.aid);
     final at = readingVolume(book.aid);
     final doneMap = Volumes.done(book.aid);

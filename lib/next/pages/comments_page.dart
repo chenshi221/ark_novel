@@ -113,12 +113,14 @@ class _ThreadListState<T> extends ConsumerState<_ThreadList<T>> {
       await context.push(Routes.login);
       return;
     }
-    final text = _input.text.trim();
+    final submitted = _input.text;
+    final text = submitted.trim();
     if (text.isEmpty || _sending) return;
     setState(() => _sending = true);
     try {
       await widget.send(text);
-      _input.clear(); // 发送成功才清空，失败时保留输入
+      if (!mounted) return;
+      if (_input.text == submitted) _input.clear();
       await _load(reset: true);
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(friendlyError(e))));

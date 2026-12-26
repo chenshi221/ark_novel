@@ -35,7 +35,15 @@ void main() {
     if (tmp.existsSync()) tmp.deleteSync(recursive: true);
   });
 
-  setUp(() => box.clear());
+  setUp(() async {
+    await box.clear();
+    if (!Platform.isMacOS) {
+      String? stored;
+      Sync.testCredentialStore = (read: () async => stored, write: (value) async => stored = value);
+    }
+  });
+
+  tearDown(() => Sync.testCredentialStore = null);
 
   statsDeleteTests(() => box);
 
@@ -518,12 +526,14 @@ void main() {
   });
 
   test('头像单独传文件：快照不带图片，没变不重传，对方新的才下载', () async {
-    final files = <String, String>{};
+    final files = <String, List<int>>{};
+    final theirs = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACklEQVR4nGMAAQAABQABDQottAAAAABJRU5ErkJggg==');
+    final localBytes = base64Decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg==');
     final puts = <String>[];
     final server = await HttpServer.bind('127.0.0.1', 0);
     server.listen((req) async {
       final name = Uri.decodeFull(req.uri.path).split('/').last;
-      final body = await utf8.decoder.bind(req).join();
+      final body = await req.fold(<int>[], (data, chunk) => data..addAll(chunk));
       final res = req.response;
       if (req.method == 'PROPFIND') {
         res.statusCode = 207;
@@ -532,32 +542,33 @@ void main() {
         files[name] = body;
         puts.add(name);
         res.statusCode = 201;
+      } else if (name == 'o.avatar') {
+        res.add(theirs);
       } else if (files.containsKey(name)) {
-        res.write(files[name]);
+        res.add(files[name]!);
       } else {
         res.statusCode = 404;
       }
       await res.close();
     });
     final tmp = Directory.systemTemp.createTempSync('ark_avatar_test');
-    await box.put('avatar', (File('${tmp.path}/a.png')..writeAsStringSync('mine')).path);
+    await box.put('avatar', (File('${tmp.path}/a.png')..writeAsBytesSync(localBytes)).path);
     await box.put('avatar:ts', 5);
     await Sync.save(url: 'http://127.0.0.1:${server.port}/dav/', user: 'me', pass: 'x', folder: 'A');
 
     await Sync.run();
-    final mine = '${Sync.deviceId}.avatar';
-    expect(files[mine], 'mine');
-    final snap = jsonDecode(files['${Sync.deviceId}.json']!) as Map;
-    expect((snap['avatar'] as Map)['file'], mine);
+    final snap = jsonDecode(utf8.decode(files['${Sync.deviceId}.json']!)) as Map;
+    final mine = (snap['avatar'] as Map)['file'] as String;
+    expect(mine, '${Sync.deviceId}.5.avatar');
+    expect(files[mine], localBytes);
     expect((snap['avatar'] as Map).containsKey('data'), isFalse);
 
     puts.clear();
-    files['o.avatar'] = 'theirs';
-    files['o.json'] = jsonEncode(remote(extra: {'avatar': {'ts': 9, 'ext': '/../../evil.png', 'file': 'o.avatar'}}));
+    files['o.json'] = utf8.encode(jsonEncode(remote(extra: {'avatar': {'ts': 9, 'ext': '/../../evil.png', 'file': 'o.avatar'}})));
     await Sync.run();
     expect(puts, isNot(contains(mine)));
     expect(box.get('avatar:ts'), 9);
-    expect(File(box.get('avatar') as String).readAsStringSync(), 'theirs');
+    expect(File(box.get('avatar') as String).readAsBytesSync(), theirs);
     expect(box.get('avatar') as String, endsWith('.png'));
     expect(box.get('avatar') as String, isNot(contains('evil')));
     await server.close(force: true);

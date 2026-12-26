@@ -3,9 +3,9 @@ package io.github.chenshi221.ark_novel
 import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.appwidget.AppWidgetProvider
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -21,11 +21,15 @@ import android.os.Build
 import android.view.View
 import android.widget.RemoteViews
 import org.json.JSONArray
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 // 桌面小组件「继续阅读」：最近读的 4 本封面，颜色跟着 App 的配色。数据由 App 写进 SharedPreferences（见 lib/next/reading_widget.dart）
 class ReadingWidget : AppWidgetProvider() {
     companion object {
         const val PREFS_NAME = "HomeWidgetPreferences"
+        private val renderer = Executors.newSingleThreadExecutor()
+        private val latest = AtomicLong()
     }
 
     private val covers = intArrayOf(R.id.widget_cover0, R.id.widget_cover1, R.id.widget_cover2, R.id.widget_cover3)
@@ -37,31 +41,39 @@ class ReadingWidget : AppWidgetProvider() {
         } catch (e: Exception) {
             null
         }
-        Thread {
+        val app = context.applicationContext
+        val request = latest.incrementAndGet()
+        renderer.execute {
             try {
-                val widgetData = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                render(context, appWidgetManager, appWidgetIds, widgetData)
+                if (request != latest.get()) return@execute
+                // 被合并的系统广播可能只针对一个新组件，最后一次统一刷新所有仍在桌面上的实例。
+                val ids = appWidgetManager.getAppWidgetIds(ComponentName(app, ReadingWidget::class.java))
+                if (ids.isEmpty()) return@execute
+                val snapshot = app.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).all
+                render(app, appWidgetManager, ids, snapshot, request)
             } catch (e: Exception) {
                 // 数据格式不对（例如旧版本留下的）：这次不更新，不能让 App 进程崩溃
             } finally {
                 pending?.finish()
             }
-        }.start()
+        }
     }
 
-    private fun render(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray, widgetData: SharedPreferences) {
+    private fun render(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray, widgetData: Map<String, *>, request: Long) {
         val parsed = try {
-            JSONArray(widgetData.getString("books", "[]"))
+            JSONArray(widgetData["books"] as? String ?: "[]")
         } catch (e: Exception) {
             JSONArray()
         }
         // 格式不对的条目跳过
         val books = (0 until parsed.length()).mapNotNull { parsed.optJSONObject(it) }.take(covers.size)
         val bitmaps = books.map { b ->
+            if (request != latest.get()) return
             b.optString("cover").takeIf { it.isNotEmpty() }?.let { roundedCover(it, b.optJSONArray("crop")) }
         }
-        val icon = widgetData.getString("icon", null)?.let { BitmapFactory.decodeFile(it) }
+        val icon = (widgetData["icon"] as? String)?.let { BitmapFactory.decodeFile(it) }
         for (id in appWidgetIds) {
+            if (request != latest.get()) return
             val views = RemoteViews(context.packageName, R.layout.reading_widget)
             applyColors(context, views, widgetData)
             if (icon != null) {
@@ -91,14 +103,14 @@ class ReadingWidget : AppWidgetProvider() {
     }
 
     // App 跟随系统时把浅色、深色两套都给出来：安卓 12 起小组件自己随深浅色切换，不用等 App 刷新
-    private fun applyColors(context: Context, views: RemoteViews, data: SharedPreferences) {
-        val bgLight = parse(data.getString("bgLight", null)) ?: return
-        val bgDark = parse(data.getString("bgDark", null)) ?: bgLight
-        val accentLight = parse(data.getString("accentLight", null)) ?: bgLight
-        val accentDark = parse(data.getString("accentDark", null)) ?: accentLight
-        val subLight = parse(data.getString("subLight", null)) ?: accentLight
-        val subDark = parse(data.getString("subDark", null)) ?: accentDark
-        val mode = data.getString("mode", "system")
+    private fun applyColors(context: Context, views: RemoteViews, data: Map<String, *>) {
+        val bgLight = parse(data["bgLight"] as? String) ?: return
+        val bgDark = parse(data["bgDark"] as? String) ?: bgLight
+        val accentLight = parse(data["accentLight"] as? String) ?: bgLight
+        val accentDark = parse(data["accentDark"] as? String) ?: accentLight
+        val subLight = parse(data["subLight"] as? String) ?: accentLight
+        val subDark = parse(data["subDark"] as? String) ?: accentDark
+        val mode = data["mode"] as? String ?: "system"
         val night = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
         fun set(viewId: Int, method: String, light: Int, dark: Int) = when {
             mode == "light" -> views.setInt(viewId, method, light)

@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../cover_color.dart';
 import '../highlights.dart';
 import '../read_state.dart';
+import '../rules.dart';
 import '../stats.dart';
 import '../text.dart';
 import '../widgets.dart';
@@ -75,7 +76,7 @@ class BookStats {
       readChapters: ReadState.readCount(aid),
       totalChapters: totalChapters,
       readChars: ReadState.readChars(aid),
-      notes: HighlightStore.all(aid).length,
+      notes: HighlightStore.all(aid).length + RuleNotes.forBook(aid).length,
     );
   }
 }
@@ -148,7 +149,7 @@ class ReaderStatsDialog extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final size = MediaQuery.sizeOf(context);
-    final narrow = size.width < 720;
+    final narrow = size.width < 720 || size.height < 600 || MediaQuery.textScalerOf(context).scale(14) > 18;
     return Dialog(
       backgroundColor: Colors.transparent,
       elevation: 0,

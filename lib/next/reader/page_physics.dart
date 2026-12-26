@@ -1,3 +1,5 @@
+import 'dart:math' as math;
+
 import 'package:flutter/widgets.dart';
 
 import '../motion.dart';
@@ -44,17 +46,19 @@ class SwipePagePhysics extends ScrollPhysics {
 
   /// 松手后要停到的那一页
   static int targetPage({required double current, required double? from, required double velocity, required double viewport}) {
-    final start = (from ?? current).roundToDouble();
-    final moved = (current - start) * viewport;
+    if (from == null || viewport <= 0 || !viewport.isFinite) return current.round();
+    final moved = (current - from) * viewport;
+    // 动画中途重新起拖，取该方向相邻的整页，避免先四舍五入再加一而跳过一页。
+    int adjacent(double direction) => direction > 0 ? math.max(from.floor() + 1, current.round()) : math.min(from.ceil() - 1, current.round());
     // 一次拖了超过一整页（极少见）：停在离得最近的一页
     if (moved.abs() >= viewport) return current.round();
     if (velocity.abs() >= flingVelocity) {
       // 甩的方向和拖的方向相反：手指往回带了一下，回到原页
-      if (moved != 0 && moved.sign != velocity.sign) return start.toInt();
-      return (start + velocity.sign).toInt();
+      if (moved != 0 && moved.sign != velocity.sign) return from.round();
+      return adjacent(velocity);
     }
-    if (moved.abs() >= commitDistance(viewport)) return (start + moved.sign).toInt();
-    return start.toInt();
+    if (moved.abs() >= commitDistance(viewport)) return adjacent(moved);
+    return from.round();
   }
 
   @override

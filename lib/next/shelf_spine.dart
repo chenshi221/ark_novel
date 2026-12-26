@@ -1,11 +1,10 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/gestures.dart' show kPrimaryButton, LongPressGestureRecognizer, TapGestureRecognizer, PointerDeviceKind, PointerHoverEvent, PointerScrollEvent, PointerScrollInertiaCancelEvent, PointerSignalEvent;
+import 'package:flutter/gestures.dart' show kPrimaryButton, LongPressGestureRecognizer, TapGestureRecognizer, PointerDeviceKind, PointerHoverEvent, PointerSignalEvent;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/scheduler.dart' show Ticker;
 import 'package:flutter/services.dart' show HardwareKeyboard, HapticFeedback, KeyDownEvent, KeyEvent, KeyRepeatEvent, KeyUpEvent, LogicalKeyboardKey;
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'env.dart';
 import 'library.dart';
@@ -15,7 +14,6 @@ import 'pages/volumes_page.dart' show volumeHeroShuttle;
 import 'shelf_3d.dart';
 import 'spine/jacket.dart';
 import 'text.dart';
-import 'volumes.dart' show volumeChangeForProvider;
 import 'widgets.dart';
 
 /// 书脊书架的几何布局与 3D 翻出模型。
@@ -283,14 +281,10 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
   double _fraction = 0;
   final _focus = FocusNode(debugLabel: 'shelf-spine');
   final _stageKey = GlobalKey();
-  DateTime _lastScrollEvent = DateTime(0);
-  DateTime _lastWheelStep = DateTime(0);
-  double _wheelAccum = 0;
-  double _lastAbsDelta = 0;
-  bool _wheelLocked = false;
+  final _wheel = ShelfWheel();
+  final _faces = ShelfCoverFaces();
   double _lastCoverWidth = 0;
-  var _precached = <String>{};
-  final _preloadWindow = <String>{};
+  final _preloadWindow = ImagePrecacheWindow();
   int _lastPrecachedCur = -1;
 
   // 桌面端微交互：中央封面 3D 视差倾转 + 侧面书脊悬停上抽（空闲自动停帧）
@@ -418,8 +412,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
   void _precacheAround(int center) {
     if (!mounted || !widget.preloadEnabled || widget.books.isEmpty || _lastCoverWidth <= 0) return;
     if (center != _cur.clamp(0, widget.books.length - 1)) return;
-    _preloadWindow.clear();
-    final precached = _precached;
+    final urls = <String>{};
     _lastPrecachedCur = center;
     final size = Size(_lastCoverWidth, _lastCoverWidth / kCoverAspect);
     // 提前预解码前后 2 本封面，兼顾旋转翻出流畅度与显存占用
@@ -427,24 +420,16 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
       for (final idx in d == 0 ? [center] : [center + d, center - d]) {
         if (idx < 0 || idx >= widget.books.length) continue;
         final url = widget.coverOf(widget.books[idx]);
-        if (url.isEmpty || !_preloadWindow.add(url) || precached.contains(url)) continue;
-        if (precached.length >= 128) precached.remove(precached.first);
-        precached.add(url);
-        NetImage.precache(context, url, size, shouldDecode: () {
-          if (!identical(precached, _precached)) return false;
-          if (widget.preloadEnabled && _preloadWindow.contains(url)) return true;
-          precached.remove(url); // 返回这本书时仍可重新预热
-          return false;
-        }).ignore();
+        if (url.isNotEmpty) urls.add(url);
       }
     }
+    _preloadWindow.replace({for (final url in urls) url: (active) => NetImage.precache(context, url, size, active: active)});
   }
 
   @override
   void initState() {
     super.initState();
     _lifecycle = AppLifecycleListener(onInactive: _releaseArrow);
-    FocusManager.instance.addEarlyKeyEventHandler(_onKey);
     _cur = math.max(0, widget.books.indexWhere((b) => b.aid == widget.initialAid));
   }
 
@@ -465,6 +450,12 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
   @override
   void didUpdateWidget(ShelfSpineView old) {
     super.didUpdateWidget(old);
+    if (old.coverOf != widget.coverOf || old.preloadEnabled != widget.preloadEnabled) _faces.clear();
+    if (!old.keyboardActive && widget.keyboardActive) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.keyboardActive && widget.books.isNotEmpty) _focus.requestFocus();
+      });
+    }
     if (!widget.preloadEnabled || widget.books.isEmpty) {
       _preloadWindow.clear();
       _lastPrecachedCur = -1;
@@ -496,7 +487,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
   @override
   void dispose() {
     _stopHold();
-    FocusManager.instance.removeEarlyKeyEventHandler(_onKey);
+    _preloadWindow.clear();
     _trip++;
     _lifecycle.dispose();
     _reveal.dispose();
@@ -642,43 +633,8 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
   }
 
   void _onWheel(PointerSignalEvent e) {
-    if (e is PointerScrollInertiaCancelEvent) {
-      _wheelAccum = 0;
-      _wheelLocked = false;
-      _lastAbsDelta = 0;
-      return;
-    }
-    if (e is! PointerScrollEvent) return;
-    final delta = e.scrollDelta.dx.abs() > e.scrollDelta.dy.abs() ? e.scrollDelta.dx : e.scrollDelta.dy;
-    if (delta == 0) return;
-    final now = DateTime.now();
-    if (now.difference(_lastScrollEvent) > const Duration(milliseconds: 140)) {
-      _wheelAccum = 0;
-      _wheelLocked = false;
-      _lastAbsDelta = 0;
-    }
-    _lastScrollEvent = now;
-    if (_wheelAccum != 0 && delta.sign != _wheelAccum.sign) {
-      _wheelAccum = 0;
-      _wheelLocked = false;
-    }
-    final absDelta = delta.abs();
-    if (_wheelLocked) {
-      final reaccelerated = absDelta > _lastAbsDelta * 1.8 && absDelta >= 12;
-      _lastAbsDelta = absDelta;
-      if (!reaccelerated || now.difference(_lastWheelStep) < const Duration(milliseconds: 240)) return;
-      _wheelLocked = false;
-      _wheelAccum = 0;
-    }
-    _lastAbsDelta = absDelta;
-    _wheelAccum += delta;
-    if (_wheelAccum.abs() < 18) return;
-    if (now.difference(_lastWheelStep) < const Duration(milliseconds: 220)) return;
-    _lastWheelStep = now;
-    _wheelLocked = true;
-    final step = _wheelAccum > 0 ? 1 : -1;
-    _wheelAccum = 0;
-    _go(_cur + step);
+    final step = _wheel.step(e);
+    if (step != 0) _go((_destination ?? _cur) + step);
   }
 
   bool get _canNavigate {
@@ -687,7 +643,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     for (var route = ModalRoute.of(context); route != null; route = ModalRoute.of(route.navigator!.context)) {
       if (!route.isCurrent || route.navigator == null) return false;
     }
-    return FocusManager.instance.primaryFocus?.context?.findAncestorStateOfType<EditableTextState>() == null;
+    return _focus.hasPrimaryFocus;
   }
 
   void _stopHold() {
@@ -710,7 +666,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     _holdTimer = Timer(const Duration(milliseconds: 155), _reducedMotionStep);
   }
 
-  KeyEventResult _onKey(KeyEvent e) {
+  KeyEventResult _onKey(FocusNode node, KeyEvent e) {
     final key = e.logicalKey;
     if (e is KeyUpEvent) {
       if (key == _heldArrow) _releaseArrow();
@@ -718,22 +674,14 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     }
     final open = key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter;
     final arrow = key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.arrowLeft;
-    final traversal = key == LogicalKeyboardKey.tab || key == LogicalKeyboardKey.arrowUp || key == LogicalKeyboardKey.arrowDown;
-    if (!open && !arrow && !traversal) return KeyEventResult.ignored;
+    if (!open && !arrow) return KeyEventResult.ignored;
     final keyboard = HardwareKeyboard.instance;
-    if (keyboard.isMetaPressed || keyboard.isControlPressed || keyboard.isAltPressed || (keyboard.isShiftPressed && key != LogicalKeyboardKey.tab)) {
-      return KeyEventResult.ignored;
-    }
+    if (keyboard.isMetaPressed || keyboard.isControlPressed || keyboard.isAltPressed || keyboard.isShiftPressed) return KeyEventResult.ignored;
     final pc = _pc;
     if (!_canNavigate || pc == null || !pc.hasClients) return KeyEventResult.ignored;
     if (e is KeyRepeatEvent) return KeyEventResult.handled;
     if (e is! KeyDownEvent) return KeyEventResult.ignored;
-    if (traversal) {
-      _releaseArrow();
-    } else {
-      _stopHold();
-    }
-    _focus.requestFocus();
+    _stopHold();
     if (arrow) {
       _heldArrow = key;
       final step = key == LogicalKeyboardKey.arrowRight ? 1 : -1;
@@ -796,37 +744,42 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
         final widthChanged = (_lastCoverWidth - m.d).abs() > 8;
         if (widthChanged) {
           _lastCoverWidth = m.d;
-          _precached = <String>{};
+          _preloadWindow.clear();
         }
         if (widget.preloadEnabled && (widthChanged || _lastPrecachedCur != cur)) {
           WidgetsBinding.instance.addPostFrameCallback((_) {
             if (mounted) _precacheAround(cur);
           });
         }
-        return Focus(
-          focusNode: _focus,
-          onFocusChange: (focused) { if (!focused) _releaseArrow(); },
-          includeSemantics: false,
-          child: Listener(
-            onPointerSignal: _onWheel,
-            child: SingleChildScrollView(
-              physics: canScroll ? const ClampingScrollPhysics() : const NeverScrollableScrollPhysics(),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(minHeight: height),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    SizedBox(key: const ValueKey('shelf-spine-stage'), height: stageH, child: _stage(pc, c.maxWidth, stageH)),
-                    SizedBox(
-                      key: const ValueKey('shelf-spine-info'),
-                      height: infoH,
-                      child: MediaQuery.withClampedTextScaling(
-                        maxScaleFactor: 2,
-                        child: infoChanges == null ? info() : ListenableBuilder(listenable: infoChanges, builder: (_, _) => info()),
-                      ),
+        return Listener(
+          onPointerSignal: _onWheel,
+          child: SingleChildScrollView(
+            physics: canScroll ? const ClampingScrollPhysics() : const NeverScrollableScrollPhysics(),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(minHeight: height),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Focus(
+                    focusNode: _focus,
+                    autofocus: widget.keyboardActive,
+                    canRequestFocus: widget.keyboardActive,
+                    onKeyEvent: _onKey,
+                    onFocusChange: (focused) {
+                      if (!focused) _releaseArrow();
+                    },
+                    includeSemantics: false,
+                    child: SizedBox(key: const ValueKey('shelf-spine-stage'), height: stageH, child: _stage(pc, c.maxWidth, stageH)),
+                  ),
+                  SizedBox(
+                    key: const ValueKey('shelf-spine-info'),
+                    height: infoH,
+                    child: MediaQuery.withClampedTextScaling(
+                      maxScaleFactor: 2,
+                      child: infoChanges == null ? info() : ListenableBuilder(listenable: infoChanges, builder: (_, _) => info()),
                     ),
-                  ],
-                ),
+                  ),
+                ],
               ),
             ),
           ),
@@ -839,25 +792,25 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     final books = widget.books;
     final cur = _cur.clamp(0, books.length - 1);
     final curBook = books[cur];
-    // 在 AnimatedBuilder 外预计算未读数、卷数、角标与静态书脊体，避免滑动/悬停每帧重复计算与重建书脊印刷体
+    // 静态印刷层按书订阅元数据，滑动时只改变外层光影。
     final approxSpan = ((stageW / 2 + _d * 1.1) / math.max(_ws + _gap, 1.0)).ceil() + 3;
     final preLo = math.max(0, cur - approxSpan);
     final preHi = math.min(books.length - 1, cur + approxSpan);
-    final badges = <String, Widget?>{};
+    final badges = <String, Widget>{};
     final spineBodies = <String, Widget>{};
     Widget spineBodyFor(LibBook b) => spineBodies.putIfAbsent(
       b.aid,
       () => BookSpineJacket(
         book: b,
         coverOf: widget.coverOf,
-        unread: (widget.unreadOf?.call(b) ?? 0) > 0,
-        volumeCount: widget.volumeCountOf?.call(b) ?? 0,
+        unreadOf: widget.unreadOf,
+        volumeCountOf: widget.volumeCountOf,
       ),
     );
     for (var i = preLo; i <= preHi; i++) {
       spineBodyFor(books[i]);
     }
-    Widget? badgeFor(LibBook b) => badges.containsKey(b.aid) ? badges[b.aid] : (badges[b.aid] = widget.badgeOf(b));
+    Widget badgeFor(LibBook b) => badges.putIfAbsent(b.aid, () => shelfBookBadge(b, widget.badgeOf));
     // 舞台对外只暴露一个稳定的 Semantics 节点，屏蔽内部窄页 PageView 高频增删/重挂，规避 macOS AXNode 闪退
     return Semantics(
       container: true,
@@ -903,7 +856,8 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
                     IgnorePointer(
                       child: AnimatedBuilder(
                         animation: Listenable.merge([pc, _motion, _reveal]),
-                        builder: (context, _) {
+                        child: _faces.of(curBook, Size(_d, _h), widget.coverOf),
+                        builder: (context, current) {
                           final p = _page;
                           final slots = ShelfSpineLayout._layout(
                             page: p, count: books.length, stageW: stageW, ws: _ws, d: _d, gap: _gap,
@@ -912,7 +866,9 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
                           return Stack(
                             alignment: Alignment.center,
                             clipBehavior: Clip.none,
-                            children: [for (final slot in slots) _cuboidBook(slot, p.round(), spineBodyFor, badgeFor)],
+                            children: [
+                              for (final slot in slots) _cuboidBook(slot, p.round(), spineBodyFor, badgeFor, slot.index == cur ? current : null),
+                            ],
                           );
                         },
                       ),
@@ -971,6 +927,7 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     int focused,
     Widget Function(LibBook) spineBodyFor,
     Widget? Function(LibBook) badgeFor,
+    Widget? current,
   ) {
     final i = slot.index;
     final book = widget.books[i];
@@ -1007,18 +964,12 @@ class _ShelfSpineViewState extends State<ShelfSpineView> with TickerProviderStat
     Widget? coverFace;
     if (pose.cover case final coverM?) {
       final shadowFactor = _shadowStrength(pose.o);
-      final cover = Consumer(
-        builder: (context, ref, _) {
-          ref.watch(volumeChangeForProvider(book.aid));
-          return ShelfCoverCard(
-            url: widget.coverOf(book),
-            join: joined ? BookJoin.left : BookJoin.none,
-            decodeSize: Size(_d, _h),
-            shade: pose.coverShade,
-            selected: selected,
-            shadowOpacity: shadowFactor,
-          );
-        },
+      final cover = ShelfCoverCard(
+        body: current ?? _faces.of(book, Size(_d, _h), widget.coverOf),
+        join: joined ? BookJoin.left : BookJoin.none,
+        shade: pose.coverShade,
+        selected: selected,
+        shadowOpacity: shadowFactor,
       );
       coverFace = Transform(
         key: const ValueKey('cover'),

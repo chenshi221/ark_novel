@@ -243,10 +243,14 @@ String formatChapterText(String raw) {
   int contextBefore = 24,
   int contextAfter = 36,
 }) {
-  final start = matchStart.clamp(0, text.length);
-  final end = (start + matchLength).clamp(start, text.length);
-  final rawStart = math.max(0, start - contextBefore.clamp(0, 64));
-  final rawEnd = math.min(text.length, math.min(start + 192, end + contextAfter.clamp(0, 64)));
+  bool insidePair(int i) => i > 0 && i < text.length && (text.codeUnitAt(i - 1) & 0xfc00) == 0xd800 && (text.codeUnitAt(i) & 0xfc00) == 0xdc00;
+  int left(int i) => insidePair(i) ? i - 1 : i;
+  int right(int i) => insidePair(i) ? i + 1 : i;
+  final offset = matchStart.clamp(0, text.length);
+  final start = left(offset);
+  final end = right((offset + matchLength).clamp(offset, text.length));
+  final rawStart = right(math.max(0, start - contextBefore.clamp(0, 64)));
+  final rawEnd = left(math.min(text.length, math.min(start + 192, end + contextAfter.clamp(0, 64))));
 
   final buf = StringBuffer();
   if (rawStart > 0) buf.write('…');
@@ -286,7 +290,7 @@ typedef ChapterCachedChecker = bool Function(String aid, String cid);
 
 typedef _SearchWorkerInit = ({
   SendPort mainPort,
-  String pattern,
+  List<String> patterns,
   List<ReplaceRule>? rules,
   Hant? hant,
   int maxHits,
@@ -315,12 +319,54 @@ typedef _SearchBatchResponse = ({
   bool truncated,
 });
 
+RegExp _searchRegExp(String pattern) => RegExp(pattern, caseSensitive: false, multiLine: true, unicode: true);
+
+/// 两组表达式各自保留捕获编号和命名空间。惰性归并，避免大章节先收集全部命中后才能早停。
+Iterable<RegExpMatch> _matches(List<RegExp> patterns, String text) sync* {
+  if (patterns.length == 1) {
+    yield* patterns.first.allMatches(text);
+    return;
+  }
+  var a = patterns.first.allMatches(text).iterator, b = patterns.last.allMatches(text).iterator;
+  var moreA = a.moveNext(), moreB = b.moveNext();
+  var end = 0;
+  while (moreA || moreB) {
+    final chooseA = !moreB || moreA && a.current.start <= b.current.start;
+    final match = chooseA ? a.current : b.current;
+    if (match.start >= end && match.end > match.start) {
+      yield match;
+      end = match.end;
+    }
+    // allMatches 已越过被遮住的整个匹配，直接 moveNext 会漏掉从已接受区间末尾开始的命中。
+    if (chooseA) {
+      if (match.start < end && match.end > end) a = patterns.first.allMatches(text, end).iterator;
+      moreA = a.moveNext();
+    } else {
+      if (match.start < end && match.end > end) b = patterns.last.allMatches(text, end).iterator;
+      moreB = b.moveNext();
+    }
+  }
+}
+
+/// 加载器的 Future 可能无法中止。只在等待这一章时注册取消回调，迟到的结果和异常由 Future.any 消费。
+Future<Content?> _loadCancellable(Future<Content?> pending, BookSearchCancelToken? token) async {
+  if (token == null) return pending;
+  final cancelled = Completer<Content?>();
+  void cancel() => cancelled.complete(null);
+  token._addListener(cancel);
+  try {
+    return await Future.any([pending, cancelled.future]);
+  } finally {
+    token._removeListener(cancel);
+  }
+}
+
 /// 在后台 Worker Isolate 中执行章节预处理（繁转 + 替换规则 + 格式化）、正则匹配与摘要提取。
 void _searchWorkerEntry(_SearchWorkerInit init) {
   final commandPort = ReceivePort();
   init.mainPort.send(commandPort.sendPort);
 
-  final matcher = RegExp(init.pattern, caseSensitive: false, multiLine: true);
+  final matchers = init.patterns.map(_searchRegExp).toList();
   final rules = init.rules;
   final hant = init.hant;
   var collectedHits = 0;
@@ -350,7 +396,7 @@ void _searchWorkerEntry(_SearchWorkerInit init) {
       if (text.isEmpty) continue;
 
       var chapterHits = 0;
-      for (final m in matcher.allMatches(text)) {
+      for (final m in _matches(matchers, text)) {
         final len = m.end - m.start;
         if (len <= 0) continue;
         if (collectedHits >= init.maxHits) {
@@ -389,9 +435,6 @@ void _searchWorkerEntry(_SearchWorkerInit init) {
       truncated: truncated,
     ));
 
-    if (truncated && init.stopAtMaxHits) {
-      commandPort.close();
-    }
   });
 }
 
@@ -415,19 +458,20 @@ class BookSearchEngine {
       }
       final sorted = variants.toList()..sort((a, b) => b.length.compareTo(a.length));
       if (sorted.isEmpty) throw const FormatException('搜索关键词不能为空');
-      return RegExp(sorted.map(RegExp.escape).join('|'), caseSensitive: false, multiLine: true);
+      return _searchRegExp(sorted.map(RegExp.escape).join('|'));
     }
 
     final q = query.trim();
     if (q.isEmpty) throw const FormatException('搜索关键词不能为空');
     if (isRegex) {
       // 先验证原正则
-      final primary = RegExp(q, caseSensitive: false, multiLine: true);
+      final primary = _searchRegExp(q);
       if (hant == null) return primary;
       final hq = hant.convert(q);
-      if (hq == q) return primary;
+      // 单个 RegExp 不能直接拼接含反向引用的两份表达式。search 会独立编译两种写法。
+      if (hq == q || RegExp(r'\\(?:[1-9]|k<)|\(\?<[^=!]').hasMatch(q)) return primary;
       try {
-        return RegExp('(?:$q)|(?:$hq)', caseSensitive: false, multiLine: true);
+        return _searchRegExp('(?:$q)|(?:$hq)');
       } on FormatException {
         return primary;
       }
@@ -439,7 +483,7 @@ class BookSearchEngine {
       if (hq.isNotEmpty) variants.add(hq);
     }
     final sorted = variants.toList()..sort((a, b) => b.length.compareTo(a.length));
-    return RegExp(sorted.map(RegExp.escape).join('|'), caseSensitive: false, multiLine: true);
+    return _searchRegExp(sorted.map(RegExp.escape).join('|'));
   }
 
   /// 在单章或全书已缓存章节中执行检索。
@@ -471,9 +515,20 @@ class BookSearchEngine {
       return const BookSearchResult(hits: [], scannedChapters: 0, totalChapters: 0, totalHits: 0);
     }
 
-    final RegExp matcher;
+    final matchers = <RegExp>[];
     try {
-      matcher = buildMatcher(trimmed, isRegex: isRegex, orTerms: orTerms, hant: hant);
+      final dualRegex = isRegex && (orTerms == null || orTerms.isEmpty) && hant != null;
+      matchers.add(buildMatcher(trimmed, isRegex: isRegex, orTerms: orTerms, hant: dualRegex ? null : hant));
+      if (dualRegex) {
+        final converted = hant.convert(trimmed);
+        if (converted != trimmed) {
+          try {
+            matchers.add(_searchRegExp(converted));
+          } on FormatException {
+            // 繁简转换可能使字符区间反向，仍使用已通过校验的原表达式。
+          }
+        }
+      }
     } on FormatException catch (e) {
       return BookSearchResult(hits: const [], scannedChapters: 0, totalChapters: 0, totalHits: 0, error: '正则表达式无效：${e.message}');
     }
@@ -531,7 +586,7 @@ class BookSearchEngine {
       return _searchWithWorker(
         aid: aid,
         targets: targets,
-        pattern: matcher.pattern,
+        patterns: matchers.map((e) => e.pattern).toList(),
         currentCid: currentCid,
         currentChapterText: currentChapterText,
         rules: rules,
@@ -550,7 +605,7 @@ class BookSearchEngine {
     return _searchLocal(
       aid: aid,
       targets: targets,
-      matcher: matcher,
+      matchers: matchers,
       currentCid: currentCid,
       currentChapterText: currentChapterText,
       rules: rules,
@@ -571,7 +626,7 @@ class BookSearchEngine {
   static Future<BookSearchResult> _searchWithWorker({
     required String aid,
     required List<(String volTitle, String cid, String chapterTitle)> targets,
-    required String pattern,
+    required List<String> patterns,
     required String? currentCid,
     required String? currentChapterText,
     required List<ReplaceRule>? rules,
@@ -607,10 +662,10 @@ class BookSearchEngine {
     void closeWorker({required bool immediate}) {
       if (workerClosed) return;
       workerClosed = true;
-      if (immediate) {
+      if (immediate || workerPort == null) {
         worker?.kill(priority: Isolate.immediate);
       } else {
-        workerPort?.send(null);
+        workerPort!.send(null);
       }
       receivePort?.close();
       errorPort?.close();
@@ -653,7 +708,9 @@ class BookSearchEngine {
       });
 
       exitRx.listen((_) {
-        if (!workerClosed) closeWorker(immediate: false);
+        if (workerClosed) return;
+        workerFailed = true;
+        closeWorker(immediate: true);
       });
 
       try {
@@ -661,7 +718,7 @@ class BookSearchEngine {
           _searchWorkerEntry,
           (
             mainPort: rx.sendPort,
-            pattern: pattern,
+            patterns: patterns,
             rules: rules,
             hant: hant,
             maxHits: maxHits,
@@ -700,7 +757,7 @@ class BookSearchEngine {
     Future<bool> flushBatch() async {
       if (batch.isEmpty) return true;
       final port = await getWorker();
-      if (port == null || cancelToken?.isCancelled == true) return false;
+      if (port == null || workerClosed || cancelToken?.isCancelled == true) return false;
 
       final payload = List<_SearchChapterInput>.of(batch);
       batch.clear();
@@ -759,7 +816,7 @@ class BookSearchEngine {
         } else {
           if (!hasChapter(aid, cid)) continue;
           workerFuture ??= ensureWorker();
-          final content = await loadChapter(aid, cid);
+          final content = await _loadCancellable(loadChapter(aid, cid), cancelToken);
           if (cancelToken?.isCancelled == true) return buildResult(cancelled: true);
           chapter = (volTitle: volTitle, cid: cid, chapterTitle: chTitle, text: content?.text ?? '', alreadyFormatted: false);
         }
@@ -778,6 +835,9 @@ class BookSearchEngine {
       if (!(truncated && stopAtMaxHits) && batch.isNotEmpty && cancelToken?.isCancelled != true && !workerFailed) {
         await flushBatch();
       }
+    } catch (_) {
+      workerFailed = true;
+      rethrow;
     } finally {
       cancelToken?._removeListener(onCancel);
       closeWorker(immediate: cancelToken?.isCancelled == true || workerFailed);
@@ -804,7 +864,7 @@ class BookSearchEngine {
   static Future<BookSearchResult> _searchLocal({
     required String aid,
     required List<(String volTitle, String cid, String chapterTitle)> targets,
-    required RegExp matcher,
+    required List<RegExp> matchers,
     required String? currentCid,
     required String? currentChapterText,
     required List<ReplaceRule>? rules,
@@ -846,7 +906,7 @@ class BookSearchEngine {
         scanned++;
       } else {
         if (!hasChapter(aid, cid)) continue;
-        final content = await loadChapter(aid, cid);
+        final content = await _loadCancellable(loadChapter(aid, cid), cancelToken);
         if (cancelToken?.isCancelled == true) {
           return BookSearchResult(hits: hits, scannedChapters: scanned, totalChapters: totalChapters, totalHits: totalHits, cancelled: true, truncated: truncated);
         }
@@ -861,7 +921,7 @@ class BookSearchEngine {
       if (text != null && text.isNotEmpty) {
         cpuClock.start();
         var chapterHits = 0;
-        for (final m in matcher.allMatches(text)) {
+        for (final m in _matches(matchers, text)) {
           final len = m.end - m.start;
           if (len <= 0) continue;
           if (hits.length >= maxHits) {

@@ -100,18 +100,21 @@ class _ChapterSwipeState extends ConsumerState<ChapterSwipe> with SingleTickerPr
   (IconData, String, Color) _look(SwipeAct a, ColorScheme s) => switch (a) {
     SwipeAct.read => ReadState.isRead(_aid, _cid) ? (Icons.remove_done, '标为未读', const Color(0xFF2E9E5B)) : (Icons.done_all, '标为已读', const Color(0xFF2E9E5B)),
     SwipeAct.bookmark =>
-      Bookmarks.has(_aid, _cid, 0) ? (Icons.bookmark_remove_outlined, '取消书签', const Color(0xFFE59A1F)) : (Icons.bookmark_add_outlined, '加书签', const Color(0xFFE59A1F)),
+      Bookmarks.has(_aid, _cid, 0)
+          ? (Icons.bookmark_remove_outlined, '取消书签', const Color(0xFFE59A1F))
+          : (Icons.bookmark_add_outlined, '加书签', const Color(0xFFE59A1F)),
     SwipeAct.cache => ChapterCache.has(_aid, _cid) ? (Icons.download_done, '已缓存', s.primary) : (Icons.download_outlined, '缓存本章', s.primary),
     SwipeAct.off => (Icons.block, '', Colors.transparent),
   };
 
   Future<void> _run(SwipeAct a) async {
+    final aid = _aid, cid = _cid;
     switch (a) {
       case SwipeAct.read:
         await ReadState.setRead(_aid, [_cid], !ReadState.isRead(_aid, _cid));
       case SwipeAct.bookmark:
-        final added = await Bookmarks.toggle(_aid, widget.book, _cid, widget.title, 0, '（章首书签）');
-        if (mounted) {
+        final added = await Bookmarks.toggle(_aid, widget.book, _cid, widget.title, 0, Bookmarks.chapterStartExcerpt);
+        if (mounted && _aid == aid && _cid == cid) {
           ScaffoldMessenger.of(context)
             ..hideCurrentSnackBar()
             ..showSnackBar(SnackBar(content: Text(added ? '已添加书签：${widget.title}' : '已移除书签'), duration: const Duration(seconds: 2)));
@@ -121,7 +124,7 @@ class _ChapterSwipeState extends ConsumerState<ChapterSwipe> with SingleTickerPr
       case SwipeAct.off:
         return;
     }
-    widget.onChanged?.call();
+    if (mounted && _aid == aid && _cid == cid) widget.onChanged?.call();
   }
 
   /// 越过触发点后只跟手指的 40%

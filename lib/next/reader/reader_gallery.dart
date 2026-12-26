@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart' hide Text;
@@ -19,11 +20,12 @@ typedef GallerySource = ({String cid, int imageIndex, int offset});
 typedef _Picture = ({String cid, int index, String url});
 
 class ReaderGallery extends ConsumerStatefulWidget {
-  const ReaderGallery({super.key, required this.aid, required this.volumes, required this.currentCid});
+  const ReaderGallery({super.key, required this.aid, required this.volumes, required this.currentCid, this.readCachedImages = ChapterCache.cachedImages});
 
   final String aid;
   final List<CatVolume> volumes;
   final String currentCid;
+  final Future<List<String>?> Function(String aid, String cid) readCachedImages;
 
   @override
   ConsumerState<ReaderGallery> createState() => _ReaderGalleryState();
@@ -33,28 +35,56 @@ class _ReaderGalleryState extends ConsumerState<ReaderGallery> {
   final _images = <String, List<String>>{};
   final _locked = <String>{};
   final _loading = <String>{};
+  final _preview = ScrollController(keepScrollOffset: false);
   ScrollController? _scroll;
+  bool _complete = false;
+  late final _current = widget.volumes.firstWhere((v) => v.chapters.any((c) => c.cid == widget.currentCid), orElse: () => widget.volumes.first);
   late final _snapshot = _readCache();
 
   Future<void> _readCache() async {
-    for (final volume in widget.volumes) {
-      for (final chapter in volume.chapters) {
-        if (!mounted) return;
-        final cid = chapter.cid;
-        final provider = chapterProvider((widget.aid, cid));
-        final memory = ref.exists(provider) ? ref.read(provider).value : null;
-        if (memory != null) {
-          _remember(cid, memory);
-        } else {
-          final images = await ChapterCache.cachedImages(widget.aid, cid);
-          if (images != null) _images[cid] = images;
-        }
-      }
+    if (widget.volumes.isEmpty) return;
+    await _readVolumes([_current]);
+    if (!mounted) return;
+    if (widget.volumes.length == 1) {
+      _complete = true;
+    } else {
+      unawaited(_readRemaining());
     }
   }
 
+  Future<void> _readRemaining() async {
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    await _readVolumes(widget.volumes.where((v) => v != _current));
+    if (mounted) setState(() => _complete = true);
+  }
+
+  Future<void> _readVolumes(Iterable<CatVolume> volumes) async {
+    final chapters = volumes.expand((volume) => volume.chapters).iterator;
+    Future<void> worker() async {
+      while (mounted && chapters.moveNext()) {
+        final cid = chapters.current.cid;
+        try {
+          final provider = chapterProvider((widget.aid, cid));
+          final memory = ref.exists(provider) ? ref.read(provider).value : null;
+          if (memory != null) {
+            _remember(cid, memory);
+          } else {
+            final images = await widget.readCachedImages(widget.aid, cid);
+            // 在这里展开懒转换列表，让损坏条目只影响本章，插图章仍可手动加载。
+            if (mounted && images != null) _images.putIfAbsent(cid, () => List<String>.of(images));
+          }
+        } catch (_) {
+          continue;
+        }
+      }
+    }
+    await Future.wait(List.generate(4, (_) => worker()));
+  }
+
   void _remember(String cid, Chapter chapter) {
-    _images[cid] = chapter.images;
+    // 在预读和手动加载各自的 try 内展开 cast 列表，避免坏条目进入整卷的布局阶段。
+    _images[cid] = List<String>.of(chapter.images);
     if (chapter.locked) {
       _locked.add(cid);
     } else {
@@ -105,6 +135,7 @@ class _ReaderGalleryState extends ConsumerState<ReaderGallery> {
 
   @override
   void dispose() {
+    _preview.dispose();
     _scroll?.dispose();
     super.dispose();
   }
@@ -131,12 +162,13 @@ class _ReaderGalleryState extends ConsumerState<ReaderGallery> {
 
   Widget _wall(BuildContext context, BoxConstraints bounds) {
     const gap = 6.0, inset = 12.0;
+    if (!bounds.maxWidth.isFinite || bounds.maxWidth <= 2 * (inset + gap)) return const SizedBox.shrink();
     final columns = bounds.maxWidth < 600 ? 3 : (bounds.maxWidth / 145).floor();
     final side = (bounds.maxWidth - 2 * inset - (columns - 1) * gap) / columns;
     final rows = <({double height, WidgetBuilder build})>[];
     double initialOffset = 0;
-    for (final volume in widget.volumes) {
-      if (_scroll == null && volume.chapters.any((c) => c.cid == widget.currentCid)) {
+    for (final volume in _complete ? widget.volumes : [_current]) {
+      if (_scroll == null && volume == _current) {
         initialOffset = rows.fold(0.0, (sum, row) => sum + row.height);
       }
       rows.add((height: 56, build: (_) => Align(alignment: Alignment.centerLeft,
@@ -167,9 +199,15 @@ class _ReaderGalleryState extends ConsumerState<ReaderGallery> {
         rows.add((height: 44, build: (_) => const Align(alignment: Alignment.centerLeft, child: Text('暂无已缓存插图'))));
       }
     }
-    _scroll ??= ScrollController(initialScrollOffset: initialOffset);
+    // 其余卷补齐后，当前卷前面新增了行。加回用户已在当前卷滚动的距离。
+    if (_complete) {
+      _scroll ??= ScrollController(initialScrollOffset: initialOffset + (_preview.hasClients ? _preview.offset : 0));
+    } else {
+      rows.add((height: 44, build: (_) => const Center(child: Text('正在读取其他卷…'))));
+    }
     return ListView.builder(
-      controller: _scroll,
+      key: ValueKey(_complete),
+      controller: _complete ? _scroll : _preview,
       padding: const EdgeInsets.symmetric(horizontal: inset),
       scrollCacheExtent: const ScrollCacheExtent.pixels(0),
       itemCount: rows.length,

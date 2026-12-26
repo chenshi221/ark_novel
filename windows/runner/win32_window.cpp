@@ -3,6 +3,9 @@
 #include <dwmapi.h>
 #include <flutter_windows.h>
 
+#include <algorithm>
+#include <cstdint>
+
 #include "resource.h"
 
 namespace {
@@ -35,6 +38,35 @@ using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
 // scale factor
 int Scale(int source, double scale_factor) {
   return static_cast<int>(source * scale_factor);
+}
+
+// A fractional minimum must round up, even at a custom monitor DPI.
+constexpr LONG MinimumClientPixels(LONG logical, UINT dpi) {
+  return static_cast<LONG>(
+      (static_cast<std::int64_t>(logical) * dpi + USER_DEFAULT_SCREEN_DPI - 1) /
+      USER_DEFAULT_SCREEN_DPI);
+}
+
+static_assert(MinimumClientPixels(600, 125) == 782);
+static_assert(MinimumClientPixels(480, 120) == 600);
+
+// Flutter lays out the client area. Windows tracks the outer frame, including
+// the caption and resize borders of the current monitor's DPI.
+POINT MinimumTrackSize(HWND hwnd, UINT dpi) {
+  if (!dpi) {
+    dpi = USER_DEFAULT_SCREEN_DPI;
+  }
+  const RECT client{0, 0, MinimumClientPixels(480, dpi),
+                    MinimumClientPixels(600, dpi)};
+  const auto style = static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_STYLE));
+  const auto ex_style = static_cast<DWORD>(GetWindowLongPtr(hwnd, GWL_EXSTYLE));
+  const BOOL has_menu = GetMenu(hwnd) != nullptr;
+  RECT frame = client;
+  if (!AdjustWindowRectExForDpi(&frame, style, has_menu, ex_style, dpi)) {
+    frame = client;
+    AdjustWindowRectEx(&frame, style, has_menu, ex_style);
+  }
+  return {frame.right - frame.left, frame.bottom - frame.top};
 }
 
 // Dynamically loads the |EnableNonClientDpiScaling| from the User32 module.
@@ -187,10 +219,17 @@ Win32Window::MessageHandler(HWND hwnd,
       }
       return 0;
 
+    case WM_GETMINMAXINFO: {
+      auto* info = reinterpret_cast<MINMAXINFO*>(lparam);
+      info->ptMinTrackSize = MinimumTrackSize(hwnd, GetDpiForWindow(hwnd));
+      return 0;
+    }
+
     case WM_DPICHANGED: {
       auto newRectSize = reinterpret_cast<RECT*>(lparam);
-      LONG newWidth = newRectSize->right - newRectSize->left;
-      LONG newHeight = newRectSize->bottom - newRectSize->top;
+      const auto minimum = MinimumTrackSize(hwnd, LOWORD(wparam));
+      LONG newWidth = (std::max)(minimum.x, newRectSize->right - newRectSize->left);
+      LONG newHeight = (std::max)(minimum.y, newRectSize->bottom - newRectSize->top);
 
       SetWindowPos(hwnd, nullptr, newRectSize->left, newRectSize->top, newWidth,
                    newHeight, SWP_NOZORDER | SWP_NOACTIVATE);

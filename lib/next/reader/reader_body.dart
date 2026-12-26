@@ -210,7 +210,7 @@ class ReaderNav {
 }
 
 Widget _trackSelection(ReaderNav? nav, int start, Widget child) {
-  if (nav == null || kIsWeb || defaultTargetPlatform != TargetPlatform.macOS) return child;
+  if (nav == null || kIsWeb || !const {TargetPlatform.macOS, TargetPlatform.windows, TargetPlatform.android}.contains(defaultTargetPlatform)) return child;
   return _SelectionBlock(nav: nav, start: start, child: child);
 }
 

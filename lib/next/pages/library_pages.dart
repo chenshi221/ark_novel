@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import '../../data/wenku8/wenku8_parser.dart';
 import '../cache.dart';
@@ -14,6 +13,7 @@ import '../theme_doodle.dart';
 import '../volume_covers.dart';
 import '../volumes.dart' show volumeChangesProvider;
 import '../widgets.dart';
+import 'cache_book_page.dart' show cachePageChangesProvider;
 import 'updates_page.dart';
 import '../text.dart';
 
@@ -26,26 +26,12 @@ class HistoryPage extends ConsumerStatefulWidget {
 }
 
 class _HistoryPageState extends ConsumerState<HistoryPage> {
-  Future<void> _restoreOne(HistoryEntry e, Object? prevTomb) async {
-    final box = Hive.box('session');
-    final tomb = Map<String, dynamic>.from((box.get('sync:tomb') as Map?) ?? const {});
-    if (prevTomb == null) {
-      tomb.remove('h:${e.aid}');
-    } else {
-      tomb['h:${e.aid}'] = prevTomb;
-    }
-    await box.put('sync:tomb', tomb);
-    final rest = ((box.get('history2') as List?) ?? const []).cast<Map>().where((m) => m['aid'] != e.aid).toList();
-    rest.add({'aid': e.aid, 'title': e.title, 'img': e.img, 'cid': e.cid, 'chapter': e.chapter, 'time': e.time.millisecondsSinceEpoch});
-    rest.sort((a, b) => (b['time'] as int).compareTo(a['time'] as int));
-    await box.put('history2', rest.take(300).toList());
-  }
-
   Future<void> _deleteOne(HistoryEntry e) async {
-    final prevTomb = (Hive.box('session').get('sync:tomb') as Map?)?['h:${e.aid}'];
-    await ReadingHistory.remove(e.aid);
+    final clearAt = ReadingHistory.clearedAt;
+    final deletedAt = await ReadingHistory.remove(e.aid, expectedTime: e.time.millisecondsSinceEpoch);
     if (!mounted) return;
     setState(() {});
+    if (deletedAt == null) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
@@ -54,7 +40,7 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
           action: SnackBarAction(
             label: hz(context, '撤销'),
             onPressed: () async {
-              await _restoreOne(e, prevTomb);
+              await ReadingHistory.restore(e, deletedAt: deletedAt, clearAt: clearAt);
               if (mounted) setState(() {});
             },
           ),
@@ -114,7 +100,7 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
                 itemBuilder: (context, i) => switch (rows[i]) {
                   _HistoryDayRow(:final label) => Padding(padding: const EdgeInsets.fromLTRB(16, 16, 16, 4), child: Text(label, style: theme.textTheme.titleSmall?.copyWith(color: scheme.primary))),
                   _HistoryEntryRow(entry: final e) => Dismissible(
-                    key: ValueKey(e.aid),
+                    key: ValueKey((e.aid, e.time)),
                     direction: DismissDirection.endToStart,
                     background: Container(
                       color: scheme.error,
@@ -174,7 +160,7 @@ class CachePage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final tasks = ref.watch(downloadProvider);
-    ref.watch(chapterCacheChangesProvider);
+    ref.watch(cachePageChangesProvider(null));
     ref.watch(volumeChangesProvider); // 卷封面取到了就换上
     final books = ChapterCache.books().entries.toList();
     final offlineBytes = books.fold<int>(0, (sum, e) => sum + ChapterCache.bytesOf(e.key));
@@ -232,7 +218,7 @@ class CachePage extends ConsumerWidget {
                     Builder(
                       builder: (context) {
                         final t = tasks[b.key];
-                        final done = t?.done ?? ChapterCache.count(b.key);
+                        final done = t != null && t.running ? t.done : ChapterCache.count(b.key);
                         final total = b.value.$2;
                         return ListTile(
                           // 和书架一样的封面（第一卷的高清封面）；以前导入时没记下封面地址的按书号拼

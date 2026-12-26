@@ -1,7 +1,11 @@
+import 'dart:collection';
+import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import '../data/wenku8/wenku8_exceptions.dart';
 import '../models/cat_volume.dart';
 import 'cache.dart';
 import 'progress.dart';
@@ -26,6 +30,11 @@ class Vol {
 
 bool isIllustration(String title) => title.contains('插图') || title.contains('插圖') || title.contains('插画') || title.contains('插畫');
 
+/// 旧 HTML 仍可供离线阅读，但不能据此推断服务器已合卷、移章或更换插图。
+class OfflineCatalogue extends UnmodifiableListView<CatVolume> {
+  OfflineCatalogue(super.source);
+}
+
 /// 分卷数据，全部存在本机（不用每次都请求网页）：
 /// - `vols:aid` 卷列表（目录加载时记下，书架、报告页同步就能用）
 /// - `vcover2:aid` 卷名 → 封面地址（插图章节里第一张竖着的图，见 `chooseCover`；'' 表示这卷没有插图）
@@ -40,7 +49,7 @@ class Volumes {
   /// 卷封面、读完状态或评分变了：书架、书籍墙、报告页据此刷新（向后兼容全量通知）
   static final changes = ValueNotifier<int>(0);
 
-  /// 仅完读状态或评分变了（不含后台封面补齐），供统计/个人页等不关心封面变化的视图按需订阅
+  /// 目录结构、完读状态或评分变了（不含后台封面补齐），供统计/个人页等视图订阅。
   static final metaChanges = ValueNotifier<int>(0);
 
   static final _aidNotifiers = <String, _AidVolumeNotifier>{};
@@ -108,6 +117,7 @@ class Volumes {
     _volsCache.clear();
     _coversCache.clear();
     _doneCache.clear();
+    _pendingRemovals.clear();
   }
 
   static List<Vol> of(String aid) {
@@ -131,21 +141,88 @@ class Volumes {
     return list;
   }
 
+  static final _pendingRemovals = <String, ({int revision, String signature})>{};
+  static final _confirmed = Expando<({String aid, Object? baseline, int known})>();
+  static int _revision = 0;
+
+  /// 两个共用同一在途请求的调用者只能算一次观测。
+  static int get catalogueRevision => _revision;
+
+  static ({String aid, Object? baseline, int known}) _baseline(String aid) {
+    if (!Hive.isBoxOpen('session')) return (aid: aid, baseline: null, known: 0);
+    final known = _box.get('updates:known') as Map?;
+    return (aid: aid, baseline: _box.get('vols:$aid'), known: (known?[aid] as int?) ?? 0);
+  }
+
+  /// 只在联网取得新目录时调用。基准未变且连续两次独立刷新得到相同缩减结果，才允许替换。
+  static void validateCatalogue(String aid, List<CatVolume> cat, {Iterable<Vol>? previous, int? requestRevision}) {
+    final baseline = _baseline(aid);
+    if (_confirmed[cat] == baseline) return;
+    final stored = baseline.baseline == null ? const <Vol>[] : of(aid);
+    final count = cat.fold<int>(0, (sum, v) => sum + v.chapters.length);
+    if (count == 0) throw const Wenku8UnexpectedPageException('目录没有有效章节');
+    if (count >= baseline.known && !_shorter(cat, stored) && (previous == null || !_shorter(cat, previous))) {
+      _pendingRemovals.remove(aid);
+      return;
+    }
+    final signature = jsonEncode([
+      baseline.known,
+      for (final list in [stored, previous ?? const <Vol>[], cat.map(Vol.from)])
+        [for (final v in list) [v.title, v.cids, v.illus]],
+    ]);
+    final last = _pendingRemovals[aid];
+    if (last != null && last.signature == signature && (requestRevision == null || requestRevision >= last.revision)) {
+      _pendingRemovals.remove(aid);
+      _confirmed[cat] = baseline;
+      return;
+    }
+    if (last?.signature != signature) {
+      _pendingRemovals[aid] = (revision: ++_revision, signature: signature);
+      if (_pendingRemovals.length > _cacheCap) _pendingRemovals.remove(_pendingRemovals.keys.first);
+    }
+    throw const Wenku8UnexpectedPageException('目录章节减少，已保留原目录，请再刷新一次确认');
+  }
+
+  static bool _shorter(List<CatVolume> cat, Iterable<Vol> old) {
+    if (old.isEmpty) return false;
+    final count = cat.fold<int>(0, (sum, v) => sum + v.chapters.length);
+    if (count < old.fold<int>(0, (sum, v) => sum + v.cids.length)) return true;
+    if (cat.length >= old.length) return false;
+    final cids = {for (final v in cat) for (final c in v.chapters) c.cid};
+    return old.any((v) => !v.cids.every(cids.contains));
+  }
+
   /// 目录加载后记下卷列表，并顺带核对一遍哪些卷读完了。
+  /// 批量检查更新时由 [commit] 将分卷与本书的新动态一起写入同一个 Hive 事务。
   /// 若某卷原本没有插图章（或之前取封面时记成了空串 `''` / Bangumi 兜底），后来更新补上了插图章，
   /// 自动清掉非手动挑选的旧封面记录与插图章缓存，让封面队列重新去取真正的卷插图。
-  static Future<void> saveCatalogue(String aid, List<CatVolume> cat) async {
+  static Future<void> saveCatalogue(String aid, List<CatVolume> cat, {Future<void> Function(Map<String, Object> rows)? commit}) async {
     final old = of(aid);
+    // 只在本地还没有分卷和完读记录时，允许离线备份初始化分卷。
+    if (cat is OfflineCatalogue && (old.isNotEmpty || done(aid).isNotEmpty)) return;
+    final confirmation = _confirmed[cat];
+    final confirmed = confirmation != null && confirmation == _baseline(aid);
+    // 阅读器也会传入较旧的本地快照。保留更新的分卷，不中断正在打开的书。
+    if (!confirmed && _shorter(cat, old)) return;
     final oldIllus = {for (final v in old) v.title: v.illus};
     final next = [
       for (final v in cat)
         {'t': v.title, 'c': [for (final c in v.chapters) c.cid], 'i': v.chapters.where((c) => isIllustration(c.title)).firstOrNull?.cid},
     ];
-    if (!listEquals(
-      next.map((e) => '${e['t']}|${(e['c'] as List).join(',')}|${e['i']}').toList(),
-      old.map((v) => '${v.title}|${v.cids.join(',')}|${v.illus}').toList(),
-    )) {
-      await _box.put('vols:$aid', next);
+    final changed = next.length != old.length || next.indexed.any((row) {
+      final (i, v) = row;
+      return old[i].title != v['t'] || old[i].illus != v['i'] || !listEquals(old[i].cids, v['c'] as List<String>);
+    });
+    final rows = <String, Object>{if (changed) 'vols:$aid': next};
+    if (commit != null) {
+      await commit(rows);
+    } else {
+      // 详情页确认删章也要同步降低旧版章数基准，避免下次刷新再次要求确认。
+      if (confirmed) {
+        final count = cat.fold<int>(0, (sum, v) => sum + v.chapters.length);
+        if (count < confirmation.known) rows['updates:known'] = {...(_box.get('updates:known') as Map), aid: count};
+      }
+      if (rows.isNotEmpty) await _box.putAll(rows);
     }
     final coversMap = covers(aid);
     if (coversMap.isNotEmpty) {
@@ -170,10 +247,10 @@ class Volumes {
         if (staleCids.isNotEmpty && Hive.isBoxOpen('chapter_index')) {
           await ChapterCache.removeChapters(aid, staleCids, compact: false);
         }
-        notifyAid(aid);
+        if (!changed) notifyAid(aid);
       }
     }
-    await refreshDone(aid);
+    await _refreshDone(aid, catalogueChanged: changed);
   }
 
   /// [cid] 在第几卷，找不到为 -1。
@@ -207,13 +284,16 @@ class Volumes {
   /// 手动挑过封面的卷（标题）
   static Set<String> _picked(String aid) => ((_box.get('vpick:$aid') as List?) ?? const []).cast<String>().toSet();
 
+  static bool isManualCover(String aid, String title) =>
+      (cover(aid, title)?.contains('#crop=') ?? false) || ((_box.get('vpick:$aid') as List?)?.contains(title) ?? false);
+
   /// [url] 可以带裁剪框（见 [withCrop]），自选封面就是这样存的；[picked] 是手动挑的，图片缓存清理时一直留着
   static Future<void> setCover(String aid, String title, String url, {bool picked = false}) async {
-    await _box.put('vcover2:$aid', {...covers(aid), title: url});
-    if (picked) {
-      await _box.put('vpick:$aid', (_picked(aid)..add(title)).toList());
-      await _box.put('vpickTs:$aid', {...((_box.get('vpickTs:$aid') as Map?) ?? const {}), title: DateTime.now().millisecondsSinceEpoch});
-    }
+    await _box.putAll({
+      'vcover2:$aid': {...covers(aid), title: url},
+      if (picked) 'vpick:$aid': (_picked(aid)..add(title)).toList(),
+      if (picked) 'vpickTs:$aid': {...((_box.get('vpickTs:$aid') as Map?) ?? const {}), title: DateTime.now().millisecondsSinceEpoch},
+    });
     notifyAid(aid);
   }
 
@@ -277,7 +357,9 @@ class Volumes {
 
   /// 按已读章节核对每卷：正文章节全读了就记下读完时间，不再全读（标回未读）就去掉。
   /// 第一次核对这本书时（以前读完的卷没有日期），用最后一次阅读的时间代替。
-  static Future<void> refreshDone(String aid) async {
+  static Future<void> refreshDone(String aid) => _refreshDone(aid);
+
+  static Future<void> _refreshDone(String aid, {bool catalogueChanged = false}) async {
     final vols = of(aid);
     if (vols.isEmpty) return;
     final first = !_box.containsKey('vdone:$aid');
@@ -285,14 +367,16 @@ class Volumes {
     final now = first && last > 0 ? last : DateTime.now().millisecondsSinceEpoch;
     final read = ReadState.readView(aid);
     final old = done(aid);
+    // 暂时缺卷（如同步先到达完读记录）时，不以目录中的缺席推断用户标回了未读。
+    final titles = {for (final v in vols) v.title};
     final next = <String, int>{
+      for (final e in old.entries) if (!titles.contains(e.key)) e.key: e.value,
       for (final v in vols)
         if (v.textCids.isNotEmpty && v.textCids.every(read.contains)) v.title: old[v.title] ?? now,
     };
-    if (first || !mapEquals(old, next)) {
-      await _box.put('vdone:$aid', next);
-      notifyMetaAid(aid);
-    }
+    final doneChanged = first || !mapEquals(old, next);
+    if (doneChanged) await _box.put('vdone:$aid', next);
+    if (catalogueChanged || doneChanged) notifyMetaAid(aid);
   }
 
   /// 所有读完的卷：(aid, 卷序号, 卷, 读完时间)，新的在前。书籍墙用。
@@ -302,13 +386,18 @@ class Volumes {
       final aid = k.substring(6);
       final vols = of(aid);
       if (vols.isEmpty) continue;
-      final indexByTitle = <String, int>{};
+      final indices = <String, List<int>>{};
       for (var i = 0; i < vols.length; i++) {
-        indexByTitle.putIfAbsent(vols[i].title, () => i);
+        (indices[vols[i].title] ??= []).add(i);
       }
+      late final read = ReadState.readView(aid);
       for (final e in done(aid).entries) {
-        final i = indexByTitle[e.key];
-        if (i != null) out.add((aid, i, vols[i], e.value));
+        final candidates = indices[e.key];
+        if (candidates == null) continue;
+        for (final i in candidates) {
+          final text = vols[i].textCids;
+          if (candidates.length == 1 || (text.isNotEmpty && text.every(read.contains))) out.add((aid, i, vols[i], e.value));
+        }
       }
     }
     return out..sort((a, b) => b.$4.compareTo(a.$4));
@@ -363,7 +452,7 @@ final volumeChangesProvider = Provider<int>((ref) {
   return Volumes.changes.value;
 });
 
-/// 仅订阅完读状态/评分变更（不受后台卷封面补齐干扰）
+/// 订阅目录、完读状态及评分变更（不受后台卷封面补齐干扰）。
 final volumeMetaChangesProvider = Provider<int>((ref) {
   void listener() => ref.invalidateSelf();
   Volumes.metaChanges.addListener(listener);

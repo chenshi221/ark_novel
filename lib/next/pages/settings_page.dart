@@ -34,6 +34,7 @@ import '../unlock.dart';
 import '../widgets.dart';
 import '../x_list.dart';
 import '../text.dart';
+import 'login_webview_page.dart' show nativeNetworkSupported, webViewProxyNote, webViewUsesSystemProxy;
 
 /// 设置分成几组（Mihon 那样），主页能搜索：搜到的条目点一下跳到它所在的那一组。
 enum SettingsSection {
@@ -47,11 +48,16 @@ enum SettingsSection {
   network('网络', Icons.language, '站点节点、代理、系统网络栈'),
   about('关于', Icons.info_outline, '版本信息');
 
-  const SettingsSection(this.title, this.icon, this.summary);
+  const SettingsSection(this.title, this.icon, this._summary);
 
   final String title;
   final IconData icon;
-  final String summary;
+  final String _summary;
+  String get summary => switch (this) {
+    network when !nativeNetworkSupported => '站点节点、HTTP 代理',
+    security when !secureScreenSupported => '应用锁、无痕模式',
+    _ => _summary,
+  };
 }
 
 /// 设置首页的分组：组和组之间一道细线
@@ -142,9 +148,15 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final wide = MediaQuery.sizeOf(context).width >= 720;
     final addon = ref.watch(unlockAddonProvider);
     final q = _q.trim().toLowerCase();
+    bool available(String title) => switch (title) {
+      '备用接口' => addon?.api != null,
+      '系统网络栈' => nativeNetworkSupported,
+      '防截屏' => secureScreenSupported,
+      _ => true,
+    };
     final hits = q.isEmpty
         ? const <(String, SettingsSection, String)>[]
-        : _items.where((e) => (addon?.api != null || e.$1 != '备用接口') && '${e.$1} ${e.$3} ${e.$2.title}'.toLowerCase().contains(q)).toList();
+        : _items.where((e) => available(e.$1) && '${e.$1} ${e.$3} ${e.$2.title}'.toLowerCase().contains(q)).toList();
     void open(SettingsSection s, [String? item]) {
       final direct = switch (item) {
         '正则规则' => Routes.rules,
@@ -426,9 +438,11 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
   double? _fontSizeDraft;
   double? _ttsRateDraft;
 
-  Future<int> _imgBytes() => _imgBytesFuture ??= ref.read(imageStoreProvider).diskBytes();
+  Future<int> _imgBytes() => _imgBytesFuture ??= Future.sync(ref.read(imageStoreProvider).diskBytes);
   Future<PackageInfo> _pkgInfo() => _pkgInfoFuture ??= PackageInfo.fromPlatform();
-  void _refreshImgBytes() => _imgBytesFuture = ref.read(imageStoreProvider).diskBytes();
+  void _refreshImgBytes() {
+    _imgBytesFuture = null;
+  }
 
   @override
   void initState() {
@@ -849,7 +863,7 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
         actions: [TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('取消')), FilledButton(onPressed: () => Navigator.pop(context, true), child: Text(ok))],
       ),
     );
-    if (yes == true) {
+    if (yes == true && mounted) {
       await run();
       if (mounted) setState(() {});
     }
@@ -909,10 +923,11 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
             future: _imgBytes(),
             builder: (context, snap) => XTile(
               title: '清除图片缓存',
-              subtitle: snap.hasData ? '封面与插图，共 ${(snap.data! / (1 << 20)).toStringAsFixed(1)} MB' : '正在计算…',
+              subtitle: snap.hasError ? '图片缓存大小计算失败' : snap.hasData ? '封面与插图，共 ${(snap.data! / (1 << 20)).toStringAsFixed(1)} MB' : '正在计算…',
+              trailing: snap.hasError ? TextButton(onPressed: () => setState(_refreshImgBytes), child: const Text('重试')) : null,
               onTap: () => _confirm('清除图片缓存？', '离线缓存中的插图也会被清除，联网后会重新下载。', '清除', () async {
                 await ref.read(imageStoreProvider).clearDisk();
-                _refreshImgBytes();
+                if (mounted) _refreshImgBytes();
               }),
             ),
           ),
@@ -1148,14 +1163,14 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
           '生物识别锁',
           XSwitch(
             title: '生物识别锁',
-            subtitle: '指纹、面容或锁屏密码',
+            subtitle: defaultTargetPlatform == TargetPlatform.windows ? '使用 Windows Hello 验证身份' : '指纹、面容或锁屏密码',
             value: lockOn,
             onChanged: (v) async {
               if (!await authenticate(v ? '确认开启 Ark Novel 的锁' : '确认关闭 Ark Novel 的锁')) {
                 if (mounted) _snack('验证未通过，或此设备未设置锁屏密码 / 生物识别');
                 return;
               }
-              _prefs.set(P.lock, v);
+              if (mounted) _prefs.set(P.lock, v);
             },
           ),
         ),
@@ -1180,7 +1195,6 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
     if (isWebPreview) return [const XNote('网页预览无需设置')];
     final scheme = Theme.of(context).colorScheme;
     final proxy = ref.watch(proxyProvider);
-    final isApple = !kIsWeb && (defaultTargetPlatform == TargetPlatform.macOS || defaultTargetPlatform == TargetPlatform.iOS);
     final hasProxy = (_proxyDraft ?? proxy).isNotEmpty;
     return [
       const XGroupTitle('站点节点'),
@@ -1202,7 +1216,7 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
           ),
         ),
       ),
-      if (isApple && hasProxy)
+      if (webViewUsesSystemProxy && hasProxy)
         Container(
           margin: const EdgeInsets.fromLTRB(20, 0, 20, 8),
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -1214,25 +1228,26 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'macOS / iOS 上内置验证页（WebView）走系统代理而非此处配置的 App 内代理。Cloudflare 验证与出口 IP 绑定，请确保系统代理与 App 内代理保持同一出口 IP，否则验证通过后仍可能失效。',
+                  webViewProxyNote,
                   style: TextStyle(fontSize: 12.5, height: 1.45, color: scheme.onTertiaryContainer),
                 ),
               ),
             ],
           ),
         )
-      else if (isApple)
-        const XNote('macOS / iOS 验证页走系统代理；如填写 App 内代理，请保持与系统代理出口 IP 一致。'),
-      _hl(
-        '系统网络栈',
-        XSwitch(
-          title: '系统网络栈',
-          subtitle: '切换后立即生效，设置了代理时不启用',
-          help: '用系统的网络层发请求，TLS 指纹和浏览器一致，不容易被 Cloudflare 拦截。设置了代理时不生效。',
-          value: ref.watch(nativeNetProvider),
-          onChanged: (v) => ref.read(nativeNetProvider.notifier).set(v),
+      else if (webViewUsesSystemProxy)
+        const XNote(webViewProxyNote),
+      if (nativeNetworkSupported)
+        _hl(
+          '系统网络栈',
+          XSwitch(
+            title: '系统网络栈',
+            subtitle: '切换后立即生效，设置了代理时不启用',
+            help: '用系统的网络层发请求，TLS 指纹和浏览器一致，不容易被 Cloudflare 拦截。设置了代理时不生效。',
+            value: ref.watch(nativeNetProvider),
+            onChanged: (v) => ref.read(nativeNetProvider.notifier).set(v),
+          ),
         ),
-      ),
     ];
   }
 

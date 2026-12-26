@@ -27,12 +27,18 @@ class ChapterListOptions {
 
   Map<String, Object> toMap() => {'unread': unread, 'bookmarked': bookmarked, 'cached': cached, 'reverse': reverse, 'showIndex': showIndex};
 
+  static bool _tri(Object? value) => value is int && value >= 0 && value <= 2;
+
+  static bool validMap(Object? value) => value is Map &&
+      const ['unread', 'bookmarked', 'cached'].every((key) => !value.containsKey(key) || _tri(value[key])) &&
+      const ['reverse', 'showIndex'].every((key) => !value.containsKey(key) || value[key] is bool);
+
   static ChapterListOptions fromMap(Map m) => ChapterListOptions(
-    unread: (m['unread'] as int?) ?? 0,
-    bookmarked: (m['bookmarked'] as int?) ?? 0,
-    cached: (m['cached'] as int?) ?? 0,
-    reverse: (m['reverse'] as bool?) ?? false,
-    showIndex: (m['showIndex'] as bool?) ?? false,
+    unread: _tri(m['unread']) ? m['unread'] as int : 0,
+    bookmarked: _tri(m['bookmarked']) ? m['bookmarked'] as int : 0,
+    cached: _tri(m['cached']) ? m['cached'] as int : 0,
+    reverse: m['reverse'] == true,
+    showIndex: m['showIndex'] == true,
   );
 
   static Box get _box => Hive.box('session');
@@ -40,7 +46,7 @@ class ChapterListOptions {
   /// 默认设置；老版本只存了"倒序"，从那里接过来
   static ChapterListOptions get defaults {
     final m = _box.get('chl:default');
-    return m is Map ? fromMap(m) : ChapterListOptions(reverse: (_box.get('catReverse') as bool?) ?? false);
+    return m is Map ? fromMap(m) : ChapterListOptions(reverse: _box.get('catReverse') == true);
   }
 
   static ChapterListOptions of(String aid) {

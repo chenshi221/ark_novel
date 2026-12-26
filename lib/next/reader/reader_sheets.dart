@@ -272,6 +272,7 @@ class ReaderCataloguePanel extends StatefulWidget {
     this.floatingHeader,
     this.onClose,
     this.initialTab = 0,
+    this.onTabChanged,
   });
 
   final bool docked;
@@ -282,6 +283,7 @@ class ReaderCataloguePanel extends StatefulWidget {
 
   /// 打开时停在哪一页：0 目录、1 书签、2 摘录、3 备注
   final int initialTab;
+  final ValueChanged<int>? onTabChanged;
   final String aid;
   final String bookTitle;
   final List<CatVolume> volumes;
@@ -303,7 +305,9 @@ class ReaderCataloguePanel extends StatefulWidget {
 
 class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with SingleTickerProviderStateMixin {
   late final TabController _tabs = TabController(length: 4, vsync: this, initialIndex: widget.initialTab)..addListener(_onTabChanged);
-  final _currentKey = GlobalKey();
+  final _sidebarToc = ScrollController(keepScrollOffset: false);
+  ScrollController get _toc => widget.docked ? _sidebarToc : widget.scrollController;
+  var _currentKey = GlobalKey();
   late final Set<int> _expanded;
   late int _tab = widget.initialTab;
 
@@ -325,12 +329,18 @@ class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with Single
   void dispose() {
     _tabs.removeListener(_onTabChanged);
     _tabs.dispose();
+    _sidebarToc.dispose();
     super.dispose();
   }
 
   @override
   void didUpdateWidget(ReaderCataloguePanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialTab != widget.initialTab && _tabs.index != widget.initialTab) {
+      _tab = widget.initialTab;
+      _tabs.index = _tab;
+      if (_tab == 0) _showToc();
+    }
     if (oldWidget.currentCid != widget.currentCid || oldWidget.volumes != widget.volumes) {
       final index = widget.volumes.indexWhere((v) => v.chapters.any((c) => c.cid == widget.currentCid));
       if (index >= 0) _expanded.add(index);
@@ -339,7 +349,15 @@ class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with Single
   }
 
   void _onTabChanged() {
-    if (_tabs.index != _tab) setState(() => _tab = _tabs.index);
+    if (_tabs.index == _tab) return;
+    setState(() => _tab = _tabs.index);
+    if (_tab == 0) _showToc();
+    widget.onTabChanged?.call(_tab);
+  }
+
+  void _showToc() {
+    _currentKey = GlobalKey();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToCurrent());
   }
 
   List<_CatRow> _visibleRows() {
@@ -358,16 +376,22 @@ class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with Single
 
   void _scrollToCurrent() {
     if (!mounted || _tab != 0) return;
+    if (!_toc.hasClients) return;
+    // 底部弹层必须沿用 DraggableScrollableSheet 的控制器，等待交叉淡出的旧列表脱离。
+    if (_toc.positions.length > 1) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollToCurrent());
+      return;
+    }
     if (_currentKey.currentContext case final ctx?) {
       Scrollable.ensureVisible(ctx, alignment: 0.35);
       return;
     }
     final rows = _visibleRows();
     final idx = rows.indexWhere((r) => r is _ChapterRow && r.chapter.cid == widget.currentCid);
-    if (idx < 0 || !widget.scrollController.hasClients) return;
-    final pos = widget.scrollController.position;
+    if (idx < 0) return;
+    final pos = _toc.position;
     final target = (idx * 48.0 - 160.0).clamp(0.0, pos.maxScrollExtent);
-    widget.scrollController.jumpTo(target);
+    _toc.jumpTo(target);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       if (_currentKey.currentContext case final ctx?) {
@@ -388,9 +412,10 @@ class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with Single
     switch (_tab) {
       case 0:
         final rows = _visibleRows();
+        final currentKey = _currentKey;
         body = ListView.builder(
           key: const ValueKey('catalogue'),
-          controller: widget.scrollController,
+          controller: _toc,
           itemCount: rows.length,
           itemBuilder: (context, index) {
             final row = rows[index];
@@ -420,7 +445,7 @@ class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with Single
             final isCurrent = c.cid == widget.currentCid;
             final isRead = read.contains(c.cid);
             final tile = ListTile(
-              key: isCurrent ? _currentKey : null,
+              key: isCurrent ? currentKey : null,
               dense: true,
               contentPadding: const EdgeInsets.only(left: 32, right: 16),
               selected: isCurrent,
@@ -517,10 +542,11 @@ class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with Single
                   if (i == 0) {
                     return Padding(
                       padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                      child: Row(
+                      child: Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
                           Text('共 ${excerpts.length} 条摘录', style: theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant)),
-                          const Spacer(),
                           TextButton.icon(
                             style: TextButton.styleFrom(visualDensity: VisualDensity.compact),
                             icon: const Icon(Icons.copy_outlined, size: 16),
@@ -599,7 +625,7 @@ class _ReaderCataloguePanelState extends State<ReaderCataloguePanel> with Single
               );
       default:
         final notes = RuleNotes.of(widget.aid);
-        final rules = ReplaceRules.all().where((r) => r.kind == RuleKind.highlight && notes.containsKey(r.id) && (r.aid.isEmpty || r.aid == widget.aid)).toList();
+        final rules = RuleNotes.forBook(widget.aid).toList();
         final openChars = widget.onOpenCharacters;
         body = rules.isEmpty
             ? ListView(
@@ -757,6 +783,7 @@ Future<void> showReaderTtsSheet(
   required ReaderPalette palette,
   required Color accent,
 }) {
+  tts.checkSleepTimer();
   const systemIntents = MethodChannel('ark/system_intents');
   final android = !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
   final sheetTheme = readerThemeData(Theme.of(context), palette, accent);

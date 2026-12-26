@@ -8,6 +8,7 @@ import 'package:ark_novel/models/cat_volume.dart';
 import 'package:ark_novel/models/content.dart';
 import 'package:ark_novel/next/cache.dart';
 import 'package:ark_novel/next/data.dart';
+import 'package:ark_novel/next/epub_codec.dart';
 import 'package:ark_novel/next/export_book.dart';
 import 'package:ark_novel/next/image_cache.dart';
 import 'package:flutter/material.dart';
@@ -42,6 +43,16 @@ String _imgCacheName(String rawUrl) {
   }
 
   return hash(0x811c9dc5) + hash(0x9747b28c);
+}
+
+class _MemoryImages extends Fake implements ImageStore {
+  final images = <String, Uint8List>{};
+
+  @override
+  Uint8List? peek(String rawUrl) => images[rawUrl];
+
+  @override
+  Future<Uint8List?> cached(String rawUrl) async => images[rawUrl];
 }
 
 void main() {
@@ -179,6 +190,84 @@ void main() {
     // 验证 onMemoryPressure 不抛异常
     store.onMemoryPressure();
     expect(_pngBytes().isNotEmpty, isTrue);
+  });
+
+  test('纯插图章拒绝损坏的磁盘和内存缓存，保留旧 EPUB，有效插图才计数', () async {
+    const bad = 'https://img.example.test/bad.jpg';
+    const good = 'https://img.example.test/good.png';
+    final dir = await Directory(p.join(supportDir.path, 'imgcache')).create();
+    final file = File(p.join(dir.path, _imgCacheName(bad)));
+    final dest = await File(p.join(tempDir.path, 'book.epub')).writeAsString('原文件');
+    final novel = NovelPage(
+      const Wenku8NovelDetail(
+        title: '测试', author: '作者', status: '完结', imgUrl: '', introduce: '', tags: [],
+        lastUpdate: '2026-01-01', heat: null, trending: null, isAnimated: false,
+      ),
+      [CatVolume(title: '第一卷', chapters: [CatChapter(title: '彩页', cid: '1')])],
+    );
+    final store = _MemoryImages();
+    await ChapterCache.put('b', '1', Content(text: ' ', images: [bad, good]));
+    Future<ExportFileResult> build({void Function(String, double?)? onProgress}) => ExportBook.buildToFile(
+      aid: 'b', novel: novel, format: ExportFormat.epub, imageStore: store, outputPath: dest.path,
+      onProgress: onProgress,
+    );
+    final missing = throwsA(isA<FormatException>().having((e) => e.message, '缺章', contains('彩页')));
+    for (final bytes in [utf8.encode('<html>login</html>'), _pngBytes().sublist(0, 33), _jpegBytes()]) {
+      await file.writeAsBytes(bytes);
+      await expectLater(build(), missing);
+      await file.delete();
+      store.images[bad] = bytes;
+      await expectLater(build(), missing);
+      store.images.clear();
+      expect(await dest.readAsString(), '原文件');
+      expect(tempDir.listSync().where((f) => f.path.endsWith('.tmp')), isEmpty);
+    }
+    await file.writeAsBytes(_pngBytes());
+    var replaced = false;
+    await expectLater(build(onProgress: (stage, _) {
+      if (stage.contains('1 / 1')) {
+        file.writeAsStringSync('corrupt');
+        replaced = true;
+      }
+    }), missing);
+    expect(replaced, isTrue);
+    expect(await dest.readAsString(), '原文件');
+    store.images[good] = _pngBytes();
+    expect((await build()).imageCount, 1);
+    final images = ZipDecoder().decodeBytes(await dest.readAsBytes()).files.where((e) => e.name.startsWith('OEBPS/images/'));
+    expect(images.single.name, 'OEBPS/images/img_0001_001.png');
+    expect(images.single.content, _pngBytes());
+    store.images.clear();
+    await file.writeAsBytes(_pngBytes());
+    expect((await build()).imageCount, 1);
+  });
+
+  test('EPUB 写入前复核磁盘、内存和文件字节，后缀和截断魔数都不能冒充图片', () async {
+    final dest = await File(p.join(tempDir.path, 'book.epub')).writeAsString('原文件');
+    final file = File(p.join(tempDir.path, 'bad.jpg'));
+    final missing = throwsA(isA<FormatException>().having((e) => e.message, '缺章', contains('彩页')));
+    for (final bad in [
+      Uint8List.fromList([1, 2, 3]),
+      utf8.encode('<html><svg></svg></html>'),
+      _pngBytes().sublist(0, 33),
+      _jpegBytes().sublist(0, 12),
+      utf8.encode('GIF89a'),
+      utf8.encode('RIFF0000WEBP'),
+    ]) {
+      await file.writeAsBytes(bad);
+      expect(detectImageFormatFromFile(file), isNull);
+      for (final chapter in [
+        EpubChapterData(title: '彩页', text: '', images: [(name: 'fake.jpg', bytes: bad)]),
+        EpubChapterData(title: '彩页', text: '', imageFiles: [EpubImageFile(name: 'fake.png', bytes: bad)]),
+        EpubChapterData(title: '彩页', text: '', imageFiles: [EpubImageFile(name: 'fake.gif', path: file.path)]),
+      ]) {
+        final volumes = [EpubVolumeData(title: '卷', chapters: [chapter])];
+        expect(() => EpubBuilder.build(title: '书', volumes: volumes), missing);
+        await expectLater(EpubBuilder.buildToFile(dest.path, title: '书', volumes: volumes), missing);
+        expect(await dest.readAsString(), '原文件');
+      }
+    }
+    expect(tempDir.listSync().where((f) => f.path.endsWith('.tmp')), isEmpty);
   });
 
   test('ExportBook.buildToFile 流式打包磁盘封面与插图（不读入主线程图片内存缓存）且 onProgress 节流生效', () async {
