@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.13.1](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.13.0...ark_novel-v1.13.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* 优化图片缓存、书架渲染性能、超分队列与字体头像校验 ([086b7e3](https://github.com/chenshi221/ark_novel/commit/086b7e35e88b1076301255224cab6ae014c21d9a))
+* 优化阅读器排版、翻页物理、滚动定位与插图加载 ([07925e1](https://github.com/chenshi221/ark_novel/commit/07925e16932974b01467d86181c091408fd80a19))
+* 修复原生窗口状态与超分内存、Windows 平台能力及功能页同步覆盖 ([dab912b](https://github.com/chenshi221/ark_novel/commit/dab912be457340d0d67f0683e539bdd9852215a6))
+* 修复阅读器高亮备注、书签、朗读、侧栏性能与跨平台交互 ([9a9f7cd](https://github.com/chenshi221/ark_novel/commit/9a9f7cdaf62262e358804ee40fe940d415b6a629))
+* 加固 WebDAV 同步合并、备份恢复校验、导出完整性与全书搜索 ([b92d2be](https://github.com/chenshi221/ark_novel/commit/b92d2be8e8ed399f5741727204e40a16c8f23d1d))
+* 加固网络账号隔离、Cookie 安全、目录缓存与解析容错 ([8af7fec](https://github.com/chenshi221/ark_novel/commit/8af7fec533780185ac0bf6c19960ff1bcc65a694))
+
 ## [1.13.0](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.12.1...ark_novel-v1.13.0) (2026-12-24)
 
 
