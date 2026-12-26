@@ -4,10 +4,11 @@ part of '../bookshelf_page.dart';
 /// 像音乐 App 的"正在播放"：底色取封面的色调，封面、书名、读到的章节，右边一个大的继续按钮。
 /// 往下滑书架时以纯 GPU 位移与透明度叠加收起（[hidden]），不改下方 TabBarView 高度避免整屏连续 relayout；设置里可以整个关掉。
 class _ResumeBar extends ConsumerWidget {
-  const _ResumeBar({required this.hidden, required this.onHeight});
+  const _ResumeBar({required this.hidden, required this.onHeight, required this.onOpen});
 
   final ValueListenable<bool> hidden;
   final ValueChanged<double> onHeight;
+  final void Function(String route, String aid) onOpen;
 
   static String _ago(DateTime t) {
     final d = DateTime.now().difference(t);
@@ -59,7 +60,7 @@ class _ResumeBar extends ConsumerWidget {
     final tint = ref.watch(coverColorProvider(cover)).value ?? savedCoverColor(cover) ?? kNeutralCoverColor;
     final theme = Theme.of(context);
     final radius = appPalettes[ref.watch(paletteProvider)].scene ? 6.0 : 16.0;
-    void open() => context.push(Routes.reader(h.aid, h.cid));
+    void open() => onOpen(Routes.reader(h.aid, h.cid), h.aid);
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
       child: AppPressScale(
@@ -76,7 +77,7 @@ class _ResumeBar extends ConsumerWidget {
           ),
         child: InkWell(
           onTap: open,
-          onLongPress: () => context.push(Routes.novel(h.aid)),
+          onLongPress: () => onOpen(Routes.novel(h.aid), h.aid),
           child: Stack(
             children: [
               Padding(

@@ -7,6 +7,7 @@ import '../cover_color.dart';
 import '../library.dart';
 import '../stats.dart';
 import '../text.dart';
+import '../updates.dart';
 import '../volumes.dart' show volumeChangeForProvider;
 import 'art.dart';
 import 'design.dart';
@@ -18,17 +19,43 @@ final _savedTags = FutureProvider.autoDispose.family<List<String>, String>((ref,
   return info?.tags ?? const [];
 });
 
+// 保存目录、同步已读和已知章数不一定触发卷封面通知。使用 Hive 替换后的列表引用，
+// 仅本书的章数发生变化时才让全库 updates:known 写入触发刷新。
+final shelfBookDataProvider = Provider.autoDispose.family<({Object? catalogue, Object? read, int known}), String>((ref, aid) {
+  if (!Hive.isBoxOpen('session')) return (catalogue: null, read: null, known: 0);
+  final box = Hive.box('session');
+  final known = UpdateStore.known(aid);
+  final volumesKey = 'vols:$aid', readKey = 'read:$aid';
+  final changes = box.watch().listen((event) {
+    final key = event.key;
+    if (key == volumesKey || key == readKey || (key == 'updates:known' && UpdateStore.known(aid) != known)) ref.invalidateSelf();
+  });
+  ref.onDispose(changes.cancel);
+  return (catalogue: box.get(volumesKey), read: box.get(readKey), known: known);
+});
+
 class BookSpineJacket extends ConsumerWidget {
-  const BookSpineJacket({super.key, required this.book, required this.coverOf, required this.volumeCount, required this.unread});
+  const BookSpineJacket({
+    super.key,
+    required this.book,
+    required this.coverOf,
+    this.volumeCount = 0,
+    this.unread = false,
+    this.volumeCountOf,
+    this.unreadOf,
+  });
 
   final LibBook book;
   final String Function(LibBook) coverOf;
   final int volumeCount;
   final bool unread;
+  final int Function(LibBook)? volumeCountOf;
+  final int Function(LibBook)? unreadOf;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     ref.watch(volumeChangeForProvider(book.aid));
+    ref.watch(shelfBookDataProvider(book.aid));
     final url = coverOf(book);
     final cover = url.isEmpty ? null : ref.watch(coverColorProvider(url)).value ?? savedCoverColor(url);
     final tags = ref.watch(_savedTags(book.aid)).value;
@@ -45,8 +72,8 @@ class BookSpineJacket extends ConsumerWidget {
       author: author ?? '',
       design: design,
       done: book.done,
-      volumeCount: volumeCount,
-      unread: unread,
+      volumeCount: volumeCountOf?.call(book) ?? volumeCount,
+      unread: unreadOf == null ? unread : unreadOf!(book) > 0,
     );
   }
 }

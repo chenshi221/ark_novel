@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -7,6 +6,7 @@ import 'dart:ui' as ui;
 
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/painting.dart' show PaintingBinding;
 import 'package:flutter/services.dart';
 import 'package:flutter_image_compress/flutter_image_compress.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -32,6 +32,29 @@ class _ImageChallenge {
   late final Future<Uint8List?> result;
 }
 
+enum _ImageSource { original, sr, thumbnail }
+
+/// 旧请求持有启动代次，只向后查找此后删除的 URL。任务结束后旧代次与删除记录一起回收。
+class _ImageGeneration {
+  _ImageGeneration(this.number);
+
+  final int number;
+  Set<String> removed = const {};
+  _ImageGeneration? next;
+
+  _ImageGeneration invalidate(Set<String> urls) {
+    removed = urls;
+    return next = _ImageGeneration(number + 1);
+  }
+
+  bool includes(String url) {
+    for (var g = this; g.next != null; g = g.next!) {
+      if (g.removed.contains(url)) return false;
+    }
+    return true;
+  }
+}
+
 /// 图片缓存：内存里最多留 [_memBytes] 字节（LRU），磁盘上长期保留，断网后封面和插图还能显示。
 /// 网页预览不用它（直接走转发程序）。
 class ImageStore {
@@ -54,7 +77,6 @@ class ImageStore {
   final _inflight = <String, Future<Uint8List>>{};
   final _inflightRefs = <String, int>{}; // 同一规范 URL 并发订阅计数，全部取消且未 pinned 才中止下载
   final _cancelTokens = <String, CancelToken>{};
-  final _cancelled = <String>{};
   final _thumbInflight = <String, Future<Uint8List>>{};
   final _thumbInflightRefs = <String, int>{};
   final _thumbRequests = <String, Object>{};
@@ -73,9 +95,95 @@ class ImageStore {
 
   // 缩略图构建并发信号量（最多同时 2 张解码/裁切/压缩）
   final _thumbSlots = _ImageSlots(2);
+  // 只限制本地原图读入与等待压缩的数量，网络等待由 _slot 管理。
+  final _thumbSources = _ImageSlots(maxNet);
+
+  // 记录失效时的代次。普通读取、预热和取消都不为 URL 分配版本条目。
+  var _generation = _ImageGeneration(0);
+  int _clearedAt = 0;
+  final _decoded = <Object, (String, Object)>{};
+  // 弱关联字节的实际来源，缩略图回退原图时仍能区分，解码键不持有图片字节。
+  final _sources = Expando<_ImageSource>();
+  int _decodeRegistrations = 0;
+  Future<void>? _removing;
+  final _writes = <Future<void>>{};
+
+  bool _current(String url, _ImageGeneration generation) => generation.number >= _clearedAt && generation.includes(url);
+
+  /// 预热的异步间隙可能清过缓存或切换了原图/超分。只为本次请求保留代次。
+  bool Function() decodeGuard(String rawUrl) {
+    final url = _norm(rawUrl);
+    final generation = _generation;
+    final sr = _srShown(rawUrl, url);
+    return () => _current(url, generation) && sr == _srShown(rawUrl, url);
+  }
+
+  void _check(String url, _ImageGeneration generation) {
+    if (!_current(url, generation)) throw const ImageCancelled();
+  }
+
+  // 清理等待已开始的原子替换完成，新读取等清理结束。网络、压缩和不同图片写盘仍可并行。
+  Future<void> _deleteAfterWrites(Future<void> Function() delete) {
+    final previous = _removing;
+    final writes = [..._writes];
+    late final Future<void> task;
+    task = Future.wait([?previous, ...writes].map((f) => f.catchError((Object _) {}))).then((_) => delete()).whenComplete(() {
+      if (identical(_removing, task)) _removing = null;
+    });
+    return _removing = task;
+  }
+
+  Future<void> _write(File file, Uint8List bytes, void Function() check, {VoidCallback? onWritten}) async {
+    Future<void> persist() async {
+      check();
+      await file.parent.create(recursive: true);
+      check();
+      await writeFileAtomic(file, bytes);
+      // 改名后即使请求被取消也要登记，保证等待本次写入的删除能看到文件。
+      onWritten?.call();
+    }
+    final write = persist();
+    _writes.add(write);
+    try {
+      await write;
+    } finally {
+      _writes.remove(write);
+    }
+    check();
+  }
+
+  VoidCallback trackDecode(String rawUrl, Object key) => trackImageDecode(rawUrl, key).purge;
+
+  /// 在取字节前登记解码键，实际开始解码时再记录来源，避免按后来的超分状态误删原图。
+  ({ValueChanged<Uint8List> decoding, VoidCallback purge}) trackImageDecode(String rawUrl, Object key, {bool thumbnail = false}) {
+    final url = _norm(rawUrl);
+    final generation = _generation;
+    if (++_decodeRegistrations % 64 == 0) {
+      final cache = PaintingBinding.instance.imageCache;
+      _decoded.removeWhere((k, _) => cache.statusForKey(k).untracked);
+    }
+    final request = Object();
+    _decoded[key] = (url, request);
+    var source = thumbnail ? _ImageSource.thumbnail : _srShown(rawUrl, url) ? _ImageSource.sr : _ImageSource.original;
+    return (
+      decoding: (bytes) => source = _sources[bytes] ?? source,
+      purge: () {
+        if (_current(url, generation) && identical(_decoded[key]?.$2, request)) _remove({url}, source).ignore();
+      },
+    );
+  }
+
+  void _evictDecoded(Set<String>? urls) {
+    _decoded.removeWhere((key, entry) {
+      if (urls != null && !urls.contains(entry.$1)) return false;
+      PaintingBinding.instance.imageCache.evict(key);
+      return true;
+    });
+  }
 
   // imgthumb/ 目录按 baseName 索引的内存缓存，避免 remove() 每次全扫目录
   Map<String, Set<String>>? _thumbIndex;
+  Map<String, Set<String>>? _scanningThumbIndex;
   Future<Map<String, Set<String>>>? _thumbIndexFuture;
 
   // 本次运行已触碰过的文件路径集合，避免反复触发 File.lastModified() syscall
@@ -160,7 +268,7 @@ class ImageStore {
   /// 缩略图是否已烘焙裁剪框（无裁剪框或成功裁切压缩的缩略图均为 true；仅解码回退原图时为 false）。
   bool isThumbBaked(String rawUrl) => splitCrop(rawUrl).crop == null || !_unbakedThumbs.contains(thumbKey(rawUrl));
 
-  /// 同步查询书架缩略图内存缓存（独立 16 MB LRU）。
+  /// 同步查询书架缩略图内存缓存（独立 6 MB LRU）。
   Uint8List? peekThumb(String rawUrl) => rawUrl.isEmpty ? null : _hitThumb(thumbKey(rawUrl));
 
   /// 仅从内存与本地 `imgthumb/` 磁盘缓存读取缩略图，不联网也不触发原图压缩烘焙。
@@ -170,11 +278,13 @@ class ImageStore {
     final key = thumbKey(rawUrl);
     final hit = _hitThumb(key);
     if (hit != null) return hit;
+    final generation = _generation;
+    if (_removing != null) await _removing;
     final dir = await _thumbDir();
     final file = File(p.join(dir.path, _thumbFileName(normUrl, key)));
     if (!await file.exists()) return null;
     final bytes = await file.readAsBytes();
-    if (!isValidImageBytes(bytes)) return null;
+    if (!_current(normUrl, generation) || !isValidImageBytes(bytes)) return null;
     _recentNetworkHits.remove(normUrl);
     _unbakedThumbs.remove(key);
     _putThumb(key, bytes);
@@ -188,11 +298,19 @@ class ImageStore {
     final key = thumbKey(rawUrl, sr: skipSr ? false : null);
     if (forceRetry) clearNegativeCache(rawUrl);
     final hit = _hitThumb(key);
-    if (hit != null) return Future.value(hit);
+    if (hit != null) {
+      if (!skipSr) ensureSr(rawUrl);
+      return Future.value(hit);
+    }
     final running = _thumbInflight[key];
     if (running != null) {
       _thumbInflightRefs[key] = (_thumbInflightRefs[key] ?? 0) + 1;
       if (!lowPriority) _bump(_norm(rawUrl));
+      if (!skipSr) {
+        running.then((_) {
+          if (_thumbMem.containsKey(key)) ensureSr(rawUrl);
+        }).ignore();
+      }
       return running;
     }
     _thumbInflightRefs[key] = 1;
@@ -214,8 +332,20 @@ class ImageStore {
       loadThumb(rawUrl, lowPriority: lowPriority, forceRetry: forceRetry, skipSr: skipSr);
 
   /// 取消一次缩略图订阅；仅当该缩略图无其他订阅者时释放底层网络请求。
-  void cancelThumb(String rawUrl) {
-    final key = thumbKey(rawUrl);
+  void cancelThumb(String rawUrl) => _cancelThumbKey(thumbKey(rawUrl));
+
+  /// 只退订此刻的请求。即使超分状态切换或同地址已重新排队，也不影响新请求。
+  VoidCallback cancellationFor(String rawUrl, {required bool thumbnail}) {
+    final key = thumbnail ? thumbKey(rawUrl) : _norm(rawUrl);
+    final requests = thumbnail ? _thumbInflight : _inflight;
+    final pending = requests[key];
+    return () {
+      if (pending == null || !identical(requests[key], pending)) return;
+      thumbnail ? _cancelThumbKey(key) : cancel(rawUrl);
+    };
+  }
+
+  void _cancelThumbKey(String key) {
     if (!_thumbInflight.containsKey(key)) return;
     final left = (_thumbInflightRefs[key] ?? 1) - 1;
     if (left > 0) {
@@ -228,7 +358,11 @@ class ImageStore {
   void _invalidateThumb(String key) {
     _thumbInflightRefs.remove(key);
     _thumbInflight.remove(key);
-    _thumbRequests.remove(key);
+    final request = _thumbRequests.remove(key);
+    if (request != null) {
+      _thumbSources.cancel(request);
+      _thumbSlots.cancel(request);
+    }
     if (_thumbCalledLoad.remove(key)) {
       cancel(key);
     }
@@ -237,7 +371,7 @@ class ImageStore {
   Future<Map<String, Set<String>>> _ensureThumbIndex(Directory thumbDir) {
     if (_thumbIndex case final idx?) return Future.value(idx);
     return _thumbIndexFuture ??= () async {
-      final map = <String, Set<String>>{};
+      final map = _scanningThumbIndex = <String, Set<String>>{};
       if (await thumbDir.exists()) {
         await for (final f in thumbDir.list()) {
           if (f is! File || _isTemp(f)) continue;
@@ -248,22 +382,29 @@ class ImageStore {
         }
       }
       return _thumbIndex ??= map;
-    }().whenComplete(() => _thumbIndexFuture = null);
+    }().whenComplete(() {
+      _scanningThumbIndex = null;
+      _thumbIndexFuture = null;
+    });
   }
 
   void _indexThumbFile(String normUrl, String fileName) {
-    final idx = _thumbIndex;
+    final idx = _thumbIndex ?? _scanningThumbIndex;
     if (idx == null) return;
     (idx[_name(normUrl)] ??= <String>{}).add(fileName);
   }
 
   Future<Uint8List> _fetchThumb(String rawUrl, String key, Object request, {required bool lowPriority, bool forceRetry = false, bool skipSr = false}) async {
+    final (:url, :crop) = splitCrop(rawUrl);
+    final normUrl = url.replaceFirst('http://', 'https://');
+    final generation = _generation;
     void checkCurrent() {
+      _check(normUrl, generation);
       if (!identical(_thumbRequests[key], request)) throw const ImageCancelled();
     }
 
-    final (:url, :crop) = splitCrop(rawUrl);
-    final normUrl = url.replaceFirst('http://', 'https://');
+    if (_removing != null) await _removing;
+    checkCurrent();
     final dir = await _thumbDir();
     final file = File(p.join(dir.path, _thumbFileName(normUrl, key)));
     if (await file.exists()) {
@@ -274,67 +415,78 @@ class ImageStore {
         _unbakedThumbs.remove(key);
         _putThumb(key, bytes);
         _touch(file).ignore();
-        if (!skipSr && srSupported && (_autoSr(normUrl) || wantsSr(rawUrl)) && _srDone == null) {
-          warmSrIndex().ignore();
-        }
+        if (!skipSr) ensureSr(rawUrl);
         return bytes;
       }
       try {
         await file.delete();
       } catch (_) {}
     }
-    // 下载原图走网络队列（最多 [maxNet] 张、可见图优先），只把超分和解码裁切压缩放进 2 个名额的缩略图队列；
-    // 下载也占这 2 个名额的话，首屏封面同时只能下 2 张，某张图要过盾时还会把队列堵住几十秒。
+    checkCurrent();
+    Future<Uint8List> build(Uint8List orig) {
+      checkCurrent();
+      return _thumbSlots.run(() async {
+        checkCurrent();
+        final source = (!skipSr && srSupported) ? await _srOr(rawUrl, orig, generation) : orig;
+        checkCurrent();
+        final effectiveKey = thumbKey(rawUrl, sr: _sources[source] == _ImageSource.sr);
+        if (effectiveKey != key) {
+          final hit = _hitThumb(effectiveKey);
+          if (hit != null) return hit;
+          final ef = File(p.join(dir.path, _thumbFileName(normUrl, effectiveKey)));
+          if (await ef.exists()) {
+            final eb = await ef.readAsBytes();
+            checkCurrent();
+            if (isValidImageBytes(eb)) {
+              _unbakedThumbs.remove(effectiveKey);
+              _putThumb(effectiveKey, eb);
+              _touch(ef).ignore();
+              return eb;
+            }
+            try {
+              await ef.delete();
+            } catch (_) {}
+          }
+        }
+        checkCurrent();
+        final result = await _buildThumbnail(source, crop);
+        checkCurrent();
+        if (result.baked || crop == null) {
+          _unbakedThumbs.remove(effectiveKey);
+          final outName = _thumbFileName(normUrl, effectiveKey);
+          final outFile = File(p.join(dir.path, outName));
+          await _write(outFile, result.bytes, checkCurrent, onWritten: () => _indexThumbFile(normUrl, outName));
+          checkCurrent();
+          _bytesWrittenSinceTrim += result.bytes.length;
+          _putThumb(effectiveKey, result.bytes);
+        } else {
+          _unbakedThumbs.add(effectiveKey);
+        }
+        return result.bytes;
+      }, request: request);
+    }
+
+    // 本地命中只排读盘和压缩。未命中先释放读盘名额，再排普通 HTTP 队列；
+    // 同域名的过盾等待不占任一名额，也不会让一次快滑把所有磁盘原图同时读入。
+    Future<Uint8List?> fromLocal() => _thumbSources.run<Uint8List?>(() async {
+      checkCurrent();
+      final bytes = _hit(normUrl) ?? await _readLocal(normUrl, generation);
+      checkCurrent();
+      if (bytes == null) return null;
+      return build(bytes);
+    }, request: request);
+    final local = await fromLocal();
+    if (local != null) return local;
     checkCurrent();
     _thumbCalledLoad.add(key);
-    final Uint8List orig;
     try {
-      orig = await _load(normUrl, lowPriority: lowPriority, forceRetry: forceRetry);
+      await _load(normUrl, lowPriority: lowPriority, forceRetry: forceRetry);
     } finally {
       if (identical(_thumbRequests[key], request)) _thumbCalledLoad.remove(key);
     }
-    return _thumbSlots.run(() async {
-      checkCurrent();
-      final source = (!skipSr && srSupported) ? await _srOr(rawUrl, orig) : orig;
-      checkCurrent();
-      final effectiveKey = skipSr ? key : thumbKey(rawUrl);
-      if (effectiveKey != key) {
-        final hit = _hitThumb(effectiveKey);
-        if (hit != null) return hit;
-        final ef = File(p.join(dir.path, _thumbFileName(normUrl, effectiveKey)));
-        if (await ef.exists()) {
-          final eb = await ef.readAsBytes();
-          checkCurrent();
-          if (isValidImageBytes(eb)) {
-            _unbakedThumbs.remove(effectiveKey);
-            _putThumb(effectiveKey, eb);
-            _touch(ef).ignore();
-            return eb;
-          }
-          try {
-            await ef.delete();
-          } catch (_) {}
-        }
-      }
-      checkCurrent();
-      final result = await _buildThumbnail(source, crop);
-      checkCurrent();
-      if (result.baked || crop == null) {
-        _unbakedThumbs.remove(effectiveKey);
-        await dir.create(recursive: true);
-        checkCurrent();
-        final outName = _thumbFileName(normUrl, effectiveKey);
-        final outFile = File(p.join(dir.path, outName));
-        await writeFileAtomic(outFile, result.bytes);
-        checkCurrent();
-        _bytesWrittenSinceTrim += result.bytes.length;
-        _indexThumbFile(normUrl, outName);
-        _putThumb(effectiveKey, result.bytes);
-      } else {
-        _unbakedThumbs.add(effectiveKey);
-      }
-      return result.bytes;
-    });
+    // 下载完成只排 URL，轮到压缩时从 LRU 或磁盘取回，避免等待期间持有大量原图。
+    checkCurrent();
+    return await fromLocal() ?? (throw const ImageCancelled());
   }
 
   /// 内存里有就直接给（同步），没有返回 null。放大过清晰度的图给放大后的（还没读进内存时返回 null，免得先闪一下原图）。
@@ -349,16 +501,22 @@ class ImageStore {
   /// 按优先级加载原图字节（保持 [load] 签名不变以兼容现有测试桩）。
   /// [forceRetry] 绕过内存负缓存；[skipSr] 为 true 时直接返回原图且不触发超分。
   Future<Uint8List> loadWithPriority(String rawUrl, {bool lowPriority = false, bool forceRetry = false, bool skipSr = false}) async {
+    final generation = _generation;
     final bytes = await _load(rawUrl, lowPriority: lowPriority, forceRetry: forceRetry);
-    return (!skipSr && srSupported) ? _srOr(rawUrl, bytes) : bytes;
+    _check(_norm(rawUrl), generation);
+    return (!skipSr && srSupported) ? _srOr(rawUrl, bytes, generation) : bytes;
   }
 
   /// 清除指定图片（或全部图片）的确定性失败负缓存，用于显式重试。
   void clearNegativeCache([String? rawUrl]) {
     if (rawUrl == null || rawUrl.isEmpty) {
       _negCache.clear();
+      _srFailed.clear();
     } else {
-      _negCache.remove(_norm(rawUrl));
+      final url = _norm(rawUrl);
+      _negCache.remove(url);
+      _srFailed.remove(url);
+      _srFailed.remove('$url#sr');
     }
   }
 
@@ -387,9 +545,8 @@ class ImageStore {
   /// 原图字节（不管清晰度）
   Future<Uint8List> _load(String rawUrl, {bool lowPriority = false, bool fromPrefetch = false, bool forceRetry = false}) {
     final url = _norm(rawUrl);
-    _cancelled.remove(url);
     if (forceRetry) {
-      _negCache.remove(url);
+      clearNegativeCache(url);
     } else if (_negCache[url] case final neg?) {
       if (DateTime.now().difference(neg.$1) < _negCacheTtl) {
         final status = neg.$2;
@@ -426,9 +583,6 @@ class ImageStore {
         _inflightRefs.remove(url);
         _cancelTokens.remove(url);
         _disallowChallenge.remove(url);
-        _cancelled.remove(url);
-      } else if (!_inflight.containsKey(url)) {
-        _cancelled.remove(url);
       }
     });
     return _inflight[url] = f;
@@ -437,19 +591,38 @@ class ImageStore {
   /// 显式下载时绕过失败负缓存并保证原图存在磁盘上，内存命中也补回被清理的文件。
   Future<void> ensureOffline(String rawUrl) async {
     final url = _norm(rawUrl);
-    final file = File(p.join((await _cacheDir()).path, _name(url)));
+    final generation = _generation;
     final bytes = await _load(url, lowPriority: true, forceRetry: true);
-    if (!await file.exists()) {
-      await file.parent.create(recursive: true);
-      await writeFileAtomic(file, bytes);
+    final file = File(p.join((await _cacheDir()).path, _name(url)));
+    _check(url, generation);
+    if (!await file.exists()) await _write(file, bytes, () => _check(url, generation));
+  }
+
+  Future<Uint8List?> _readLocal(String url, _ImageGeneration generation, {bool sr = false}) async {
+    if (_removing != null) await _removing;
+    if (!_current(url, generation)) return null;
+    final key = sr ? '$url#sr' : url;
+    final hit = _hit(key);
+    if (hit != null) return hit;
+    final dir = await (sr ? _srDir() : _cacheDir());
+    final file = File(p.join(dir.path, _name(url)));
+    try {
+      if (!await file.exists()) return null;
+      final bytes = await file.readAsBytes();
+      if (!_current(url, generation) || !isValidImageBytes(bytes)) return null;
+      _put(key, bytes);
+      _recentNetworkHits.remove(url);
+      _touch(file).ignore();
+      return bytes;
+    } on PathNotFoundException {
+      return null;
     }
   }
 
-  /// 已经存在本机的图（内存或磁盘），没有返回 null，不联网
-  Future<Uint8List?> cached(String rawUrl) async {
+  /// 已经存在本机的图（内存或磁盘），没有返回 null，不联网。只读当前显示的变体。
+  Future<Uint8List?> cached(String rawUrl) {
     final url = _norm(rawUrl);
-    final f = File(p.join((await _cacheDir()).path, _name(url)));
-    return peek(url) ?? (await f.exists() ? await f.readAsBytes() : null);
+    return _readLocal(url, _generation, sr: _srShown(rawUrl, url));
   }
 
   /// 预取一整章的插图：排入低优先级队列，不抢占可见封面/图片；正要看的那张会提升到高优队尾（见 [_bump]）。
@@ -475,6 +648,7 @@ class ImageStore {
         _prefetchQueue.remove(url);
         final request = _pinned[url];
         try {
+          if (_removing != null) await _removing;
           // 已离线的插图仅检查存在性，留给进入视口的控件读取、校验与解码。
           final file = File(p.join((await _cacheDir()).path, _name(url)));
           if (!await file.exists() && identical(request, _pinned[url])) {
@@ -512,10 +686,11 @@ class ImageStore {
   /// 本地缓存文件的路径（没缓存就先下载）：给通知栏封面这种只认文件的地方用
   Future<String> path(String rawUrl) async {
     final url = _norm(rawUrl);
-    await load(url);
-    // 内存里有、磁盘上的文件却可能已经被清理掉了：补写一份，别给出不存在的路径
+    final generation = _generation;
+    final bytes = await _load(url);
     final file = File(p.join((await _cacheDir()).path, _name(url)));
-    if (!await file.exists()) await writeFileAtomic(file, await _load(url));
+    _check(url, generation);
+    if (!await file.exists()) await _write(file, bytes, () => _check(url, generation));
     return file.path;
   }
 
@@ -548,6 +723,7 @@ class ImageStore {
   void _abortInflight(String url) {
     final c = _highWaiting.remove(url) ?? _lowWaiting.remove(url);
     final token = _cancelTokens.remove(url);
+    _disallowChallenge.remove(url);
     _inflightRefs.remove(url);
     if (c != null) {
       token?.cancel();
@@ -556,7 +732,6 @@ class ImageStore {
       return;
     }
     if (_inflight.remove(url) != null) {
-      _cancelled.add(url);
       if (token != null && !token.isCancelled) token.cancel('ImageStore.cancel');
     }
   }
@@ -678,10 +853,19 @@ class ImageStore {
   }
 
   Future<Uint8List> _fetch(String url, {bool lowPriority = false, required CancelToken cancelToken}) async {
+    final generation = _generation;
+    void checkCurrent() {
+      _check(url, generation);
+      if (cancelToken.isCancelled) throw const ImageCancelled();
+    }
+
+    if (_removing != null) await _removing;
+    checkCurrent();
     final file = File(p.join((await _cacheDir()).path, _name(url)));
     Uint8List? cachedBytes;
     if (await file.exists()) {
       final read = await file.readAsBytes();
+      checkCurrent();
       if (isValidImageBytes(read)) {
         cachedBytes = read;
       } else {
@@ -690,15 +874,13 @@ class ImageStore {
         } catch (_) {}
       }
     }
+    checkCurrent();
     final Uint8List bytes;
     if (cachedBytes != null) {
       bytes = cachedBytes;
       _recentNetworkHits.remove(url);
       _touch(file).ignore();
     } else {
-      if (cancelToken.isCancelled || (_cancelled.remove(url) && !_pinned.containsKey(url))) {
-        throw const ImageCancelled();
-      }
       List<int>? data;
       Object? primaryErr;
       Object? altErr;
@@ -732,6 +914,7 @@ class ImageStore {
       } finally {
         _release();
       }
+      checkCurrent();
       if (data == null) {
         final challenge = _disallowChallenge.contains(url) ? null : _ref.read(imageChallengeProvider);
         if (challenge == null) {
@@ -759,6 +942,7 @@ class ImageStore {
           throw err;
         }
       }
+      checkCurrent();
       final rawBytes = data is Uint8List ? data : Uint8List.fromList(data);
       if (!isValidImageBytes(rawBytes)) {
         final err = StateError('invalid image response');
@@ -767,8 +951,8 @@ class ImageStore {
       }
       _negCache.remove(url);
       bytes = await shrinkImage(rawBytes);
-      await file.parent.create(recursive: true); // 下载期间可能清空了缓存目录
-      await writeFileAtomic(file, bytes);
+      await _write(file, bytes, checkCurrent);
+      checkCurrent();
       _bytesWrittenSinceTrim += bytes.length;
       _recentNetworkHits.remove(url);
       _recentNetworkHits.add(url);
@@ -779,6 +963,7 @@ class ImageStore {
   }
 
   void _put(String key, Uint8List bytes) {
+    _sources[bytes] = key.endsWith('#sr') ? _ImageSource.sr : _ImageSource.original;
     _memUsed -= _mem.remove(key)?.length ?? 0;
     if (bytes.length > _memBytes) return;
     _memUsed += bytes.length;
@@ -789,6 +974,7 @@ class ImageStore {
   }
 
   void _putThumb(String key, Uint8List bytes) {
+    _sources[bytes] ??= _ImageSource.thumbnail;
     _thumbMemUsed -= _thumbMem.remove(key)?.length ?? 0;
     if (bytes.length > _thumbMemBytes) return;
     _thumbMemUsed += bytes.length;
@@ -802,7 +988,10 @@ class ImageStore {
   // 自动模式放大书架上的书的封面里长边不到 600 像素的（文库的小封面、Bangumi 的老封面），手动模式只放大地址带 `#sr` 的（框封面时选的）。
   // 放大好的存在 imgsr 目录，文件名和原图一样；不归图片缓存的清理管，清空图片缓存时一起删。
 
-  static bool get srSupported => !kIsWeb && Platform.isAndroid;
+  @visibleForTesting
+  static bool? debugSrSupported;
+
+  static bool get srSupported => debugSrSupported ?? (!kIsWeb && Platform.isAndroid);
 
   static bool get _srAuto => Hive.isBoxOpen('session') && AppPrefs.read(P.coverSr, 1) == 0;
 
@@ -818,15 +1007,31 @@ class ImageStore {
   Directory? _srDirCache;
   Set<String>? _srDone; // 放大好的（原图文件名），第一次用到时从目录读
   Future<Set<String>>? _srIndexFuture;
-  final _srQueue = <String>[];
-  final _srSkip = <String>{}; // 不用放大（太大）或放大失败的，这次运行不再试
+  static const _autoSrLimit = 24;
+  final _srQueue = <String>{}; // 自动任务只保留最近的候选，手动任务独立排队、优先执行。
+  final _srManual = <String>{};
+  String? _activeSr;
+  final _srTooLarge = <String>{};
+  final _srFailed = <String>{};
   bool _srRunning = false;
   final _srAllowed = <String>{}; // 自动模式能放大的：书架上的书的封面（取封面时记下）
+
+  /// 预解码只读版本，不创建没有订阅者的通知器。
+  int srVersionFor(String rawUrl) {
+    final url = _norm(rawUrl);
+    return _srUrlNotifiers[url]?.value ?? (_srShown(rawUrl, url) ? 1 : 0);
+  }
+
+  @visibleForTesting
+  int get debugSrNotifierCount => _srUrlNotifiers.length;
+
+  @visibleForTesting
+  int get debugBackgroundRequestCount => _disallowChallenge.length;
 
   /// 按图片地址获取局部超分版本号通知器（仅该图超分完成或全局模式切换时递增）。
   ValueNotifier<int> srNotifierFor(String rawUrl) {
     final url = _norm(rawUrl);
-    return _srUrlNotifiers.putIfAbsent(url, _UrlSrNotifier.new);
+    return _srUrlNotifiers.putIfAbsent(url, () => _UrlSrNotifier(srVersionFor(rawUrl)));
   }
 
   void _releaseSrNotifierIfUnused(String rawUrl) {
@@ -840,6 +1045,7 @@ class ImageStore {
 
   void _onGlobalSrVersion() {
     if (_inSingleSrNotify) return;
+    if (!_srAuto) _srQueue.clear();
     for (final n in _srUrlNotifiers.values.toList()) {
       n.value++;
     }
@@ -859,10 +1065,7 @@ class ImageStore {
   void notifySrModeChanged() => srVersion.value++;
 
   void dispose() {
-    for (final key in _thumbRequests.keys.toList()) {
-      _invalidateThumb(key);
-    }
-    cancelPrefetch();
+    _cancelAll();
     srVersion.removeListener(_onGlobalSrVersion);
     srVersion.dispose();
     for (final n in _srUrlNotifiers.values) {
@@ -896,8 +1099,14 @@ class ImageStore {
 
   Future<Set<String>> _srIndex() {
     if (_srDone case final done?) return Future.value(done);
+    final generation = _generation;
     return _srIndexFuture ??= () async {
-      final names = {await for (final f in (await _srDir()).list()) if (f is File) p.basename(f.path)};
+      if (_removing != null) await _removing;
+      final names = {await for (final f in (await _srDir()).list()) if (f is File && !_isTemp(f)) p.basename(f.path)};
+      if (generation.number < _clearedAt) throw const ImageCancelled();
+      for (var g = generation; g.next != null; g = g.next!) {
+        names.removeAll(g.removed.map(_name));
+      }
       _srDone ??= names;
       if (names.isNotEmpty) {
         for (final entry in _srUrlNotifiers.entries.toList()) {
@@ -911,35 +1120,53 @@ class ImageStore {
         }
       }
       return _srDone!;
-    }().whenComplete(() => _srIndexFuture = null);
+    }().whenComplete(() {
+      if (generation.number >= _clearedAt) _srIndexFuture = null;
+    });
   }
 
   bool _srShown(String raw, String url) => srSupported && (_autoSr(url) || wantsSr(raw)) && (_srDone?.contains(_name(url)) ?? false);
 
-  Future<Uint8List> _srOr(String raw, Uint8List orig) async {
-    final manual = wantsSr(raw);
+  /// 展示命中普通缩略图或 Flutter 解码缓存时，也要检查超分。手动请求可提升已排队的自动任务。
+  void ensureSr(String raw) {
+    if (!srSupported || raw.isEmpty) return;
     final url = _norm(raw);
-    if (!_autoSr(url) && !manual) return orig;
+    if (_srDone?.contains(_name(url)) ?? false) return;
+    if (wantsSr(raw)) {
+      // 自动任务失败不阻止手动选择。一次手动请求只调用一次原生接口，显式重试再清除失败记录。
+      _srFailed.remove(url);
+      if (_srFailed.contains('$url#sr')) return;
+      _srQueue.remove(url);
+      _srManual.add(url);
+    } else {
+      if (!_autoSr(url) || _srTooLarge.contains(url) || _srFailed.contains(url) || _srManual.contains(url) || _activeSr == url) return;
+      _srQueue.remove(url);
+      _srQueue.add(url);
+      if (_srQueue.length > _autoSrLimit) _srQueue.remove(_srQueue.first);
+    }
+    _pumpSr().ignore();
+  }
+
+  Future<Uint8List> _srOr(String raw, Uint8List orig, _ImageGeneration generation) async {
+    final url = _norm(raw);
+    if (!_autoSr(url) && !wantsSr(raw)) return orig;
     final name = _name(url);
     final done = await _srIndex();
+    _check(url, generation);
     if (done.contains(name)) {
       final hit = _hit('$url#sr');
       if (hit != null) return hit;
       final f = File(p.join((await _srDir()).path, name));
       if (await f.exists()) {
         final b = await f.readAsBytes();
+        _check(url, generation);
         _put('$url#sr', b);
         return b;
       }
+      _check(url, generation);
       done.remove(name);
     }
-    if (_srSkip.contains(url) || _srQueue.contains(url)) return orig;
-    if (!manual && (await imageSize(orig)).longestSide >= 600) {
-      _addBounded(_srSkip, url);
-      return orig;
-    }
-    _srQueue.add(url);
-    _pumpSr().ignore();
+    ensureSr(raw);
     return orig;
   }
 
@@ -957,7 +1184,7 @@ class ImageStore {
   /// 恢复后台超分队列；当计数归零且仍有待处理任务时自动续跑。
   void resumeSr() {
     if (_srPauseCount > 0) _srPauseCount--;
-    if (_srPauseCount == 0 && _srQueue.isNotEmpty) _pumpSr().ignore();
+    if (_srPauseCount == 0 && (_srQueue.isNotEmpty || _srManual.isNotEmpty)) _pumpSr().ignore();
   }
 
   /// 进入阅读页时调用（引用计数）：暂停后台封面超分，并将原图与缩略图内存缓存收缩至各不超过 2 MB（保留最新封面与插图，清理旧积压）。
@@ -980,18 +1207,58 @@ class ImageStore {
     if (_srRunning || _srPauseCount > 0) return;
     _srRunning = true;
     try {
-      while (_srQueue.isNotEmpty && _srPauseCount == 0) {
-        final url = _srQueue.removeAt(0);
+      while ((_srManual.isNotEmpty || _srQueue.isNotEmpty) && _srPauseCount == 0) {
+        final url = _srManual.firstOrNull ?? _srQueue.first;
+        _srQueue.remove(url);
+        _activeSr = url;
+        final generation = _generation;
+        void checkCurrent() {
+          _check(url, generation);
+          if (!_srManual.contains(url) && !_autoSr(url)) throw const ImageCancelled();
+        }
+        var upscaling = false;
+        var manual = false;
+        var retryAsManual = false;
         try {
-          final out = await _upscale.invokeMethod<Uint8List>('upscale', {'bytes': await _load(url)});
-          if (out == null) throw StateError('empty');
-          await writeFileAtomic(File(p.join((await _srDir()).path, _name(url))), out);
-          (await _srIndex()).add(_name(url));
+          checkCurrent();
+          final name = _name(url);
+          final done = await _srIndex();
+          checkCurrent();
+          if (done.contains(name)) continue;
+          // 自动任务不创建网络订阅。滑出窗口取消的请求、已淘汰的磁盘文件都不重新下载。
+          Uint8List? orig;
+          if (!_srManual.contains(url)) orig = await _readLocal(url, generation);
+          checkCurrent();
+          if (orig == null && _srManual.contains(url)) orig = await _load(url, lowPriority: true);
+          checkCurrent();
+          if (orig == null) continue;
+          if (!_srManual.contains(url)) {
+            final size = await imageSize(orig);
+            checkCurrent();
+            if (!_srManual.contains(url) && size.longestSide >= 600) {
+              _addBounded(_srTooLarge, url);
+              continue;
+            }
+          }
+          manual = _srManual.contains(url);
+          upscaling = true;
+          final out = await _upscale.invokeMethod<Uint8List>('upscale', {'bytes': orig});
+          checkCurrent();
+          if (out == null || !isValidImageBytes(out)) throw StateError('invalid upscale result');
+          await _write(File(p.join((await _srDir()).path, name)), out, checkCurrent);
+          checkCurrent();
+          done.add(name);
           _put('$url#sr', out);
           _notifySingleSr(url);
         } catch (e) {
-          debugPrint('upscale $url: $e');
-          _addBounded(_srSkip, url);
+          if (upscaling && e is! ImageCancelled && _current(url, generation)) {
+            debugPrint('upscale $url: $e');
+            retryAsManual = !manual && _srManual.contains(url);
+            if (!retryAsManual) _addBounded(_srFailed, manual ? '$url#sr' : url);
+          }
+        } finally {
+          _activeSr = null;
+          if (!retryAsManual && _current(url, generation)) _srManual.remove(url);
         }
       }
     } finally {
@@ -1000,8 +1267,10 @@ class ImageStore {
   }
 
   /// 把磁盘上已有的这些图按顺序读进内存（不联网），内存用到一半就停，免得把别的图挤掉。
-  /// [thumbnail] 为 true 时预热书架缩略图（独立 16 MB LRU），否则预热原图/已超分图。
+  /// [thumbnail] 为 true 时预热书架缩略图（独立 6 MB LRU），否则预热原图/已超分图。
   Future<void> warm(Iterable<String> urls, {bool thumbnail = false}) async {
+    final generation = _generation;
+    if (_removing != null) await _removing;
     if (thumbnail) {
       final dir = await _thumbDir();
       for (final raw in urls) {
@@ -1013,7 +1282,7 @@ class ImageStore {
         final f = File(p.join(dir.path, _thumbFileName(normUrl, key)));
         if (!await f.exists()) continue;
         final bytes = await f.readAsBytes();
-        if (!isValidImageBytes(bytes) || _thumbMem.containsKey(key)) continue;
+        if (!_current(normUrl, generation) || !isValidImageBytes(bytes) || _thumbMem.containsKey(key)) continue;
         _putThumb(key, bytes);
       }
       return;
@@ -1030,62 +1299,75 @@ class ImageStore {
       final f = sr ? File(p.join((srDir ??= await _srDir()).path, _name(url))) : File(p.join(dir.path, _name(url)));
       if (!await f.exists()) continue;
       final bytes = await f.readAsBytes();
-      if (!isValidImageBytes(bytes) || _mem.containsKey(memKey)) continue;
+      if (!_current(url, generation) || !isValidImageBytes(bytes) || _mem.containsKey(memKey)) continue;
       _put(memKey, bytes);
     }
   }
 
   /// 删掉这些图的缓存（内存、原图磁盘、超分磁盘与缩略图磁盘）
-  Future<void> remove(Iterable<String> urls) async {
+  Future<void> remove(Iterable<String> urls) {
     final normSet = {for (final raw in urls) if (raw.isNotEmpty) _norm(raw)};
+    return _remove(normSet, _ImageSource.original);
+  }
+
+  Future<void> _remove(Set<String> normSet, _ImageSource source) {
+    if (normSet.isEmpty) return Future.value();
+    _generation = _generation.invalidate(normSet);
+    for (final url in normSet) {
+      _pinned.remove(url);
+      _prefetchQueue.remove(url);
+      _abortInflight(url);
+      _srQueue.remove(url);
+      if (_activeSr == url) _activeSr = null;
+      _srManual.remove(url);
+      _srFailed.remove(url);
+      _srFailed.remove('$url#sr');
+      _srTooLarge.remove(url);
+      if (source != _ImageSource.thumbnail) {
+        _srDone?.remove(_name(url));
+        _memUsed -= _mem.remove('$url#sr')?.length ?? 0;
+      }
+      if (source == _ImageSource.original) _memUsed -= _mem.remove(url)?.length ?? 0;
+      _recentNetworkHits.remove(url);
+      _negCache.remove(url);
+    }
     for (final key in _thumbRequests.keys.where((key) => normSet.contains(_norm(key))).toList()) {
       _invalidateThumb(key);
     }
-    final dir = await _cacheDir();
-    final thumbDir = await _thumbDir();
-    final srDir = srSupported ? await _srDir() : null;
-    final baseNames = <String>{};
-    for (final url in normSet) {
-      final name = _name(url);
-      baseNames.add(name);
-      _memUsed -= _mem.remove(url)?.length ?? 0;
-      _memUsed -= _mem.remove('$url#sr')?.length ?? 0;
-      _recentNetworkHits.remove(url);
-      _negCache.remove(url);
-      _srDone?.remove(name);
-      final f = File(p.join(dir.path, name));
-      if (await f.exists()) {
-        _touchedSession.remove(f.path);
-        await f.delete();
-      }
-      if (srDir != null) {
-        final sf = File(p.join(srDir.path, name));
-        if (await sf.exists()) await sf.delete();
-      }
-    }
-    if (normSet.isEmpty) return;
     for (final k in _thumbMem.keys.where((k) => normSet.contains(_norm(k))).toList()) {
       _thumbMemUsed -= _thumbMem.remove(k)?.length ?? 0;
     }
     _unbakedThumbs.removeWhere((k) => normSet.contains(_norm(k)));
-    if (await thumbDir.exists()) {
+    _evictDecoded(normSet);
+    return _deleteAfterWrites(() async {
+      final dir = await _cacheDir();
+      final thumbDir = await _thumbDir();
+      final srDir = srSupported ? await _srDir() : null;
       final index = await _ensureThumbIndex(thumbDir);
-      for (final base in baseNames) {
-        final names = index.remove(base);
-        if (names == null || names.isEmpty) continue;
-        for (final name in names) {
-          final tf = File(p.join(thumbDir.path, name));
-          _touchedSession.remove(tf.path);
-          if (await tf.exists()) await tf.delete();
+      for (final url in normSet) {
+        final name = _name(url);
+        final files = [
+          if (source == _ImageSource.original) File(p.join(dir.path, name)),
+          if (srDir != null && source != _ImageSource.thumbnail) File(p.join(srDir.path, name)),
+          for (final thumb in index.remove(name) ?? const <String>{}) File(p.join(thumbDir.path, thumb)),
+        ];
+        for (final file in files) {
+          _touchedSession.remove(file.path);
+          if (await file.exists()) await file.delete();
         }
       }
-    }
+    });
   }
 
   /// 以前缓存的图在后台按现在的标准压一遍（每次调高压缩程度后做一次），一张一张来，压完一张存一张，保留原来的修改时间（清理时按它排先后）。
   Future<void> shrinkOld() async {
     final box = Hive.box('session');
     if (box.get('imgShrunk2') == true) return;
+    final generation = _generation;
+    void checkCurrent() {
+      if (generation != _generation) throw const ImageCancelled();
+    }
+    if (_removing != null) await _removing;
     final dir = await _cacheDir();
     // 先列好再压：边列边写，临时文件会混进列表
     for (final f in await dir.list().toList()) {
@@ -1094,45 +1376,55 @@ class ImageStore {
       final after = await shrinkImage(before);
       if (!identical(after, before)) {
         final mtime = (await f.stat()).modified;
-        await writeFileAtomic(f, after);
+        await _write(f, after, checkCurrent);
         await f.setLastModified(mtime);
       }
     }
     await box.put('imgShrunk2', true);
   }
 
-  Future<void> clearDisk() async {
+  void _cancelAll() {
+    _clearedAt = _generation.number + 1;
+    _generation = _ImageGeneration(_clearedAt);
+    _srQueue.clear();
+    _activeSr = null;
+    _srManual.clear();
+    _prefetchQueue.clear();
+    _pinned.clear();
     for (final key in _thumbRequests.keys.toList()) {
       _invalidateThumb(key);
     }
-    final dir = await _cacheDir();
-    if (await dir.exists()) await dir.delete(recursive: true);
-    final td = await _thumbDir();
-    if (await td.exists()) await td.delete(recursive: true);
-    if (srSupported) {
-      final sd = await _srDir();
-      if (await sd.exists()) await sd.delete(recursive: true);
-      _srDirCache = null;
-      _srDone = null;
-      _srIndexFuture = null;
+    for (final url in _inflight.keys.toList()) {
+      _abortInflight(url);
     }
-    _dir = null;
-    _thumbDirCache = null;
-    _thumbIndex = null;
-    _thumbIndexFuture = null;
+    _evictDecoded(null);
+  }
+
+  Future<void> clearDisk() {
+    _cancelAll();
+    _srDone = null;
+    _srIndexFuture = null;
     _touchedSession.clear();
     _negCache.clear();
-    _srSkip.clear();
+    _srTooLarge.clear();
+    _srFailed.clear();
     _srAllowed.clear();
     _lastTrimAt = null;
     _bytesWrittenSinceTrim = 0;
-    await MetaCache.deleteMetaOnly('img:trim');
-    _mem.clear();
-    _memUsed = 0;
-    _thumbMem.clear();
-    _thumbMemUsed = 0;
+    _trimMemTo(0, 0);
     _unbakedThumbs.clear();
     _recentNetworkHits.clear();
+    return _deleteAfterWrites(() async {
+      for (final dir in [await _cacheDir(), await _thumbDir(), if (srSupported) await _srDir()]) {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      }
+      _dir = null;
+      _thumbDirCache = null;
+      _srDirCache = null;
+      _thumbIndex = null;
+      _thumbIndexFuture = null;
+      await MetaCache.deleteMetaOnly('img:trim');
+    });
   }
 
   void _trimMemTo(int maxMem, int maxThumb) {
@@ -1254,10 +1546,19 @@ class ImageStore {
 
   Future<int> diskBytes() async {
     var n = 0;
-    for (final dir in [await _cacheDir(), await _thumbDir(), if (srSupported) await _srDir()]) {
-      if (!await dir.exists()) continue;
-      await for (final f in dir.list()) {
-        if (f is File && !_isTemp(f)) n += await f.length();
+    for (final getDir in [_cacheDir, _thumbDir, if (srSupported) _srDir]) {
+      try {
+        final dir = await getDir();
+        await for (final f in dir.list(followLinks: false)) {
+          if (f is! File || _isTemp(f)) continue;
+          try {
+            n += await f.length();
+          } on PathNotFoundException {
+            // 列出后该文件刚被淘汰，继续统计同目录中的其他图片。
+          }
+        }
+      } on PathNotFoundException {
+        // 目录被并发清空，其他 I/O 异常仍交给设置页显示。
       }
     }
     return n;
@@ -1386,12 +1687,14 @@ class _ImageSlots {
   _ImageSlots(this.limit);
   final int limit;
   int _running = 0;
-  final _waiting = Queue<Completer<void>>();
+  final _waiting = <Object, Completer<void>>{};
 
-  Future<T> run<T>(Future<T> Function() fn) async {
+  void cancel(Object request) => _waiting.remove(request)?.completeError(const ImageCancelled());
+
+  Future<T> run<T>(Future<T> Function() fn, {Object? request}) async {
     if (_running >= limit) {
       final c = Completer<void>();
-      _waiting.addLast(c);
+      _waiting[request ?? Object()] = c;
       await c.future;
     } else {
       _running++;
@@ -1400,7 +1703,7 @@ class _ImageSlots {
       return await fn();
     } finally {
       if (_waiting.isNotEmpty) {
-        _waiting.removeFirst().complete();
+        _waiting.remove(_waiting.keys.first)!.complete();
       } else {
         _running--;
       }
@@ -1506,7 +1809,7 @@ String withSr(String s, bool on) {
 String withCrop(String url, Rect r, {bool auto = false}) => '$url#${auto ? 'trim' : 'crop'}=${[r.left, r.top, r.width, r.height].map((e) => e.toStringAsFixed(4)).join(',')}';
 
 class _UrlSrNotifier extends ValueNotifier<int> {
-  _UrlSrNotifier() : super(0);
+  _UrlSrNotifier(super.value);
 
   bool get active => hasListeners;
 }

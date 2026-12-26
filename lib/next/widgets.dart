@@ -221,6 +221,12 @@ final _urlSrVersionProvider = Provider.autoDispose.family<int, String>((ref, url
   }
 });
 
+// 只在模式切换时通知当前未订阅局部版本的图片，单张超分完成不会重建其他图片。
+final _srAutoProvider = Provider.autoDispose<bool>((ref) {
+  ref.watch(srVersionProvider);
+  return ImageStore.srAutoEnabled;
+});
+
 bool _shouldWatchSr(String url) => ImageStore.srSupported && (ImageStore.srAutoEnabled || wantsSr(url));
 
 Uint8List? _peekThumbSafe(ImageStore store, String url) {
@@ -247,11 +253,17 @@ Future<Uint8List> _loadLowSafe(ImageStore store, String url) {
   }
 }
 
-void _cancelThumbSafe(ImageStore store, String url) {
+VoidCallback _cancelSubscription(ImageStore store, String url, bool thumbnail) {
   try {
-    store.cancelThumb(url);
+    return store.cancellationFor(url, thumbnail: thumbnail);
   } on Object {
-    store.cancel(url);
+    return () {
+      try {
+        thumbnail ? store.cancelThumb(url) : store.cancel(url);
+      } on UnimplementedError {
+        // 旧版只读缓存没有取消接口。
+      }
+    };
   }
 }
 
@@ -274,7 +286,7 @@ bool _wasFromNetworkSafe(ImageStore store, String url) {
 int _srVersionNow(ImageStore store, String url) {
   if (!_shouldWatchSr(url)) return 0;
   try {
-    return store.srNotifierFor(url).value;
+    return store.srVersionFor(url);
   } on Object {
     return store.srVersion.value;
   }
@@ -311,6 +323,45 @@ class _NetImageTracker {
   }
 }
 
+/// 每个书架只保留当前窗口。尚未开始的任务不取字节，被移除的任务立即退订。
+class ImagePrecacheWindow {
+  static const _parallel = 2;
+  final _queued = <String, Future<void> Function(ValueListenable<bool>)>{};
+  final _active = <String, ValueNotifier<bool>>{};
+  final _done = <String>{};
+
+  void replace(Map<String, Future<void> Function(ValueListenable<bool>)> window) {
+    final next = window.keys.take(12).toSet();
+    _done.retainAll(next);
+    _queued.clear();
+    for (final key in _active.keys.where((k) => !next.contains(k)).toList()) {
+      _active.remove(key)!.value = false;
+    }
+    for (final key in next) {
+      if (!_done.contains(key) && !_active.containsKey(key)) _queued[key] = window[key]!;
+    }
+    _pump();
+  }
+
+  void clear() => replace(const {});
+
+  void _pump() {
+    while (_active.length < _parallel && _queued.isNotEmpty) {
+      final key = _queued.keys.first;
+      final task = _queued.remove(key)!;
+      final active = _active[key] = ValueNotifier(true);
+      Future.sync(() => task(active)).whenComplete(() {
+        if (active.value) {
+          _active.remove(key);
+          _done.add(key);
+        }
+        active.dispose();
+        _pump();
+      }).ignore();
+    }
+  }
+}
+
 class NetImage extends ConsumerStatefulWidget {
   const NetImage(
     this.url, {
@@ -320,6 +371,7 @@ class NetImage extends ConsumerStatefulWidget {
     this.loading,
     this.error,
     this.errorBuilder,
+    this.retryOnce = false,
     this.full = false,
     this.maxDecodeWidth,
     this.thumbnail = false,
@@ -334,6 +386,7 @@ class NetImage extends ConsumerStatefulWidget {
   final Widget? loading;
   final Widget? error;
   final Widget Function(VoidCallback retry)? errorBuilder;
+  final bool retryOnce;
 
   /// 按高清大图模式解码（能放大看的地方用）；统一走 [_Fitted] 并受 2048/2560 解码宽度上限约束，不再走裸 MemoryImage
   final bool full;
@@ -365,15 +418,24 @@ class NetImage extends ConsumerStatefulWidget {
     BoxFit fit = BoxFit.cover,
     bool decode = true,
     bool Function()? shouldDecode,
+    ValueListenable<bool>? active,
     bool thumbnail = false,
     bool lowPriority = false,
     int? maxDecodeWidth,
     bool cachedOnly = false,
   }) async {
-    if (url.isEmpty || isWebPreview) return;
+    bool stillValid() => context.mounted && active?.value != false && shouldDecode?.call() != false;
+    if (url.isEmpty || isWebPreview || !stillValid()) return;
     final store = ProviderScope.containerOf(context, listen: false).read(imageStoreProvider);
     final dpr = MediaQuery.devicePixelRatioOf(context);
-    _Fitted provider() {
+    final version = _srVersionNow(store, url);
+    bool Function()? current;
+    try {
+      current = store.decodeGuard(url);
+    } on Object {
+      // 兼容没有缓存代次的只读 ImageStore。
+    }
+    _Fitted provider([Uint8List? bytes]) {
       final baked = thumbnail && _isThumbBakedSafe(store, url);
       final crop = baked ? null : splitCrop(url).crop;
       final box = Size(_bucket(size.width * dpr / (crop?.width ?? 1)), _bucket(size.height * dpr / (crop?.height ?? 1)));
@@ -381,33 +443,70 @@ class NetImage extends ConsumerStatefulWidget {
         store,
         url,
         thumbnail ? '$url#thumb' : url,
-        _srVersionNow(store, url),
+        version,
         0,
         box,
         fit == BoxFit.cover,
         maxDecodeWidth: maxDecodeWidth,
         thumbnail: thumbnail,
         lowPriority: lowPriority,
+        existingFuture: bytes == null ? null : Future.value(bytes),
       );
     }
 
     // 已经解码过就不用再读一遍缓存
-    if (decode && PaintingBinding.instance.imageCache.containsKey(provider().imageKey)) return;
+    if (decode) {
+      final status = PaintingBinding.instance.imageCache.statusForKey(provider().imageKey);
+      if (status.keepAlive || status.pending) {
+        if (status.keepAlive && !cachedOnly && _shouldWatchSr(url)) store.ensureSr(url);
+        return;
+      }
+    }
+    VoidCallback? cancel;
+    Uint8List? bytes;
     try {
       if (cachedOnly) {
-        if (await (thumbnail ? store.loadCachedThumb(url) : store.cached(url)) == null) return;
-      } else if (thumbnail) {
-        await _loadThumbSafe(store, url, lowPriority: lowPriority);
-      } else if (lowPriority) {
-        await _loadLowSafe(store, url);
+        bytes = await (thumbnail ? store.loadCachedThumb(url) : store.cached(url));
       } else {
-        await store.load(url);
+        final pending = thumbnail ? _loadThumbSafe(store, url, lowPriority: lowPriority) : lowPriority ? _loadLowSafe(store, url) : store.load(url);
+        if (active != null) {
+          cancel = _cancelSubscription(store, url, thumbnail);
+          active.addListener(cancel);
+        }
+        bytes = await pending;
       }
     } catch (_) {
       return; // 下不下来就等真正显示时再说
+    } finally {
+      if (cancel != null) active?.removeListener(cancel);
     }
-    if (!decode || !context.mounted || shouldDecode?.call() == false) return;
-    await precacheImage(provider(), context, onError: (_, _) {});
+    if (bytes == null || !decode || !context.mounted || !stillValid()) return;
+    if (current?.call() == false || version != _srVersionNow(store, url)) return;
+    final image = provider(bytes);
+    bytes = null;
+    final key = image.imageKey;
+    if (PaintingBinding.instance.imageCache.containsKey(key)) return;
+    // 自行管理监听，滑出预热范围后立即释放，已有可见控件共享解码时继续加载。
+    final stream = image.resolve(createLocalImageConfiguration(context));
+    final done = Completer<void>();
+    late final ImageStreamListener listener;
+    void finish() {
+      if (done.isCompleted) return;
+      stream.removeListener(listener);
+      _NetImageTracker.unmount(key);
+      if (active?.value == false && !_NetImageTracker._activeCount.containsKey(key)) PaintingBinding.instance.imageCache.evict(key);
+      done.complete();
+    }
+    listener = ImageStreamListener((frame, _) {
+      frame.dispose();
+      CoverImage.clearFailed(url);
+      finish();
+    }, onError: (_, _) => finish());
+    _NetImageTracker.mount(key);
+    active?.addListener(finish);
+    stream.addListener(listener);
+    await done.future;
+    active?.removeListener(finish);
   }
 
   /// 往上取到几个固定档位（每档大 25%）：格子大小一直在变时（比如封面飞过去的动画）不用每帧都重新解码
@@ -417,6 +516,7 @@ class NetImage extends ConsumerStatefulWidget {
 
 class _NetImageState extends ConsumerState<NetImage> {
   int _attempt = 0;
+  bool _autoRetried = false;
   bool _fade = false;
   bool _bytesReady = false;
   late bool _baked;
@@ -454,6 +554,7 @@ class _NetImageState extends ConsumerState<NetImage> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.url != widget.url || oldWidget.thumbnail != widget.thumbnail) {
       _attempt = 0;
+      _autoRetried = false;
       _fade = false;
       final store = (widget.url.isEmpty || isWebPreview) ? null : ref.read(imageStoreProvider);
       _baked = store != null && widget.thumbnail && _isThumbBakedSafe(store, widget.url);
@@ -468,8 +569,17 @@ class _NetImageState extends ConsumerState<NetImage> {
     super.dispose();
   }
 
-  void _retry() {
+  void _retry({bool manual = true}) {
     if (!mounted) return;
+    if (manual && widget.url.isNotEmpty) {
+      CoverImage.clearFailed(widget.url);
+      _autoRetried = false;
+      try {
+        ref.read(imageStoreProvider).clearNegativeCache(widget.url);
+      } on Object {
+        // 兼容没有负缓存的旧 ImageStore。
+      }
+    }
     if (widget.url.isNotEmpty && !widget.thumbnail && !widget.lowPriority && ref.exists(imageBytesProvider(widget.url))) {
       ref.invalidate(imageBytesProvider(widget.url));
     }
@@ -514,7 +624,19 @@ class _NetImageState extends ConsumerState<NetImage> {
 
   @override
   Widget build(BuildContext context) {
-    Widget fallback() => widget.errorBuilder?.call(_retry) ?? widget.error ?? const SizedBox.shrink();
+    final url = widget.url;
+    Widget fallback([Object? error]) {
+      // 外部清理中止时保留插图手动重试入口，不把取消计入封面失败记录。
+      if (widget.retryOnce && url.isNotEmpty && !_autoRetried && (error is ImageCancelled || CoverImage._takeRetry(url))) {
+        _autoRetried = true;
+        final failedAttempt = _attempt;
+        scheduleMicrotask(() {
+          if (mounted && widget.url == url && _attempt == failedAttempt) _retry(manual: false);
+        });
+        return widget.error ?? const SizedBox.shrink();
+      }
+      return widget.errorBuilder?.call(_retry) ?? widget.error ?? const SizedBox.shrink();
+    }
     if (widget.url.isEmpty) return fallback();
     final crop = splitCrop(widget.url).crop;
     if (isWebPreview) {
@@ -525,7 +647,8 @@ class _NetImageState extends ConsumerState<NetImage> {
       );
     }
     final store = ref.read(imageStoreProvider);
-    final srVer = _shouldWatchSr(widget.url) ? ref.watch(_urlSrVersionProvider(widget.url)) : 0;
+    final watchSr = ImageStore.srSupported && (wantsSr(url) || ref.watch(_srAutoProvider));
+    final srVer = watchSr ? ref.watch(_urlSrVersionProvider(url)) : 0;
     final effectiveCrop = (widget.thumbnail && _baked) ? null : crop;
     final cacheKeyUrl = _cacheKeyUrl;
     final effectiveMaxDecodeWidth = widget.maxDecodeWidth ?? (widget.full ? (isDesktop ? 2560 : 2048) : null);
@@ -548,6 +671,8 @@ class _NetImageState extends ConsumerState<NetImage> {
         onBytesReady: _onBytesReady,
       );
       _track(provider.imageKey);
+      // 解码命中不经过 load；未命中时由加载流程在取得原图后再安排超分。
+      if (watchSr && PaintingBinding.instance.imageCache.statusForKey(provider.imageKey).keepAlive) store.ensureSr(url);
       return _cropped(
         Image(
           // 仅在点击重试（_attempt 变化）时重置 _ImageState 清除旧 _lastException；SR 版本升级保持同 key 实现 gaplessPlayback
@@ -562,10 +687,14 @@ class _NetImageState extends ConsumerState<NetImage> {
             if (frame == null) {
               return _bytesReady ? const SizedBox.shrink() : (widget.loading ?? const SizedBox.shrink());
             }
+            if (frame == 0) CoverImage.clearFailed(url);
             if (wasSynchronouslyLoaded || !_fade || AppMotion.reduce(context)) return child;
             return _FadeInMount(key: ValueKey((widget.url, _attempt)), child: child);
           },
-          errorBuilder: (_, _, _) => fallback(),
+          errorBuilder: (_, error, _) {
+            if (!mounted || _trackedKey != provider.imageKey) return const SizedBox.shrink();
+            return fallback(error);
+          },
         ),
         effectiveCrop,
       );
@@ -656,45 +785,68 @@ class _Fitted extends ImageProvider<_FittedKey> {
   Future<_FittedKey> obtainKey(ImageConfiguration configuration) => SynchronousFuture(imageKey);
 
   @override
-  ImageStreamCompleter loadImage(_FittedKey key, ImageDecoderCallback decode) =>
-      MultiFrameImageStreamCompleter(codec: _codec(key, decode), scale: 1);
-
-  Future<ui.Codec> _codec(_FittedKey key, ImageDecoderCallback decode) async {
-    var cancelled = false;
+  ImageStreamCompleter loadImage(_FittedKey key, ImageDecoderCallback decode) {
+    ({ValueChanged<Uint8List> decoding, VoidCallback purge})? request;
     try {
-      Uint8List? bytes = thumbnail ? _peekThumbSafe(store, rawUrl) : store.peek(rawUrl);
-      var fromNetwork = false;
-      if (bytes == null) {
-        final external = existingFuture;
-        if (external != null) {
-          bytes = await external;
+      request = store.trackImageDecode(rawUrl, key, thumbnail: thumbnail);
+    } on Object {
+      // 兼容只实现 load/peek 的旧 ImageStore。
+    }
+    var decoding = false;
+    final stream = MultiFrameImageStreamCompleter(
+      codec: _codec(key, decode, (bytes) {
+        decoding = true;
+        request?.decoding(bytes);
+      }),
+      scale: 1,
+    );
+    // Flutter 在 codec 创建后才异步取首帧。只监听到第一帧，网络失败和取消不能误删缓存。
+    stream.addEphemeralErrorListener((error, _) {
+      if (error is ImageCancelled) return;
+      if (decoding && request != null) {
+        request.purge();
+      } else {
+        PaintingBinding.instance.imageCache.evict(key);
+      }
+    });
+    return stream;
+  }
+
+  Future<ui.Codec> _codec(_FittedKey key, ImageDecoderCallback decode, ValueChanged<Uint8List> onDecode) async {
+    var cancelled = false;
+    Uint8List? bytes = thumbnail ? _peekThumbSafe(store, rawUrl) : store.peek(rawUrl);
+    var fromNetwork = false;
+    if (bytes != null) {
+      if (_shouldWatchSr(rawUrl) && existingFuture == null) store.ensureSr(rawUrl);
+    } else {
+      final external = existingFuture;
+      if (external != null) {
+        bytes = await external;
+        fromNetwork = _wasFromNetworkSafe(store, rawUrl);
+      } else {
+        final pending = thumbnail
+            ? _loadThumbSafe(store, rawUrl, lowPriority: lowPriority)
+            : (lowPriority ? _loadLowSafe(store, rawUrl) : store.load(rawUrl));
+        final unsubscribe = _cancelSubscription(store, rawUrl, thumbnail);
+        void cancel() {
+          cancelled = true;
+          unsubscribe();
+        }
+        _NetImageTracker._pendingCancel[key] = cancel;
+        try {
+          bytes = await pending;
           fromNetwork = _wasFromNetworkSafe(store, rawUrl);
-        } else {
-          void cancel() {
-            cancelled = true;
-            thumbnail ? _cancelThumbSafe(store, rawUrl) : store.cancel(rawUrl);
-          }
-          _NetImageTracker._pendingCancel[key] = cancel;
-          try {
-            bytes = await (thumbnail
-                ? _loadThumbSafe(store, rawUrl, lowPriority: lowPriority)
-                : (lowPriority ? _loadLowSafe(store, rawUrl) : store.load(rawUrl)));
-            fromNetwork = _wasFromNetworkSafe(store, rawUrl);
-          } finally {
-            if (identical(_NetImageTracker._pendingCancel[key], cancel)) _NetImageTracker._pendingCancel.remove(key);
-          }
+        } finally {
+          if (identical(_NetImageTracker._pendingCancel[key], cancel)) _NetImageTracker._pendingCancel.remove(key);
         }
       }
-      onBytesReady?.call(fromNetwork, thumbnail && _isThumbBakedSafe(store, rawUrl));
-      final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
-      bytes = null; // 提交原生缓冲后立即丢弃局部 Uint8List 引用
-      final codec = await decode(buffer, getTargetSize: (w, h) => fittedDecodeSize(w, h, box, cover: cover, full: full, maxWidth: maxDecodeWidth));
-      CoverImage.clearFailed(rawUrl);
-      return codec;
-    } catch (_) {
-      if (!cancelled) scheduleMicrotask(() => PaintingBinding.instance.imageCache.evict(key));
-      rethrow;
     }
+    if (cancelled) throw const ImageCancelled();
+    onBytesReady?.call(fromNetwork, thumbnail && _isThumbBakedSafe(store, rawUrl));
+    onDecode(bytes);
+    final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+    bytes = null; // 提交原生缓冲后立即丢弃局部 Uint8List 引用
+    return decode(buffer, getTargetSize: (w, h) => fittedDecodeSize(w, h, box, cover: cover, full: full, maxWidth: maxDecodeWidth));
   }
 
   @override
@@ -795,12 +947,23 @@ class CoverImage extends ConsumerWidget {
     _failedUrls.removeWhere((_, at) => now.difference(at) >= failedUrlTtl);
   }
 
+  static String _failureKey(String url) => splitCrop(url).url.replaceFirst('http://', 'https://');
+
+  static bool _takeRetry(String url) {
+    final now = clock();
+    _pruneFailed(now);
+    final key = _failureKey(url);
+    if (_failedUrls.containsKey(key)) return false;
+    _failedUrls[key] = now;
+    return true;
+  }
+
   /// 手动重试或刷新时清除失败记录（传入 [url] 仅清该图，留空全清）。
   static void clearFailed([String? url]) {
     if (url == null) {
       _failedUrls.clear();
     } else {
-      _failedUrls.remove(splitCrop(url).url);
+      _failedUrls.remove(_failureKey(url));
     }
   }
 
@@ -808,7 +971,7 @@ class CoverImage extends ConsumerWidget {
   static bool isMarkedFailed(String url) {
     final now = clock();
     _pruneFailed(now);
-    return _failedUrls.containsKey(splitCrop(url).url);
+    return _failedUrls.containsKey(_failureKey(url));
   }
 
   @override
@@ -827,18 +990,9 @@ class CoverImage extends ConsumerWidget {
                 lowPriority: lowPriority,
                 decodeSize: decodeSize,
                 error: icon,
-                errorBuilder: (retry) {
-                  final clean = splitCrop(url).url;
-                  if (clean.isEmpty) return icon;
-                  final now = clock();
-                  _pruneFailed(now);
-                  if (!_failedUrls.containsKey(clean)) {
-                    _failedUrls[clean] = now;
-                    Future.microtask(() {
-                      if (!context.mounted) return;
-                      retry();
-                    });
-                  } else if (aid != null && context.mounted) {
+                retryOnce: true,
+                errorBuilder: (_) {
+                  if (url.isNotEmpty && aid != null && context.mounted) {
                     final queue = ref.read(volumeCoverQueueProvider);
                     final bookAid = aid!;
                     final bookUrl = url;
@@ -958,6 +1112,7 @@ class _PagedNovelGridState extends ConsumerState<PagedNovelGrid> {
   int _maxPage = 1;
   bool _loading = false;
   Object? _error;
+  bool _failedRefresh = false;
   int _autoFill = 0; // 连续自动补页的次数
   int _loadSeq = 0;
   CancelToken? _cancelToken;
@@ -1012,7 +1167,12 @@ class _PagedNovelGridState extends ConsumerState<PagedNovelGrid> {
       });
     } catch (e) {
       if (e is DioException && e.type == DioExceptionType.cancel) return;
-      if (mounted && seq == _loadSeq && !token.isCancelled) setState(() => _error = e);
+      if (mounted && seq == _loadSeq && !token.isCancelled) {
+        setState(() {
+          _failedRefresh = reset;
+          _error = e;
+        });
+      }
     } finally {
       if (identical(_cancelToken, token)) _cancelToken = null;
       if (mounted && seq == _loadSeq) setState(() => _loading = false);
@@ -1066,7 +1226,7 @@ class _PagedNovelGridState extends ConsumerState<PagedNovelGrid> {
     final hint = theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.onSurfaceVariant);
     // 下一页失败后不再自动加载，只能点重试或下拉刷新，避免狂发请求触发 429
     Widget footer() {
-      if (_error != null) return TextButton(onPressed: _load, child: const Text('加载失败，点击重试'));
+      if (_error != null) return TextButton(onPressed: _failedRefresh ? _refresh : _load, child: const Text('加载失败，点击重试'));
       if (_loading) return const Center(child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2)));
       if (_page >= _maxPage) return Center(child: Text('没有更多了', style: hint));
       if (_autoFill >= 3) {

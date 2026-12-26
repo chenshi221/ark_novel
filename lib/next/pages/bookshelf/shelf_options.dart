@@ -26,15 +26,19 @@ int _unread(String aid) {
   final skippedIllus = vols.isEmpty
       ? 0
       : vols.where((v) => v.illus != null && v.textCids.isNotEmpty && v.textCids.every(read.contains) && !read.contains(v.illus)).length;
-  return (total - read.length - skippedIllus).clamp(0, total);
+  return _remaining(total, read.length, skippedIllus);
 }
+
+int _remaining(int total, int read, int skippedIllus) => (total - read - skippedIllus).clamp(0, total);
 
 List<LibBook> _arrange(Iterable<LibBook> list, ShelfOptions o, String query, String catId) {
   final q = query.toLowerCase();
   final markedAids = o.bookmarked == 0 ? const <String>{} : Bookmarks.bookmarkedAids();
+  final unread = <String, int>{};
+  int unreadOf(String aid) => unread.putIfAbsent(aid, () => _unread(aid));
   final out = list
       .where((b) => q.isEmpty || b.shown.toLowerCase().contains(q) || b.title.toLowerCase().contains(q))
-      .where((b) => _tri(o.unread, () => _unread(b.aid) > 0) && _tri(o.started, () => _started(b.aid)) && _tri(o.cached, () => ChapterCache.count(b.aid) > 0) && _tri(o.bookmarked, () => markedAids.contains(b.aid)) && _tri(o.completed, () => b.done))
+      .where((b) => _tri(o.unread, () => unreadOf(b.aid) > 0) && _tri(o.started, () => _started(b.aid)) && _tri(o.cached, () => ChapterCache.count(b.aid) > 0) && _tri(o.bookmarked, () => markedAids.contains(b.aid)) && _tri(o.completed, () => b.done))
       .toList();
   switch (o.sort) {
     case ShelfSort.added:
@@ -48,8 +52,7 @@ List<LibBook> _arrange(Iterable<LibBook> list, ShelfOptions o, String query, Str
       final upd = {for (final b in out) b.aid: UpdateStore.updatedAt(b.aid)};
       out.sort((a, b) => upd[b.aid]!.compareTo(upd[a.aid]!));
     case ShelfSort.unread:
-      final unr = {for (final b in out) b.aid: _unread(b.aid)};
-      out.sort((a, b) => unr[b.aid]!.compareTo(unr[a.aid]!));
+      out.sort((a, b) => unreadOf(b.aid).compareTo(unreadOf(a.aid)));
     case ShelfSort.total:
       final tot = {for (final b in out) b.aid: UpdateStore.known(b.aid)};
       out.sort((a, b) => tot[b.aid]!.compareTo(tot[a.aid]!));
