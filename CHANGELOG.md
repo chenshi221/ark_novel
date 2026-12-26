@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.14.0](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.13.1...ark_novel-v1.14.0) (2026-12-26)
+
+
+### Features
+
+* 前置 WebDAV 同步入口并完善设置与主框架交互 ([c9b064c](https://github.com/chenshi221/ark_novel/commit/c9b064c274863151853523bd419e10217dfa1cf8))
+* 支持 Android、macOS 和 Windows 在应用内检查并下载更新 ([862b1c3](https://github.com/chenshi221/ark_novel/commit/862b1c355cf9496a65004ebde58126dfc800cd84))
+
 ## [1.13.1](https://github.com/chenshi221/ark_novel/compare/ark_novel-v1.13.0...ark_novel-v1.13.1) (2026-12-26)
 
 
