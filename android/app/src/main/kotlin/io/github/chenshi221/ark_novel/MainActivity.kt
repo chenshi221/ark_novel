@@ -96,6 +96,10 @@ class MainActivity : AudioServiceFragmentActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         fun channel(name: String) = MethodChannel(messenger, name).also { channels.add(it) }
 
+        channel("ark/app_update").setMethodCallHandler { call, result ->
+            if (call.method == "install") AppUpdate.install(this, call.arguments as? String, result)
+            else result.notImplemented()
+        }
         readerVolumeChannel = channel(readerVolumeChannelName)
         readerVolumeChannel?.setMethodCallHandler { call, result ->
             if (call.method == "setEnabled") {

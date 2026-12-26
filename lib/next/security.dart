@@ -36,6 +36,15 @@ Future<bool> _prompt(String reason) async {
   }
 }
 
+class _LockScope extends InheritedWidget {
+  const _LockScope({required this.locked, required super.child});
+
+  final bool locked;
+
+  @override
+  bool updateShouldNotify(_LockScope oldWidget) => oldWidget.locked != locked;
+}
+
 /// 包在整个 App 外面：开了"生物识别锁"时，冷启动、或者离开超过设定时间再回来，先盖一层锁屏要验证；
 /// 同时按"防截屏"设置通知安卓开关 FLAG_SECURE（截不了屏、最近任务里不显示内容）。
 class AppGuard extends ConsumerStatefulWidget {
@@ -51,6 +60,9 @@ class AppGuard extends ConsumerStatefulWidget {
   final Future<bool> Function()? canAuth;
   final Future<bool> Function(String reason)? onAuthenticate;
   final DateTime Function()? now;
+
+  /// 锁屏覆盖在 Navigator 外层，单靠当前路由无法判断内容能否交互。
+  static bool lockedOf(BuildContext context) => context.dependOnInheritedWidgetOfExactType<_LockScope>()?.locked ?? false;
 
   @override
   ConsumerState<AppGuard> createState() => _AppGuardState();
@@ -153,7 +165,7 @@ class _AppGuardState extends ConsumerState<AppGuard> with WidgetsBindingObserver
             excluding: _locked,
             child: ExcludeSemantics(
               excluding: _locked,
-              child: IgnorePointer(ignoring: _locked, child: widget.child),
+              child: IgnorePointer(ignoring: _locked, child: _LockScope(locked: _locked, child: widget.child)),
             ),
           ),
           Positioned.fill(

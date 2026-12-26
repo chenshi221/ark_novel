@@ -41,6 +41,7 @@ import '../widgets.dart';
 import '../x_list.dart';
 import 'categories_page.dart';
 import 'cover_picker_page.dart';
+import 'home_shell.dart' show shellLibraryPage;
 import 'volumes_page.dart';
 import '../text.dart';
 
@@ -81,6 +82,28 @@ class BookshelfPage extends ConsumerStatefulWidget {
 
   @override
   ConsumerState<BookshelfPage> createState() => _BookshelfPageState();
+}
+
+// go_router 先询问分支 Navigator。资料库覆盖书架时，让返回事件交给外层 HomeShell。
+class _ShelfPopScope extends StatelessWidget {
+  const _ShelfPopScope({required this.active, required this.onBack, required this.child});
+
+  final bool active;
+  final VoidCallback onBack;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder(
+    valueListenable: shellLibraryPage,
+    child: child,
+    builder: (_, route, child) => PopScope(
+      canPop: !active || route != null,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && active && route == null && shellLibraryPage.value == null) onBack();
+      },
+      child: child!,
+    ),
+  );
 }
 
 /// 手动下拉刷新期间由 [_ShelfState._refresh] 合并展示 [LibraryStore.syncNotice]，避免重复弹出两条提示。
@@ -448,13 +471,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
       bindings: {
         if (_searching) const SingleActivator(LogicalKeyboardKey.escape): _closeSearch,
       },
-      child: PopScope(
-      canPop: !_searching,
-      onPopInvokedWithResult: (didPop, _) {
-        if (didPop) return;
-        _closeSearch();
-      },
-      child: Scaffold(
+      child: _ShelfPopScope(active: _searching, onBack: _closeSearch, child: Scaffold(
         resizeToAvoidBottomInset: false, // 外层主界面已经让开了键盘，这里再让一次，书架只剩上面一小截
         appBar: appBar,
         body: Stack(
@@ -491,8 +508,7 @@ class _BookshelfPageState extends ConsumerState<BookshelfPage> with TickerProvid
               ),
           ],
         ),
-      ),
-      ),
+      )),
     );
   }
 }

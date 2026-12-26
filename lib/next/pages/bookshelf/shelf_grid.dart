@@ -782,11 +782,9 @@ class _ShelfState extends ConsumerState<_Shelf> {
         focusNode: _focus,
         skipTraversal: true,
         includeSemantics: false,
-        child: PopScope(
-          canPop: _selected.isEmpty,
-          onPopInvokedWithResult: (didPop, _) {
-            if (!didPop) setState(_selected.clear); // 返回键先退出多选
-          },
+        child: _ShelfPopScope(
+          active: hasSelected,
+          onBack: () => setState(_selected.clear),
           child: Column(
             children: [
               Expanded(

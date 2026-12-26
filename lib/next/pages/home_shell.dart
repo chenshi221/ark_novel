@@ -8,6 +8,7 @@ import 'package:go_router/go_router.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import '../app_prefs.dart';
+import '../app_update.dart';
 import '../cache.dart';
 import '../env.dart';
 import '../history.dart';
@@ -19,6 +20,7 @@ import '../meta_cache.dart';
 import '../motion.dart';
 import '../reading_widget.dart';
 import '../routes.dart';
+import '../security.dart';
 import '../session.dart';
 import '../settings.dart';
 import '../shelf_tabs.dart' show shelfSearching, shelfSelecting;
@@ -35,10 +37,14 @@ import 'bookmarks_page.dart' show BookmarksPage;
 import 'library_pages.dart' show CachePage, HistoryPage;
 import 'profile_page.dart' show AccountAvatar, avatarMenu, confirmLogout;
 import 'stats_page.dart' show StatsPage;
+import 'sync_page.dart' show SyncPage;
 import 'wall_page.dart' show WallPage;
 
 /// 宽侧栏里打开的「资料库」页面（路由地址）：在主界面右侧打开，侧栏留着；null 时右侧显示当前标签页。
 final shellLibraryPage = ValueNotifier<String?>(null);
+
+// 宽屏设置的右栏切换不经过 Navigator。
+final settingsUpdatePaneSelected = ValueNotifier<bool>(false);
 bool _libraryInShell = false;
 
 /// 打开资料库页面：宽侧栏在时留在主界面右侧打开（保留侧栏），否则照常整页推入。
@@ -115,6 +121,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
     Sync.changes.addListener(_onSyncChanged);
     LibraryStore.removedElsewhere.addListener(_onRemovedElsewhere);
     shellLibraryPage.addListener(_onShellLibraryChanged);
+    settingsUpdatePaneSelected.addListener(_scheduleReminder);
     if (Hive.isBoxOpen('session')) {
       _unreadWatch = Hive.box('session').listenable(keys: ['updates', 'updates:seen']);
     }
@@ -134,6 +141,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
     _maintenance = Timer(const Duration(seconds: 6), _tidy);
     _timer = Timer.periodic(const Duration(hours: 1), (_) {
       _checkUpdates();
+      _checkAppVersion();
       Sync.auto(adapter: ref.read(sharedHttpAdapterProvider));
     });
     if (ReadingWidget.supported) {
@@ -146,9 +154,90 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
   }
 
   Timer? _maintenance;
+  String? _pendingVersion;
+  String? _displayedVersion;
+  VoidCallback? _checkQueuedReminder;
+  bool _reminderScheduled = false;
+  bool _locked = false;
+  ModalRoute<Object?>? _route;
+
+  Future<void> _checkAppVersion() async {
+    if (!mounted || isWebPreview || WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) return;
+    final version = await ref.read(appUpdateProvider.notifier).check(automatic: true);
+    if (!mounted || version == null || version == _displayedVersion) return;
+    _pendingVersion = version;
+    _scheduleReminder();
+  }
+
+  bool _reminderRelevant(String version) {
+    if (!mounted || !AppPrefs.read(P.appUpdateAuto, true) || ref.read(appUpdateProvider).release?.version != version) return false;
+    final location = GoRouter.of(context).routerDelegate.currentConfiguration.lastOrNull?.matchedLocation;
+    if (location == Routes.settingsSection('appUpdate')) return false;
+    return !(shell.currentIndex == 4 && shellLibraryPage.value == null && settingsUpdatePaneSelected.value && MediaQuery.sizeOf(context).width >= 720);
+  }
+
+  bool get _canRemind => !_locked && _route?.isCurrent == true && WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+
+  void _scheduleReminder() {
+    if (_reminderScheduled || (_pendingVersion == null && _checkQueuedReminder == null)) return;
+    _reminderScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _reminderScheduled = false;
+      if (mounted) _refreshReminder();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _refreshReminder() {
+    if (_pendingVersion != null && !_reminderRelevant(_pendingVersion!)) _pendingVersion = null;
+    if (_checkQueuedReminder != null) return _checkQueuedReminder!();
+    final version = _pendingVersion;
+    if (version == null || !_canRemind) return;
+
+    // showSnackBar 可能只是排队。只有轮到这条消息时才能移除它，不能误关前面的提示。
+    final messenger = ScaffoldMessenger.of(context);
+    BuildContext? content;
+    var expired = false;
+    bool valid() => !expired && _canRemind && _reminderRelevant(version);
+    void recheck() {
+      if (valid()) return;
+      expired = true;
+      if (content?.mounted == true && messenger.mounted) {
+        content = null;
+        messenger.removeCurrentSnackBar();
+      }
+    }
+
+    _checkQueuedReminder = recheck;
+    final bar = messenger.showSnackBar(SnackBar(
+      content: Builder(builder: (context) {
+        content = context;
+        if (valid()) return Text('发现 Ark Novel 新版本 v$version');
+        WidgetsBinding.instance.addPostFrameCallback((_) => recheck());
+        return const SizedBox.shrink();
+      }),
+      duration: const Duration(seconds: 7),
+      persist: false,
+      onVisible: () {
+        if (!valid()) return;
+        _displayedVersion = version;
+        if (_pendingVersion == version) _pendingVersion = null;
+      },
+      action: SnackBarAction(label: hz(context, '查看'), onPressed: () {
+        if (valid()) context.push(Routes.settingsSection('appUpdate'));
+      }),
+    ));
+    bar.closed.then((_) {
+      expired = true;
+      content = null;
+      _checkQueuedReminder = null;
+      if (mounted) _scheduleReminder();
+    });
+  }
 
   void _tidy() {
     if (!mounted) return;
+    unawaited(_checkAppVersion());
     // 先清再压，省得压了又删
     final cleared = AppPrefs.read(P.autoClear, false) ? ChapterCache.clearAuto() : Future.value(0);
     if (isWebPreview) return cleared.ignore();
@@ -212,6 +301,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
     Sync.changes.removeListener(_onSyncChanged);
     LibraryStore.removedElsewhere.removeListener(_onRemovedElsewhere);
     shellLibraryPage.removeListener(_onShellLibraryChanged);
+    settingsUpdatePaneSelected.removeListener(_scheduleReminder);
     _libraryInShell = false;
     _timer?.cancel();
     _syncAutoTimer?.cancel();
@@ -225,6 +315,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _scheduleReminder();
     // 进后台或桌面端切走窗口时把 cookie jar 里服务端续期过的 cookie 写回本地并触发同步；手机上 inactive 只是下拉通知栏之类，不算
     final mobile = defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS;
     if (state == AppLifecycleState.paused || (state == AppLifecycleState.inactive && !mobile)) {
@@ -233,6 +324,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
       if (ReadingWidget.supported) _pushWidget();
     } else if (state == AppLifecycleState.resumed) {
       if (ReadingWidget.supported) _checkWidgetLaunch();
+      if (_maintenance?.isActive == false) unawaited(_checkAppVersion());
       Sync.auto(adapter: ref.read(sharedHttpAdapterProvider));
       final s = ref.read(sessionProvider);
       if (s is SessionLoggedIn && s.offline && !s.needsVerify) {
@@ -288,14 +380,16 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
     (Icons.history, '阅读历史', Routes.history),
     (Icons.bookmark_border, '书签', Routes.bookmarks),
     (Icons.download_outlined, '离线缓存', Routes.cache),
+    (Icons.sync, '同步', Routes.sync),
   ];
 
-  static Widget? _libraryWidget(String? route) => switch (route) {
+  static Widget? _libraryWidget(String? route, {required bool wide}) => switch (route) {
     Routes.stats => const StatsPage(),
     Routes.wall => const WallPage(),
     Routes.history => const HistoryPage(),
     Routes.bookmarks => const BookmarksPage(),
     Routes.cache => const CachePage(),
+    Routes.sync => SyncPage(onBack: wide ? null : () => shellLibraryPage.value = null),
     _ => null,
   };
   int _lastMainTab = 0;
@@ -312,6 +406,11 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
 
   @override
   Widget build(BuildContext context) {
+    _locked = AppGuard.lockedOf(context);
+    _route = ModalRoute.of(context);
+    ref.listen(appPref(P.appUpdateAuto, true), (_, _) => _scheduleReminder());
+    ref.listen(appUpdateProvider.select((s) => s.release?.version), (_, _) => _scheduleReminder());
+    _scheduleReminder();
     if (ReadingWidget.supported) {
       // 换了配色、深浅色，小组件跟着换
       ref.listen(paletteProvider, (_, _) => _scheduleWidget());
@@ -332,8 +431,9 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
     final incognito = ref.watch(incognitoProvider);
     final theme = Theme.of(context);
     final scheme = theme.colorScheme;
+    final wide = MediaQuery.sizeOf(context).width >= 720;
     final libRoute = shellLibraryPage.value;
-    final libPage = _libraryWidget(libRoute);
+    final libPage = _libraryWidget(libRoute, wide: wide);
     Widget rawIcon(int i, bool selected) {
       final (outlined, filled, _, artIndex) = _items[i];
       final art = ThemeArt.navIcon(palette, artIndex, selected: selected);
@@ -495,7 +595,6 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
         ),
       ],
     );
-    final wide = MediaQuery.sizeOf(context).width >= 720;
     final mac = defaultTargetPlatform == TargetPlatform.macOS;
     // 不在书架页时按返回先回书架；安卓在书架页 2 秒内连按两次才退出
     Widget back(Widget child) => CallbackShortcuts(
@@ -554,7 +653,7 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
       // SafeArea 和键盘扣掉的高度要在栏内测量。至少给固定区域和一个导航项留出空间，否则整栏滚动。
       Widget sidebar({required List<Widget> header, required List<Widget> items, required List<Widget> footer}) => LayoutBuilder(
         builder: (context, constraints) {
-          final minHeight = (mac ? 46 : 16) + 2 * kMinInteractiveDimension + 14 + 4 * MediaQuery.textScalerOf(context).scale(18);
+          final minHeight = (mac ? 46 : 16) + (roomy ? 2 : 3) * kMinInteractiveDimension + 14 + 4 * MediaQuery.textScalerOf(context).scale(18);
           final scrollAll = constraints.maxHeight < minHeight;
           final column = Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -653,6 +752,13 @@ class _HomeShellState extends ConsumerState<HomeShell> with WidgetsBindingObserv
                                 ],
                               ],
                               footer: [
+                                _SidebarTile(
+                                  key: const ValueKey('sidebar-sync'),
+                                  label: '同步',
+                                  selected: libRoute == Routes.sync,
+                                  icon: const Icon(Icons.sync),
+                                  onTap: () => shellLibraryPage.value = Routes.sync,
+                                ),
                                 _SidebarTile(
                                   key: const ValueKey('sidebar-settings'),
                                   label: '设置',
