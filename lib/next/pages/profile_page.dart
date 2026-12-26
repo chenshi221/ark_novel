@@ -210,6 +210,7 @@ class ProfilePage extends ConsumerWidget {
               XNavRow(icon: Icons.history, title: '阅读历史', onTap: () => openLibraryPage(context, Routes.history)),
               XNavRow(icon: Icons.bookmark_border, title: '书签', onTap: () => openLibraryPage(context, Routes.bookmarks)),
               XNavRow(icon: Icons.download_outlined, title: '离线缓存', onTap: () => openLibraryPage(context, Routes.cache)),
+              if (MediaQuery.sizeOf(context).width < 720) XNavRow(icon: Icons.sync, title: '同步', onTap: () => context.push(Routes.sync)),
               const XDivider(),
               XNavRow(
                 icon: Icons.visibility_off_outlined,

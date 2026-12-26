@@ -6,6 +6,8 @@ import 'package:ark_novel/models/novel_cover.dart';
 import 'package:ark_novel/models/recommend_block.dart';
 import 'package:ark_novel/models/user_info.dart';
 import 'package:ark_novel/next/app_prefs.dart';
+import 'package:ark_novel/next/app_release.dart';
+import 'package:ark_novel/next/app_update.dart';
 import 'package:ark_novel/next/bookmarks.dart';
 import 'package:ark_novel/next/cache.dart';
 import 'package:ark_novel/next/data.dart';
@@ -13,7 +15,9 @@ import 'package:ark_novel/next/history.dart';
 import 'package:ark_novel/next/image_cache.dart';
 import 'package:ark_novel/next/library.dart';
 import 'package:ark_novel/next/pages/bookmarks_page.dart';
+import 'package:ark_novel/next/pages/bookshelf_page.dart';
 import 'package:ark_novel/next/pages/discover_page.dart';
+import 'package:ark_novel/next/pages/home_shell.dart';
 import 'package:ark_novel/next/pages/library_pages.dart';
 import 'package:ark_novel/next/pages/login_page.dart';
 import 'package:ark_novel/next/pages/profile_page.dart';
@@ -26,6 +30,7 @@ import 'package:ark_novel/next/pages/updates_page.dart';
 import 'package:ark_novel/next/pages/wall_page.dart';
 import 'package:ark_novel/next/read_state.dart';
 import 'package:ark_novel/next/routes.dart';
+import 'package:ark_novel/next/security.dart';
 import 'package:ark_novel/next/session.dart';
 import 'package:ark_novel/next/settings.dart';
 import 'package:ark_novel/next/shelf_tabs.dart';
@@ -121,9 +126,28 @@ class _FakeSyncController extends SyncController {
   _FakeSyncController(this._initial);
 
   final SyncStatus _initial;
+  String? syncedFolder;
 
   @override
   SyncStatus build() => _initial;
+
+  @override
+  Future<void> run({bool allowExpired = false, bool forceRefresh = false}) async => syncedFolder = Sync.folder;
+}
+
+class _AppUpdates extends AppUpdateController {
+  int checks = 0;
+
+  void available(String version) {
+    state = AppUpdateState(UpdatePhase.available, release: AppRelease(version, AppPackage.android, 'a' * 64));
+  }
+
+  @override
+  Future<String?> check({bool automatic = false}) async {
+    if (!automatic || ++checks > 1) return null;
+    available('2.0.0');
+    return '2.0.0';
+  }
 }
 
 void main() {
@@ -147,6 +171,56 @@ void main() {
   });
 
   Future<void> resetBox(WidgetTester tester) => tester.runAsync(() => Hive.box('session').clear());
+
+  Future<GoRouter> mountShell(
+    WidgetTester tester, {
+    String initial = Routes.bookshelf,
+    _FakeSyncController? sync,
+    _AppUpdates? updates,
+    Future<bool> Function(String)? authenticate,
+  }) async {
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.runAsync(() => store.setNativeNet(false));
+    tester.view.physicalSize = const Size(760, 860);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final router = GoRouter(
+      initialLocation: initial,
+      routes: [
+        GoRoute(path: '/read', builder: (_, _) => const Scaffold(body: Text('阅读中'))),
+        GoRoute(path: '/settings/:section', builder: (_, _) => const Scaffold(body: Text('更新详情'))),
+        StatefulShellRoute.indexedStack(
+          builder: (_, _, shell) => HomeShell(shell: shell),
+          branches: [
+            for (final path in [Routes.bookshelf, Routes.discover, Routes.updates, Routes.profile, Routes.settings])
+              StatefulShellBranch(routes: [
+                GoRoute(path: path, builder: (_, _) => switch (path) {
+                  Routes.bookshelf => const BookshelfPage(),
+                  Routes.settings => const SettingsPage(),
+                  _ => const Scaffold(),
+                }),
+              ]),
+          ],
+        ),
+      ],
+    );
+    addTearDown(router.dispose);
+    addTearDown(() => shellLibraryPage.value = null);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [
+        sessionStoreProvider.overrideWithValue(store),
+        sessionProvider.overrideWith(() => _FakeSession(const SessionLoggedOut())),
+        if (sync != null) syncProvider.overrideWith(() => sync),
+        if (updates != null) appUpdateProvider.overrideWith(() => updates),
+      ],
+      child: MaterialApp.router(
+        routerConfig: router,
+        builder: (_, child) => AppGuard(canAuth: () async => true, onAuthenticate: authenticate, child: child!),
+      ),
+    ));
+    await tester.pumpAndSettle();
+    return router;
+  }
 
   testWidgets('DiscoverPage：推荐骨架屏 -> CustomScrollView+SliverGrid；完结 Tab 具备隐藏书架筛选按钮；题材面板用 Wrap', (tester) async {
     await resetBox(tester);
@@ -285,6 +359,396 @@ void main() {
     });
     await tester.pumpAndSettle(const Duration(seconds: 2));
     expect(store.nativeNet, isFalse);
+  });
+
+  // 把配置队列的尾部放回真实时钟，避免后一个用例的读取排在已结束的 FakeAsync 上。
+  Future<void> drainSyncQueue(WidgetTester tester) async {
+    var done = false;
+    await tester.runAsync(() async {
+      unawaited(Sync.password().then((_) => done = true));
+    });
+    final watch = Stopwatch()..start();
+    while (!done && watch.elapsed < const Duration(seconds: 3)) {
+      await tester.pump();
+      await tester.runAsync(() => Future<void>.delayed(const Duration(milliseconds: 5)));
+    }
+    await tester.pumpAndSettle();
+    expect(done, isTrue);
+  }
+
+  for (final width in [390.0, 760.0, 1150.0]) {
+    testWidgets('手机「我的」或桌面侧栏直接进入同步，宽度 $width', (tester) async {
+      await resetBox(tester);
+      Sync.testCredentialStore = (read: () async => null, write: (_) async {});
+      addTearDown(() => Sync.testCredentialStore = null);
+      tester.view.physicalSize = Size(width, width < 720 ? 800 : 510);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final router = GoRouter(
+        initialLocation: width < 720 ? Routes.profile : Routes.bookshelf,
+        routes: [
+          GoRoute(path: Routes.sync, builder: (_, _) => const SyncPage()),
+          StatefulShellRoute.indexedStack(
+            builder: (_, _, shell) => HomeShell(shell: shell),
+            branches: [
+              for (final path in [Routes.bookshelf, Routes.discover, Routes.updates, Routes.profile, Routes.settings])
+                StatefulShellBranch(routes: [
+                  GoRoute(path: path, builder: (_, _) => path == Routes.profile ? const ProfilePage() : const Scaffold()),
+                ]),
+            ],
+          ),
+        ],
+      );
+      addTearDown(router.dispose);
+      addTearDown(() => shellLibraryPage.value = null);
+      await tester.pumpWidget(ProviderScope(
+        overrides: [
+          sessionStoreProvider.overrideWithValue(store),
+          sessionProvider.overrideWith(() => _FakeSession(const SessionLoggedOut())),
+        ],
+        child: MaterialApp.router(routerConfig: router),
+      ));
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('同步'));
+      await tester.tap(find.text('同步'));
+      await tester.pumpAndSettle();
+      expect(find.byType(SyncPage), findsOneWidget);
+      expect(find.text('WebDAV 账号'), findsOneWidget);
+      if (width >= 720) expect(find.byKey(const ValueKey('desktop-sidebar')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      await drainSyncQueue(tester);
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  final sidebarSync = find.byKey(const ValueKey('sidebar-sync'));
+  final sidebarSettings = find.byKey(const ValueKey('sidebar-settings'));
+  final folder = find.widgetWithText(TextField, '同步文件夹');
+
+  group('主界面', () {
+    bool fail = false;
+    setUpAll(() async {
+      // 提前完成启动维护，避免推进 6 秒触发更新检查时在 FakeAsync 中写磁盘索引。
+      await ChapterCache.compressOld();
+      // 让动画退场触发的 Hive 写入也由测试时钟驱动。
+      await Hive.box('session').close();
+      await Hive.lazyBox('meta_cache').close();
+      await Hive.openBox('session', bytes: Uint8List(0));
+      store = await SessionStore.open(openMetaCache: false);
+    });
+    tearDownAll(() async {
+      await Hive.box('session').close();
+      store = await SessionStore.open();
+    });
+    setUp(() async {
+      await Hive.box('session').clear();
+      fail = false;
+      String? stored;
+      Sync.testCredentialStore = (
+        read: () async => stored,
+        write: (value) async {
+          if (fail) throw StateError('模拟存储失败');
+          stored = value;
+        },
+      );
+    });
+    tearDown(() => Sync.testCredentialStore = null);
+
+    Future<void> openSync(WidgetTester tester) async {
+      await tester.tap(sidebarSync);
+      await tester.pumpAndSettle();
+      // 让上个用例交回真实时钟的队列先完成这一页的读取。
+      await tester.runAsync(() => Future<void>.delayed(Duration.zero));
+      await tester.pumpAndSettle();
+      expect(tester.widget<FilledButton>(find.widgetWithText(FilledButton, '立即同步')).onPressed, isNotNull);
+    }
+
+    Future<void> reopenSync(WidgetTester tester) async {
+      await tester.tap(sidebarSettings);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(sidebarSync);
+      await tester.pump();
+    }
+
+    testWidgets('退出动画期间 50ms 快速重开，表单、落盘和同步目标保持一致', (tester) async {
+      final sync = _FakeSyncController(const SyncStatus());
+      await mountShell(tester, initial: Routes.settings, sync: sync);
+      await openSync(tester);
+      await tester.enterText(folder, 'FastReopen');
+      await reopenSync(tester);
+      await tester.pumpAndSettle();
+      await drainSyncQueue(tester);
+      expect(tester.widget<TextField>(folder).controller!.text, 'FastReopen');
+      expect(Sync.folder, 'FastReopen');
+      await tester.tap(find.text('立即同步'));
+      await tester.pumpAndSettle();
+      expect(sync.syncedFolder, 'FastReopen');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('快速重开后立即继续编辑，旧页面退场不会抢先保存新输入', (tester) async {
+      await mountShell(tester, initial: Routes.settings);
+      await openSync(tester);
+      await tester.enterText(folder, 'Before');
+      await reopenSync(tester);
+      expect(folder, findsNWidgets(2));
+      await tester.enterText(folder.last, 'Editing');
+      await tester.pumpAndSettle();
+      expect(Sync.folder, isNot('Editing'));
+      await tester.enterText(folder, 'After');
+      await tester.tap(sidebarSettings);
+      await tester.pumpAndSettle();
+      await drainSyncQueue(tester);
+      expect(Sync.folder, 'After');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('快速重开后读取到旧空值，仍可主动清空刚保存的模拟凭据', (tester) async {
+      final sync = _FakeSyncController(const SyncStatus());
+      await mountShell(tester, initial: Routes.settings, sync: sync);
+      await openSync(tester);
+      final password = find.widgetWithText(TextField, '应用密码');
+      await tester.enterText(password, 'fixture');
+      await reopenSync(tester);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(password).controller!.text, isNotEmpty);
+      expect(await Sync.password(), isNotEmpty);
+      await tester.enterText(password, '');
+      await tester.tap(find.text('立即同步'));
+      await tester.pumpAndSettle();
+      expect(sync.syncedFolder, Sync.defaultFolder);
+      expect(await Sync.password(), isEmpty);
+      await drainSyncQueue(tester);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('从设置进入同步后缩至 680px，保留草稿并提供回到设置的按钮', (tester) async {
+      await mountShell(tester, initial: Routes.settings);
+      await openSync(tester);
+      await tester.enterText(folder, 'Narrow');
+      tester.view.physicalSize = const Size(680, 860);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(folder).controller!.text, 'Narrow');
+      await tester.tap(find.descendant(of: find.byType(SyncPage), matching: find.byType(BackButton)));
+      await tester.pumpAndSettle();
+      await drainSyncQueue(tester);
+      expect(shellLibraryPage.value, isNull);
+      expect(find.byType(SettingsPage), findsOneWidget);
+      expect(Sync.folder, 'Narrow');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('退出时保存失败可见，重开仍有未保存草稿且可以重试', (tester) async {
+      final sync = _FakeSyncController(const SyncStatus());
+      await mountShell(tester, initial: Routes.settings, sync: sync);
+      await openSync(tester);
+      await tester.enterText(folder, 'Retry');
+      fail = true;
+      await tester.tap(sidebarSettings);
+      await tester.pumpAndSettle();
+      await drainSyncQueue(tester);
+      expect(find.textContaining('保存 WebDAV 配置失败'), findsOneWidget);
+      expect(Sync.folder, Sync.defaultFolder);
+      fail = false;
+      await openSync(tester);
+      expect(tester.widget<TextField>(folder).controller!.text, 'Retry');
+      await tester.tap(find.text('立即同步'));
+      await tester.pumpAndSettle();
+      await drainSyncQueue(tester);
+      expect(sync.syncedFolder, 'Retry');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final selecting in [false, true]) {
+      testWidgets('系统返回先关闭同步，保留书架${selecting ? '多选' : '搜索'}', (tester) async {
+        final book = LibBook(aid: '1', title: '书架测试书', img: '');
+        await tester.runAsync(() => Hive.box('session').putAll({'shelfDisplay': 2, 'lib:books': {'1': book.toMap()}}));
+        await mountShell(tester);
+        if (selecting) {
+          await tester.longPress(find.text('书架测试书').hitTestable().first);
+        } else {
+          await tester.tap(find.byTooltip('搜索书架'));
+        }
+        await tester.pumpAndSettle();
+        final close = find.byTooltip(selecting ? '取消多选' : '关闭搜索');
+        expect(close.hitTestable(), findsOneWidget);
+        await tester.tap(sidebarSync);
+        await tester.pumpAndSettle();
+        expect(shellLibraryPage.value, Routes.sync);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(shellLibraryPage.value, isNull);
+        expect(close.hitTestable(), findsOneWidget);
+        await tester.binding.handlePopRoute();
+        await tester.pumpAndSettle();
+        expect(close, findsNothing);
+        await drainSyncQueue(tester);
+        await tester.pumpWidget(const SizedBox());
+      }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+    }
+
+    final reminder = find.text('发现 Ark Novel 新版本 v2.0.0');
+    Future<void> discover(WidgetTester tester) async {
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('应用更新提醒等到解锁才显示一次，查看可进入应用更新', (tester) async {
+      await AppPrefs.write(P.lock, true);
+      var unlock = false;
+      final updates = _AppUpdates();
+      final router = await mountShell(tester, updates: updates, authenticate: (_) async => unlock);
+      expect(find.text('Ark Novel 已锁定'), findsOneWidget);
+      await discover(tester);
+      expect(updates.checks, 1);
+      expect(reminder, findsNothing);
+      await tester.pump(const Duration(seconds: 8));
+      unlock = true;
+      await tester.tap(find.text('解锁'));
+      await tester.pumpAndSettle();
+      expect(reminder, findsOneWidget);
+      await tester.tap(find.text('查看'));
+      await tester.pumpAndSettle();
+      expect(find.text('更新详情'), findsOneWidget);
+      router.pop();
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pumpAndSettle();
+      expect(reminder, findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    }, variant: TargetPlatformVariant.only(TargetPlatform.android));
+
+    for (final inactive in [false, true]) {
+      testWidgets('应用更新提醒在阅读期间保留，回到主界面${inactive ? '且恢复前台' : ''}后才展示', (tester) async {
+        final updates = _AppUpdates();
+        final router = await mountShell(tester, updates: updates);
+        unawaited(router.push<void>('/read'));
+        await tester.pumpAndSettle();
+        await discover(tester);
+        expect(updates.checks, 1);
+        expect(reminder, findsNothing);
+        if (inactive) tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        router.pop();
+        await tester.pumpAndSettle();
+        if (inactive) {
+          expect(reminder, findsNothing);
+          tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+          await tester.pumpAndSettle();
+        }
+        expect(reminder, findsOneWidget);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    for (final change in ['关闭开关', '发现更新版本', '打开更新页', '打开设置内的更新面板']) {
+      testWidgets('应用更新提醒排队期间$change，不再展示旧提醒', (tester) async {
+        final updates = _AppUpdates();
+        final router = await mountShell(tester, initial: Routes.settings, updates: updates);
+        final context = tester.element(find.byType(HomeShell));
+        final messenger = ScaffoldMessenger.of(context);
+        messenger.showSnackBar(const SnackBar(content: Text('在先提示'), duration: Duration(minutes: 1)));
+        await tester.pumpAndSettle();
+        await discover(tester);
+        expect(updates.checks, 1);
+        switch (change) {
+          case '关闭开关':
+            ProviderScope.containerOf(context, listen: false).read(appPrefsProvider.notifier).set(P.appUpdateAuto, false);
+          case '发现更新版本':
+            updates.available('2.1.0');
+          case '打开更新页':
+            unawaited(router.push<void>(Routes.settingsSection('appUpdate')));
+          case '打开设置内的更新面板':
+            await tester.tap(find.text('应用更新'));
+        }
+        await tester.pumpAndSettle();
+        expect(find.text('在先提示').hitTestable(), findsOneWidget);
+        messenger.removeCurrentSnackBar();
+        await tester.pumpAndSettle();
+        expect(reminder, findsNothing);
+        expect(find.text('查看'), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('应用更新提醒显示后再检查到新版本，过期的查看操作不能跳转', (tester) async {
+      final updates = _AppUpdates();
+      final router = await mountShell(tester, updates: updates);
+      await discover(tester);
+      final view = tester.widget<SnackBarAction>(find.byType(SnackBarAction));
+      updates.available('2.1.0');
+      view.onPressed();
+      await tester.pumpAndSettle();
+      expect(router.canPop(), isFalse);
+      expect(reminder, findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
+  testWidgets('设置低窗 800×300 弹出键盘后标题、搜索和结果可一起滚动', (tester) async {
+    await resetBox(tester);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(800, 300);
+    tester.view.padding = tester.view.viewPadding = const FakeViewPadding(top: 24);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [sessionStoreProvider.overrideWithValue(store)],
+      child: const MaterialApp(home: SettingsPage()),
+    ));
+    await tester.enterText(find.byType(TextField).first, '同步');
+    tester.view.viewInsets = const FakeViewPadding(bottom: 200);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    final result = find.descendant(of: find.byType(SliverList), matching: find.text('同步'));
+    await tester.ensureVisible(result);
+    await tester.pumpAndSettle();
+    expect(result.hitTestable(), findsOneWidget);
+    await tester.ensureVisible(find.byType(TextField, skipOffstage: false).first);
+    await tester.pumpAndSettle();
+    expect(find.byType(TextField).first.hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('设置首页可直接同步，搜索区分章节与应用更新，数据页不再嵌套同步', (tester) async {
+    await resetBox(tester);
+    tester.view.physicalSize = const Size(860, 820);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    final router = GoRouter(initialLocation: Routes.settings, routes: [
+      GoRoute(path: Routes.settings, builder: (_, _) => const SettingsPage()),
+      GoRoute(path: Routes.sync, builder: (_, _) => const Scaffold(body: Text('SYNC_ROUTE'))),
+    ]);
+    addTearDown(router.dispose);
+    await tester.pumpWidget(ProviderScope(
+      overrides: [sessionStoreProvider.overrideWithValue(store), appPackageProvider.overrideWithValue(AppPackage.windows)],
+      child: MaterialApp.router(routerConfig: router),
+    ));
+    await tester.pumpAndSettle();
+    expect(find.text('章节更新'), findsOneWidget);
+    expect(find.text('应用更新'), findsOneWidget);
+    await tester.tap(find.text('同步'));
+    await tester.pumpAndSettle();
+    expect(find.text('SYNC_ROUTE'), findsOneWidget);
+    router.pop();
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('数据与存储'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(find.text('同步'), findsOneWidget);
+    expect(find.text('多设备'), findsNothing);
+    await tester.enterText(find.byType(TextField).first, 'WebDAV');
+    await tester.pump();
+    expect(find.text('同步'), findsOneWidget);
+    expect(find.text('在「数据与存储」里'), findsNothing);
+    for (final keyword in ['在线更新', '每天', '自动检查应用更新', '每天自动检查应用更新']) {
+      await tester.enterText(find.byType(TextField).first, keyword);
+      await tester.pumpAndSettle();
+      expect(find.text('应用更新'), findsOneWidget, reason: keyword);
+    }
+    await tester.tap(find.text('应用更新'));
+    await tester.pumpAndSettle();
+    expect(find.text('检查更新'), findsOneWidget);
+    expect(find.widgetWithText(XSwitch, '每天自动检查应用更新'), findsOneWidget);
+    expect(find.text('检查间隔'), findsNothing);
   });
 
   testWidgets('SyncPage：同步中按钮 Spinner 用 onPrimary 且状态卡圆角跟随主题', (tester) async {

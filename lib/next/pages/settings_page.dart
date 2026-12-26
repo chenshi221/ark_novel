@@ -8,11 +8,11 @@ import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
-import 'package:package_info_plus/package_info_plus.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../../models/common/wenku8_node.dart';
 import '../app_prefs.dart';
+import '../app_update.dart';
 import '../backup.dart';
 import '../cache.dart';
 import '../env.dart';
@@ -34,18 +34,23 @@ import '../unlock.dart';
 import '../widgets.dart';
 import '../x_list.dart';
 import '../text.dart';
+import 'app_update_panel.dart';
+import 'home_shell.dart' show openLibraryPage, settingsUpdatePaneSelected;
 import 'login_webview_page.dart' show nativeNetworkSupported, webViewProxyNote, webViewUsesSystemProxy;
+import 'sync_page.dart';
 
 /// 设置分成几组（Mihon 那样），主页能搜索：搜到的条目点一下跳到它所在的那一组。
 enum SettingsSection {
   appearance('外观', Icons.palette_outlined, '主题、配色、语言、屏幕方向'),
   reading('阅读', Icons.book_outlined, '翻页、点击区域、预加载、屏幕、朗读'),
   shelf('书架', Icons.auto_stories_outlined, '封面角标、列数、分类管理'),
-  update('更新', Icons.update_outlined, '检查频率、网络条件、检查范围'),
-  data('数据与存储', Icons.inventory_2_outlined, '缓存、备份与恢复、同步'),
+  update('章节更新', Icons.update_outlined, '检查频率、网络条件、检查范围'),
+  sync('同步', Icons.sync, '通过 WebDAV 同步书架、进度、书签和统计'),
+  data('数据与存储', Icons.inventory_2_outlined, '缓存、备份与恢复'),
   unlock('妙妙小工具', Icons.auto_fix_high_outlined, '遇到无法正常阅读的书？'),
   security('安全与隐私', Icons.lock_outline, '生物识别锁、防截屏、无痕模式'),
   network('网络', Icons.language, '站点节点、代理、系统网络栈'),
+  appUpdate('应用更新', Icons.system_update_alt, '检查新版本、在线下载安装包'),
   about('关于', Icons.info_outline, '版本信息');
 
   const SettingsSection(this.title, this.icon, this._summary);
@@ -63,8 +68,9 @@ enum SettingsSection {
 /// 设置首页的分组：组和组之间一道细线
 const _homeGroups = [
   [SettingsSection.appearance, SettingsSection.reading, SettingsSection.shelf],
-  [SettingsSection.update, SettingsSection.data],
-  [SettingsSection.unlock, SettingsSection.security, SettingsSection.network, SettingsSection.about],
+  [SettingsSection.update, SettingsSection.sync, SettingsSection.data],
+  [SettingsSection.unlock, SettingsSection.security, SettingsSection.network],
+  [SettingsSection.appUpdate, SettingsSection.about],
 ];
 
 /// 能搜到的设置项：(标题, 所在分组, 额外关键词)
@@ -97,7 +103,7 @@ const _items = <(String, SettingsSection, String)>[
   ('书架列数', SettingsSection.shelf, '网格 竖屏 横屏 每行'),
   ('新书默认分类', SettingsSection.shelf, '加入书架 分类 询问'),
   ('分类管理', SettingsSection.shelf, '新建 删除 排序'),
-  ('自动检查更新', SettingsSection.update, '间隔 小时 每天 每周'),
+  ('自动检查章节更新', SettingsSection.update, '自动检查更新 间隔 小时 每天 每周'),
   ('仅在 Wi-Fi 下检查', SettingsSection.update, '网络 流量 限制'),
   ('仅在充电时检查', SettingsSection.update, '电量 限制'),
   ('跳过已完结的书', SettingsSection.update, '更新 连载'),
@@ -108,7 +114,7 @@ const _items = <(String, SettingsSection, String)>[
   ('图片缓存', SettingsSection.data, '封面 插图 清除 存储'),
   ('章节缓存', SettingsSection.data, '正文 清除 存储 自动清理'),
   ('备份', SettingsSection.data, '导出 导入 恢复'),
-  ('同步', SettingsSection.data, '坚果云 webdav 多设备'),
+  ('同步', SettingsSection.sync, '坚果云 webdav 多设备 同步进度'),
   ('妙妙小工具', SettingsSection.unlock, '无法阅读 书籍解锁 受限 下架 版权 导入 口令'),
   ('备用接口', SettingsSection.unlock, '接口 API 插图 测试'),
   ('生物识别锁', SettingsSection.security, '指纹 面容 密码 锁定'),
@@ -117,6 +123,7 @@ const _items = <(String, SettingsSection, String)>[
   ('站点节点', SettingsSection.network, 'wenku8.net wenku8.cc'),
   ('HTTP 代理', SettingsSection.network, '梯子 proxy'),
   ('系统网络栈', SettingsSection.network, 'cloudflare tls'),
+  ('应用更新', SettingsSection.appUpdate, '检查更新 自动检查更新 每天自动检查应用更新 检查新版本 升级 在线更新 下载 安装包 GitHub'),
   ('版本', SettingsSection.about, '关于'),
 ];
 
@@ -136,6 +143,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
 
   @override
   void dispose() {
+    if (_selected == SettingsSection.appUpdate) settingsUpdatePaneSelected.value = false;
     _search.dispose();
     super.dispose();
   }
@@ -147,6 +155,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     final dark = theme.brightness == Brightness.dark;
     final wide = MediaQuery.sizeOf(context).width >= 720;
     final addon = ref.watch(unlockAddonProvider);
+    final newVersion = ref.watch(appUpdateProvider.select((s) => s.release?.version));
+    String? updateHint(SettingsSection s) => s == SettingsSection.appUpdate && newVersion != null ? '发现新版本 v$newVersion' : null;
+    String searchHint(String title, SettingsSection section) => title == section.title ? section.summary : '在「${section.title}」里';
     final q = _q.trim().toLowerCase();
     bool available(String title) => switch (title) {
       '备用接口' => addon?.api != null,
@@ -158,10 +169,11 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         ? const <(String, SettingsSection, String)>[]
         : _items.where((e) => available(e.$1) && '${e.$1} ${e.$3} ${e.$2.title}'.toLowerCase().contains(q)).toList();
     void open(SettingsSection s, [String? item]) {
+      if (s == SettingsSection.sync) return openLibraryPage(context, Routes.sync);
+      if (s == SettingsSection.appUpdate) item = null;
       final direct = switch (item) {
         '正则规则' => Routes.rules,
         '分类管理' => Routes.categories,
-        '同步' => Routes.sync,
         _ => null,
       };
       if (direct != null) {
@@ -169,6 +181,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
         return;
       }
       if (wide) {
+        settingsUpdatePaneSelected.value = s == SettingsSection.appUpdate;
         setState(() {
           _selected = s;
           _highlight = item;
@@ -223,17 +236,19 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
               child: SafeArea(
                 bottom: false,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 14, 16, 4),
-                      child: Text('设置', style: theme.textTheme.titleLarge?.copyWith(fontSize: 18, fontWeight: FontWeight.w600)),
+                child: CustomScrollView(
+                  primary: false,
+                  slivers: [
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 14, 16, 4),
+                        child: Text('设置', style: theme.textTheme.titleLarge?.copyWith(fontSize: 18, fontWeight: FontWeight.w600)),
+                      ),
                     ),
-                    searchBox,
-                    Expanded(
-                      child: ListView(
-                        padding: const EdgeInsets.fromLTRB(10, 4, 10, 24),
+                    SliverToBoxAdapter(child: searchBox),
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(10, 4, 10, 24),
+                      sliver: SliverList.list(
                         children: [
                           if (q.isNotEmpty) ...[
                             if (hits.isEmpty) const XNote('没有匹配的设置'),
@@ -241,7 +256,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                               _SettingsNavTile(
                                 icon: section.icon,
                                 title: title,
-                                subtitle: '在「${section.title}」里',
+                                subtitle: searchHint(title, section),
                                 selected: false,
                                 onTap: () => open(section, title),
                               ),
@@ -256,6 +271,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                                 _SettingsNavTile(
                                   icon: s.icon,
                                   title: s.title,
+                                  subtitle: updateHint(s),
                                   selected: _selected == s,
                                   onTap: () => open(s),
                                 ),
@@ -329,11 +345,12 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             searchBox,
             if (q.isNotEmpty) ...[
               if (hits.isEmpty) const XNote('没有匹配的设置'),
-              for (final (title, section, _) in hits) XEntry(icon: section.icon, title: title, subtitle: '在「${section.title}」里', onTap: () => open(section, title)),
+              for (final (title, section, _) in hits)
+                XEntry(icon: section.icon, title: title, subtitle: searchHint(title, section), onTap: () => open(section, title)),
             ] else
               for (final (i, group) in _homeGroups.indexed) ...[
                 if (i > 0) const XDivider(),
-                for (final s in group) XEntry(icon: s.icon, title: s.title, subtitle: s.summary, onTap: () => open(s)),
+                for (final s in group) XEntry(icon: s.icon, title: s.title, subtitle: updateHint(s) ?? s.summary, onTap: () => open(s)),
               ],
           ],
         ),
@@ -434,12 +451,10 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
   bool _testingApi = false;
   String? _proxyDraft;
   Future<int>? _imgBytesFuture;
-  Future<PackageInfo>? _pkgInfoFuture;
   double? _fontSizeDraft;
   double? _ttsRateDraft;
 
   Future<int> _imgBytes() => _imgBytesFuture ??= Future.sync(ref.read(imageStoreProvider).diskBytes);
-  Future<PackageInfo> _pkgInfo() => _pkgInfoFuture ??= PackageInfo.fromPlatform();
   void _refreshImgBytes() {
     _imgBytesFuture = null;
   }
@@ -495,19 +510,22 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => switch (widget.section) {
+    SettingsSection.appearance => _content(_appearance()),
+    SettingsSection.reading => _content(_reading()),
+    SettingsSection.shelf => _content(_shelf()),
+    SettingsSection.update => _content(_update()),
+    SettingsSection.sync => const SyncPage(),
+    SettingsSection.data => _content(_data()),
+    SettingsSection.unlock => _content(_unlock()),
+    SettingsSection.security => _content(_security()),
+    SettingsSection.network => _content(_network()),
+    SettingsSection.appUpdate => _content(const [AppUpdatePanel()]),
+    SettingsSection.about => _content(_about()),
+  };
+
+  Widget _content(List<Widget> children) {
     final scheme = Theme.of(context).colorScheme;
-    final children = switch (widget.section) {
-      SettingsSection.appearance => _appearance(),
-      SettingsSection.reading => _reading(),
-      SettingsSection.shelf => _shelf(),
-      SettingsSection.update => _update(),
-      SettingsSection.data => _data(),
-      SettingsSection.unlock => _unlock(),
-      SettingsSection.security => _security(),
-      SettingsSection.network => _network(),
-      SettingsSection.about => _about(),
-    };
     final hl = widget.highlight;
     final content = Align(
       alignment: widget.embedded ? Alignment.topLeft : Alignment.topCenter,
@@ -839,7 +857,15 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
   List<Widget> _update() {
     return [
       const XGroupTitle('自动检查'),
-      _hl('自动检查更新', XChoice<int>(title: '检查间隔', value: ref.watch(appPref(P.updInterval, 1)), options: const {0: '不自动检查', 1: '每小时', 6: '每 6 小时', 12: '每 12 小时', 24: '每天', 48: '每 2 天', 168: '每周'}, onChanged: (v) => _prefs.set(P.updInterval, v))),
+      _hl(
+        '自动检查章节更新',
+        XChoice<int>(
+          title: '检查间隔',
+          value: ref.watch(appPref(P.updInterval, 1)),
+          options: const {0: '不自动检查', 1: '每小时', 6: '每 6 小时', 12: '每 12 小时', 24: '每天', 48: '每 2 天', 168: '每周'},
+          onChanged: (v) => _prefs.set(P.updInterval, v),
+        ),
+      ),
       _hl('仅在 Wi-Fi 下检查', _switch('仅在 Wi-Fi 下检查', P.updWifi, false)),
       _hl('仅在充电时检查', _switch('仅在充电时检查', P.updCharging, false)),
       const XDivider(),
@@ -949,9 +975,6 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
       const XGroupTitle('备份与恢复'),
       _hl('备份', XTile(title: '导出完整备份', subtitle: _exportingBackup ? '正在打包备份…' : null, trailing: _busySpinner(_exportingBackup), onTap: _exportingBackup ? null : _exportBackup)),
       XTile(title: '导入备份', subtitle: _importingBackup ? '正在恢复备份…' : null, trailing: _busySpinner(_importingBackup), onTap: _importingBackup ? null : _importBackup),
-      const XDivider(),
-      const XGroupTitle('多设备'),
-      _link('同步', '通过 WebDAV（如坚果云）在多台设备间同步阅读进度、书签和统计', () => context.push(Routes.sync)),
     ];
   }
 
@@ -1256,14 +1279,15 @@ class _SectionState extends ConsumerState<SettingsSectionPage> {
   List<Widget> _about() => [
     _hl(
       '版本',
-      FutureBuilder<PackageInfo>(
-        future: _pkgInfo(),
-        builder: (context, snap) => XTile(
-          title: 'Ark Novel',
-          subtitle: '轻小说文库第三方客户端 · MIT${snap.hasData ? ' · v${snap.data!.version}+${snap.data!.buildNumber}' : ''}',
+      XTile(
+        title: 'Ark Novel',
+        subtitle: ref.watch(installedAppProvider).maybeWhen(
+          data: (info) => '轻小说文库第三方客户端 · MIT · v${info.version}+${info.buildNumber}',
+          orElse: () => '轻小说文库第三方客户端 · MIT',
         ),
       ),
     ),
+    _link('应用更新', '检查新版本并下载安装包', () => context.push(Routes.settingsSection(SettingsSection.appUpdate.name))),
     XTile(
       title: '开源许可',
       subtitle: '用到的开源库和内置字体（霞鹜文楷、思源宋体）的许可',

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -19,8 +20,9 @@ import '../text.dart';
 
 /// 同步设置：坚果云（或其他 WebDAV）。应用密码在坚果云网页端"账户信息 → 安全选项 → 第三方应用管理"里生成。
 class SyncPage extends ConsumerStatefulWidget {
-  const SyncPage({super.key, @visibleForTesting this.readPassword});
+  const SyncPage({super.key, this.onBack, @visibleForTesting this.readPassword});
 
+  final VoidCallback? onBack;
   final Future<String> Function()? readPassword;
 
   @override
@@ -29,32 +31,87 @@ class SyncPage extends ConsumerStatefulWidget {
 
 enum _PasswordLoad { loading, loaded, empty, failed }
 
+// 退场动画和窗口切换会让新旧页面短暂共存。只共享尚未落盘的编辑，不缓存从安全存储读出的密码。
+final _syncDraftProvider = Provider((_) => _SyncDraft());
+typedef _SyncFields = ({String url, String user, String folder, String? password});
+
+class _SyncDraft {
+  _SyncFields? fields;
+  String? error;
+  Future<void>? _saving;
+  int _revision = 0;
+
+  int edit(_SyncFields next) {
+    fields = next;
+    error = null;
+    _saving = null;
+    return ++_revision;
+  }
+
+  Future<void> save({int? revision}) {
+    final data = fields;
+    // 退场期间新页可能已经接着编辑，旧页不能替它提交输入中的内容。
+    if (data == null || (revision != null && revision != _revision)) return Future.value();
+    return _saving ??= _write(data, _revision);
+  }
+
+  Future<void> _write(_SyncFields data, int revision) async {
+    try {
+      // Sync.save 串行写入。保留密码时由它读取最新值，不能写回页面加载时的旧值。
+      await Sync.save(url: data.url, user: data.user, folder: data.folder, pass: data.password);
+      if (revision == _revision) {
+        fields = null;
+        error = null;
+      }
+    } catch (e) {
+      if (revision == _revision) error = e is SyncException ? e.message : '保存同步设置失败，请重试';
+      rethrow;
+    } finally {
+      if (revision == _revision) _saving = null;
+    }
+  }
+}
+
 class _SyncPageState extends ConsumerState<SyncPage> {
-  final _url = TextEditingController(text: Sync.url);
-  final _user = TextEditingController(text: Sync.user);
-  final _pass = TextEditingController();
-  final _folder = TextEditingController(text: Sync.folder);
+  late final _SyncDraft _draft;
+  late final TextEditingController _url, _user, _pass, _folder;
+  ScaffoldMessengerState? _messenger;
   String? _note;
   bool _busy = false;
   bool _showPass = false;
   late final Future<void> _passwordReady;
   _PasswordLoad _passLoad = _PasswordLoad.loading;
   bool _passEdited = false;
-  String? _pendingPassword; // null 表示保留存储中的值，空串仅代表读取成功后主动清空。
-  bool _dirty = false;
+  int? _lastEdit;
 
   @override
   void initState() {
     super.initState();
+    _draft = ref.read(_syncDraftProvider);
+    final fields = _draft.fields;
+    _url = TextEditingController(text: fields?.url ?? Sync.url);
+    _user = TextEditingController(text: fields?.user ?? Sync.user);
+    _folder = TextEditingController(text: fields?.folder ?? Sync.folder);
+    _pass = TextEditingController(text: fields?.password);
+    _passEdited = fields?.password != null;
+    _note = _draft.error;
     _passwordReady = _loadPassword();
   }
 
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _messenger = ScaffoldMessenger.maybeOf(context);
+  }
+
   Future<void> _loadPassword() async {
+    final hasDraftPassword = _pass.text.isNotEmpty;
     try {
       final password = await (widget.readPassword ?? Sync.password)();
       if (!mounted) return;
       setState(() {
-        _passLoad = password.isEmpty ? _PasswordLoad.empty : _PasswordLoad.loaded;
+        // 快速重开时可能先读到旧空值，仍要允许用户主动清空继承的输入。
+        _passLoad = password.isEmpty && !hasDraftPassword ? _PasswordLoad.empty : _PasswordLoad.loaded;
         if (!_passEdited) _pass.text = password;
       });
     } catch (_) {
@@ -63,15 +120,18 @@ class _SyncPageState extends ConsumerState<SyncPage> {
   }
 
   void _changed(TextEditingController controller) {
-    _dirty = true;
-    if (controller != _pass) return;
-    _passEdited = true;
-    _pendingPassword = _pass.text.isNotEmpty || _passLoad == _PasswordLoad.loaded ? _pass.text : null;
+    var password = _draft.fields?.password;
+    if (controller == _pass) {
+      _passEdited = true;
+      // null 表示保留存储中的值，空串仅代表读取成功后主动清空。
+      password = _pass.text.isNotEmpty || _passLoad == _PasswordLoad.loaded ? _pass.text : null;
+    }
+    _lastEdit = _draft.edit((url: _url.text, user: _user.text, folder: _folder.text, password: password));
   }
 
   @override
   void dispose() {
-    if (_dirty) _save().ignore();
+    if (_lastEdit != null && _draft.fields != null) unawaited(_saveOnExit());
     _url.dispose();
     _user.dispose();
     _pass.dispose();
@@ -79,26 +139,22 @@ class _SyncPageState extends ConsumerState<SyncPage> {
     super.dispose();
   }
 
-  Future<void> _save() async {
-    if (!_dirty) return;
-    final url = _url.text.trim();
-    final user = _user.text.trim();
-    final folder = _folder.text.trim().isEmpty ? Sync.defaultFolder : _folder.text.trim();
-    final password = _pendingPassword;
-    _dirty = false;
-    _pendingPassword = null;
+  Future<void> _saveOnExit() async {
     try {
-      // 保留密码时由 Sync 在串行队列中读取最新值，不能写回页面加载时的旧值。
       if (_passLoad == _PasswordLoad.loading) await _passwordReady;
-      await Sync.save(url: url, user: user, pass: password, folder: folder);
-      if (mounted && password != null) _passLoad = password.isEmpty ? _PasswordLoad.empty : _PasswordLoad.loaded;
+      await _draft.save(revision: _lastEdit);
     } catch (_) {
-      if (mounted) {
-        _dirty = true;
-        if (password == _pass.text) _pendingPassword = password;
-      }
-      rethrow;
+      final message = _draft.error;
+      final messenger = _messenger;
+      if (message != null && messenger != null && messenger.mounted) messenger.showSnackBar(SnackBar(content: Text(message)));
     }
+  }
+
+  Future<void> _save() async {
+    if (_passLoad == _PasswordLoad.loading) await _passwordReady;
+    final password = _draft.fields?.password;
+    await _draft.save();
+    if (mounted && password != null) _passLoad = password.isEmpty ? _PasswordLoad.empty : _PasswordLoad.loaded;
   }
 
   Future<void> _test() async {
@@ -318,7 +374,7 @@ class _SyncPageState extends ConsumerState<SyncPage> {
       ),
     );
     return Scaffold(
-      appBar: AppBar(title: const Text('同步')),
+      appBar: AppBar(leading: widget.onBack == null ? null : BackButton(onPressed: widget.onBack), title: const Text('同步')),
       body: contentWidth(ListView(
         padding: const EdgeInsets.only(bottom: 32),
         children: [
