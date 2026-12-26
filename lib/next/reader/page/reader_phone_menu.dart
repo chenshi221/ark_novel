@@ -19,6 +19,7 @@ extension _PhoneReaderMenu on _ReaderPageState {
     final fg = palette.fg;
     final catalogue = novel?.catalogue ?? const <CatVolume>[];
     final book = _bookTitle;
+    final marked = _bookmarked;
     return SafeArea(
       bottom: false,
       child: Padding(
@@ -81,8 +82,8 @@ extension _PhoneReaderMenu on _ReaderPageState {
                 children: [
                   _MacIconButton(
                     key: const ValueKey('reader_phone_bookmark'),
-                    icon: Bookmarks.has(widget.aid, _cid, _offset) ? Icons.bookmark : Icons.bookmark_border,
-                    tooltip: Bookmarks.has(widget.aid, _cid, _offset) ? '已加书签' : '添加书签',
+                    icon: marked ? Icons.bookmark : Icons.bookmark_border,
+                    tooltip: marked ? '已加书签' : '添加书签',
                     color: fg,
                     size: _button,
                     onPressed: _addBookmark,

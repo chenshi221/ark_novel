@@ -117,6 +117,7 @@ class ReplaceRules {
     _cachedList = List<ReplaceRule>.unmodifiable(out);
     _hantSource = _hantRules = null;
     _matcherCache.clear();
+    clearColorCache();
     return _cachedList;
   }
 
@@ -134,13 +135,51 @@ class ReplaceRules {
   /// 返回可变副本，兼容调用方原地增删改。
   static List<ReplaceRule> all() => List<ReplaceRule>.of(allView());
 
+  /// 按当前显示的字形找同词规则，编辑时仍使用原始模式和稳定 ID。
+  static ReplaceRule? selectionRule(String aid, RuleKind kind, String pattern, {Hant? hant, bool includeGlobal = false}) {
+    final source = allView();
+    final display = hant == null ? source : traditionalView(hant);
+    final matches = display.where((r) => r.kind == kind && r.pattern == pattern && (r.aid == aid || (includeGlobal && r.aid.isEmpty)));
+    final match = matches.where((r) => r.enabled).firstOrNull ?? matches.firstOrNull;
+    return match == null ? null : source.where((r) => r.id == match.id).firstOrNull;
+  }
+
+  /// 取消高亮只关闭显示。规则、备注及人物的关联由明确的删除操作处理。
+  static Future<void> cancelHighlight(ReplaceRule rule) async {
+    if (rule.kind != RuleKind.highlight || rule.aid.isEmpty) return;
+    final rules = all();
+    final i = rules.indexWhere((r) => r.id == rule.id && r.aid == rule.aid && r.kind == RuleKind.highlight);
+    if (i < 0 || !rules[i].enabled) return;
+    await save(rules..[i] = rules[i].copyWith(enabled: false));
+  }
+
+  // 只保留最近一次选字的正文和不可变规则快照。外部传进来的可变列表不能按引用复用。
+  static ({String text, List<ReplaceRule> rules, List<Mark> matches})? _globalColors;
+
+  static void clearColorCache() => _globalColors = null;
+
+  static List<Mark> _globalColorMatches(String text, List<ReplaceRule> rules) {
+    final cached = _globalColors;
+    if (cached != null && identical(cached.text, text) && identical(cached.rules, rules)) return cached.matches;
+    final matches = marks(text, rules, '', RuleKind.color);
+    if (identical(rules, _cachedList) || identical(rules, _hantRules)) _globalColors = (text: text, rules: rules, matches: matches);
+    return matches;
+  }
+
   /// 只查选区所属的全局字色。即使本书设置了例外，也能从正文管理原来的规则。
   static Mark? globalColorAt(String text, int start, int end, List<ReplaceRule> rules) {
     if (start < 0 || start >= end || end > text.length) return null;
-    for (final mark in marks(text, rules, '', RuleKind.color)) {
-      if (mark.start > start) break;
-      if (mark.end >= end) return mark;
+    final matches = _globalColorMatches(text, rules);
+    var lo = 0, hi = matches.length;
+    while (lo < hi) {
+      final mid = (lo + hi) ~/ 2;
+      if (matches[mid].end < end) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
     }
+    if (lo < matches.length && matches[lo].start <= start) return matches[lo];
     // 允许在原处重新启用人名和别名，不在用户选字时执行已停用的任意正则。
     for (final rule in rules) {
       if (rule.enabled || rule.kind != RuleKind.color || rule.aid.isNotEmpty) continue;
@@ -156,15 +195,19 @@ class ReplaceRules {
   }
 
   /// 下层还有同词着色时，把本书的开关置为关闭。删除本书规则会让全局颜色立即重新出现。
-  static Future<void> clearBookColor(ReplaceRule rule, String word) async {
+  static Future<void> clearBookColor(ReplaceRule rule, String word, {String? text, (int, int)? range, Hant? hant}) async {
     if (rule.aid.isEmpty || rule.kind != RuleKind.color || word.isEmpty) return;
     final rules = all();
-    final index = rules.indexWhere((r) => r.id == rule.id);
+    final index = rules.indexWhere((r) => r.id == rule.id && r.kind == RuleKind.color && r.aid == rule.aid);
     if (index >= 0) {
-      final remaining = [...rules]..removeAt(index);
-      final inherited = marks(word, remaining, rule.aid, RuleKind.color);
-      if (!inherited.any((m) => m.start == 0 && m.end == word.length)) {
-        await remove(rule);
+      // 零宽断言等正则依赖上下文，截出选词单独匹配会丢失前后文。
+      final contextual = text != null && range != null;
+      final (start, end) = contextual ? range : (0, word.length);
+      final display = hant == null ? allView() : traditionalView(hant);
+      final remaining = display.where((r) => r.id != rule.id).toList();
+      final inherited = marks(contextual ? text : word, remaining, rule.aid, RuleKind.color);
+      if (!inherited.any((hit) => hit.start == start && hit.end == end)) {
+        await remove(rules[index]);
         return;
       }
       rules[index] = rules[index].copyWith(enabled: false);
@@ -235,6 +278,7 @@ class ReplaceRules {
     _cachedList = const [];
     _hantSource = _hantRules = null;
     _matcherCache.clear();
+    clearColorCache();
     changes.value++;
   }
 
@@ -626,6 +670,12 @@ class RuleNotes {
 
   /// 只读备注键集合（缓存复用，避免高频构建重复分配 Set）。
   static Set<String> keysView(String aid) => _entry(aid).keys;
+
+  /// 目录和统计只展示本书可用且有备注的高亮规则，含已关闭显示的规则。
+  static Iterable<ReplaceRule> forBook(String aid) {
+    final keys = keysView(aid);
+    return ReplaceRules.allView().where((r) => r.kind == RuleKind.highlight && (r.aid.isEmpty || r.aid == aid) && keys.contains(r.id));
+  }
 
   static String get(String aid, String ruleId) => _entry(aid).map[ruleId] ?? '';
 

@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:hive_ce_flutter/hive_flutter.dart';
 
+import 'hant.dart';
 import 'sync_merge.dart';
 
 /// 自由划线配色（暖黄、青绿、晴蓝、樱粉、暮紫）。
@@ -12,28 +13,53 @@ const kHighlightColors = <int>[
   0xFF8B5CF6,
 ];
 
-/// 单条正文划线 / 摘录。
+/// 同一段文字出现多次时，取离原位置最近的一处，同距取前者。
+int nearestTextOffset(String text, String quote, int offset) {
+  if (quote.isEmpty) return -1;
+  final anchor = offset.clamp(0, text.length);
+  final before = text.lastIndexOf(quote, anchor);
+  final after = text.indexOf(quote, anchor);
+  if (before < 0) return after;
+  return after < 0 || anchor - before <= after - anchor ? before : after;
+}
+
+/// 绘制、命中和跳转共用显示正文中的位置；不改动保存的摘录原文。
+HighlightEntry? resolveHighlight(String text, HighlightEntry h, {Hant? hant}) => _HighlightText(text, hant).resolve(h);
+
+class _HighlightText {
+  _HighlightText(this.text, this.hant);
+  final String text;
+  final Hant? hant;
+  // 词表保留 UTF-16 长度。整章只在摘录确实需要重定位时转换一次，保留「皇后」这类上下文。
+  late final String traditional = hant!.convert(text);
+
+  HighlightEntry? resolve(HighlightEntry h) {
+    final quote = h.quote;
+    if (h.start >= 0 && h.end <= text.length && h.start < h.end && (quote.isEmpty || text.substring(h.start, h.end).trim() == quote)) return h;
+    var at = nearestTextOffset(text, quote, h.start);
+    if (hant != null && at != h.start) {
+      final converted = hant!.convert(quote);
+      for (final candidate in {quote, converted}) {
+        final match = nearestTextOffset(traditional, candidate, h.start);
+        if (match >= 0 && (at < 0 || (match - h.start).abs() < (at - h.start).abs())) at = match;
+      }
+    }
+    return at < 0 ? null : h.copyWith(start: at, end: at + quote.length);
+  }
+}
+
 /// 划线按字符位置保存，而位置是在套用替换规则、繁简转换之后的正文上算的；规则一改，位置就会落到别的字上。
 /// 显示前先核对位置上的文字是不是保存的原文：对不上就在正文里找离原位置最近的同一段原文，找不到就不画
 /// （摘录列表里仍然保留）。返回按起点排好序的结果。
-List<HighlightEntry> placeHighlights(String text, List<HighlightEntry> highlights) {
+List<HighlightEntry> placeHighlights(String text, List<HighlightEntry> highlights, {Hant? hant}) {
   if (highlights.isEmpty) return highlights;
   var changed = false;
   final placed = <HighlightEntry>[];
+  final body = _HighlightText(text, hant);
   for (final h in highlights) {
-    final quote = h.quote;
-    if (h.start >= 0 && h.end <= text.length && h.start < h.end && (quote.isEmpty || text.substring(h.start, h.end).trim() == quote)) {
-      placed.add(h);
-      continue;
-    }
-    changed = true;
-    if (quote.isEmpty) continue;
-    final before = text.lastIndexOf(quote, h.start.clamp(0, text.length));
-    final after = text.indexOf(quote, h.start.clamp(0, text.length));
-    final at = before < 0
-        ? after
-        : (after < 0 || (h.start - before) <= (after - h.start) ? before : after);
-    if (at >= 0) placed.add(h.copyWith(start: at, end: at + quote.length));
+    final resolved = body.resolve(h);
+    if (!identical(resolved, h)) changed = true;
+    if (resolved != null) placed.add(resolved);
   }
   if (!changed) return highlights;
   return placed..sort((a, b) => a.start.compareTo(b.start));

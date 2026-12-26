@@ -38,9 +38,10 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
     final muted = theme.textTheme.bodySmall?.copyWith(color: scheme.onSurfaceVariant);
 
     Future<void> deleteMark(Bookmark b) async {
-      await Bookmarks.remove(b);
-      if (!mounted) return;
+      final deletion = Bookmarks.removeWithUndo(b);
       setState(() {});
+      final undo = await deletion;
+      if (!mounted || undo == null) return;
       ScaffoldMessenger.of(this.context)
         ..hideCurrentSnackBar()
         ..showSnackBar(
@@ -49,7 +50,7 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
             action: SnackBarAction(
               label: hz(this.context, '撤销'),
               onPressed: () async {
-                await Bookmarks.toggle(b.aid, b.book, b.cid, b.chapter, b.offset, b.excerpt);
+                await undo();
                 if (mounted) setState(() {});
               },
             ),
@@ -58,7 +59,7 @@ class _BookmarksPageState extends ConsumerState<BookmarksPage> {
     }
 
     Widget mark(Bookmark b) => Dismissible(
-      key: ValueKey('${b.aid}${b.cid}${b.offset}'),
+      key: ValueKey((b.aid, b.cid, b.offset, b.time)),
       direction: DismissDirection.endToStart,
       onDismissed: (_) => deleteMark(b),
       background: Container(

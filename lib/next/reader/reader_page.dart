@@ -98,13 +98,16 @@ class ReaderImageWindow {
 /// 排版在 `paginator.dart`，正文显示在 `reader_body.dart`，仿真翻页在 `page_curl.dart`，
 /// 朗读状态机在 `reader_tts.dart`，弹窗与控制条在 `reader_sheets.dart`。
 class ReaderPage extends ConsumerStatefulWidget {
-  const ReaderPage({super.key, required this.aid, required this.cid, this.offset});
+  const ReaderPage({super.key, required this.aid, required this.cid, this.offset, this.ttsNotice});
 
   final String aid;
   final String cid;
 
   /// 从书签进来时的章内位置；不传就用保存的阅读进度
   final int? offset;
+
+  /// 默认接入系统媒体通知，阅读页测试可以替换原生服务。
+  final TtsNoticePort? ttsNotice;
 
   @override
   ConsumerState<ReaderPage> createState() => _ReaderPageState();
@@ -117,7 +120,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   void _flushStats() {
     final seconds = _watch.elapsed.inSeconds;
     if (seconds <= 0) return;
-    ReadingStats.addSeconds(widget.aid, seconds, cid: _cid);
+    if (_shown == (_cid, _epoch)) ReadingStats.addSeconds(widget.aid, seconds, cid: _cid);
     final running = _watch.isRunning;
     _watch.reset();
     if (running) _watch.start();
@@ -134,6 +137,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       ReadingProgress.flush();
     }
     if (!_background) {
+      _syncWindow();
       _watch.start();
     } else if (!_tts.isListening) {
       _flushStats();
@@ -155,6 +159,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   int _offset = 0; // 当前读到的字符偏移
   Object? _shown; // 正文第一次显示的标记 (cid, epoch)，用来在那一刻初始化 _offset
   int? _initial; // 从书签进来时的起点，只用一次
+  late bool _preview = widget.offset != null;
+  HighlightEntry? _pendingHighlight;
   String? _recorded;
   String? _selected;
   SelectableRegionState? _selectedRegion;
@@ -162,7 +168,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   final _slide = ValueNotifier<double?>(null); // 正在拖底部进度条：拖到的页（滚动模式是百分比），局部刷新不重建整页
   DateTime _scrubUntil = DateTime(0);
   bool get _scrubbing => DateTime.now().isBefore(_scrubUntil);
-  void _beginScrub() => _scrubUntil = DateTime.now().add(const Duration(milliseconds: 650));
+  void _beginScrub() {
+    _userNavigation();
+    _scrubUntil = DateTime.now().add(const Duration(milliseconds: 650));
+  }
   final _history = ReaderJumpHistory();
   ReaderLocation? get _back => _history.previous;
   bool _showBackBanner = false;
@@ -172,13 +181,16 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   CatChapter? _nextChapter;
   final _nav = ReaderNav();
   late final ReaderTtsController _tts;
+  ProviderSubscription<AsyncValue<Chapter>>? _ttsChapter;
   late final ReaderAutoScrollController _autoScroll;
   final _pace = ReaderPaceCache();
   int _bookmarkPanel = 0;
   final _sidebarScroll = ScrollController();
   bool _sidebarOpen = false;
+  int _sidebarTab = 0;
   /// Mac 侧栏浮在正文上，淡入并从左边滑进来。
   late final _sidebarSlide = AnimationController(vsync: this, duration: AppMotion.standard);
+  late final _sidebarCurve = CurvedAnimation(parent: _sidebarSlide, curve: AppMotion.decelerate, reverseCurve: Curves.easeIn);
   static const _windowChannel = MethodChannel('ark/reader_window');
   bool get _macSidebar => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
   /// 手机（含平板）：菜单也是浮在正文上的圆角块，常用按钮在底部卡片里。
@@ -317,7 +329,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    final anim = ModalRoute.of(context)?.animation;
+    final route = ModalRoute.of(context);
+    final current = route?.isCurrent ?? true;
+    if (_routeCurrent != current) {
+      _routeCurrent = current;
+      if (current) _syncWindow();
+    }
+    final anim = route?.animation;
     if (!identical(anim, _routeAnim)) {
       _routeAnim?.removeStatusListener(_onRouteStatus);
       _routeAnim = anim;
@@ -348,12 +366,16 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   bool? _keepOn;
   bool? _full;
   double? _bright;
+  int _brightnessRevision = 0;
   static const _screen = MethodChannel('ark/screen');
 
   void _applyBrightness(double want) {
-    if (_bright != want) {
+    if (_windowOwner == this && _bright != want) {
+      final revision = ++_brightnessRevision;
       _bright = want;
-      _screen.invokeMethod('setBrightness', {'value': want}).ignore();
+      _screen.invokeMethod<void>('setBrightness', {'value': want}).catchError((_) {
+        if (revision == _brightnessRevision) _bright = null;
+      });
     }
   }
 
@@ -373,15 +395,52 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   // ---- 音量键翻页：安卓原生那边拦下音量键后通过这个通道回调 ----
   static const _vol = MethodChannel('ark/reader_volume_keys');
-  bool _volOn = false;
+  bool? _volOn;
+  int _volumeRevision = 0;
   DateTime _volTurn = DateTime(0);
 
   /// 开着、而且不在朗读时才拦音量键（朗读时让它调音量）；只在状态变化时通知原生。
   void _syncVolumeKeys(bool want) {
-    want = want && !kIsWeb && defaultTargetPlatform == TargetPlatform.android && !_tts.isSpeaking;
+    if (_windowOwner != this) return;
+    want = want && _routeCurrent && !_tts.isSpeaking;
     if (want == _volOn) return;
+    final revision = ++_volumeRevision;
     _volOn = want;
-    _vol.invokeMethod('setEnabled', {'enabled': want}).ignore();
+    _vol.invokeMethod<void>('setEnabled', {'enabled': want}).catchError((_) {
+      if (revision == _volumeRevision) _volOn = null;
+    });
+  }
+
+  // 两个阅读路由可能在转场期间共存。只有当前页接管通道，旧页随后 dispose 时不能清空新页的处理器。
+  static _ReaderPageState? _windowOwner;
+  bool _routeCurrent = false;
+
+  void _syncWindow() {
+    if (!_routeCurrent || kIsWeb || defaultTargetPlatform != TargetPlatform.android) return;
+    _windowOwner = this;
+    _screen.setMethodCallHandler(_onWindowCall);
+    _vol.setMethodCallHandler(_onWindowCall);
+    _bright = null;
+    _volOn = null;
+    final prefs = ref.read(readerPrefsProvider);
+    _applyBrightness(prefs.customBrightness ? prefs.brightness : -1.0);
+    _syncVolumeKeys(prefs.volumeKeys);
+  }
+
+  Future<void> _onWindowCall(MethodCall call) async {
+    if (!mounted || !_routeCurrent || _windowOwner != this) return;
+    if (call.method == 'onWindowAttached') return _syncWindow();
+    if (call.method != 'volumeUp' && call.method != 'volumeDown') throw MissingPluginException();
+    final inv = ref.read(readerPrefsProvider).volumeInvert;
+    // 长按：系统连发得很快，隔一段才翻一页，动画才放得完；菜单、弹窗开着时不连翻
+    final now = DateTime.now();
+    if (call.arguments == true && (_bar || now.difference(_volTurn) < const Duration(milliseconds: 300))) return;
+    _volTurn = now;
+    // 菜单开着时按音量键先只收起菜单，再按才翻页
+    if (_bar) return _toggleBar();
+    _userNavigation();
+    if (call.method == (inv ? 'volumeUp' : 'volumeDown')) _nav.next?.call();
+    if (call.method == (inv ? 'volumeDown' : 'volumeUp')) _nav.prev?.call();
   }
 
   void _leaveReader() {
@@ -405,7 +464,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       initialTurnSeconds: initPrefs.autoTurnSeconds,
       initialMode: initPrefs.mode,
       onScrollStep: (dx) {
-        if (!mounted || !ref.read(chapterProvider((widget.aid, _cid))).hasValue) return AutoScrollStep.unavailable;
+        if (!mounted) return AutoScrollStep.unavailable;
         final res = _nav.autoScrollStep?.call(dx);
         return res == null ? AutoScrollStep.unavailable : (res ? AutoScrollStep.scrolled : AutoScrollStep.reachedEnd);
       },
@@ -417,7 +476,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
         return true;
       },
       onTurnNext: () {
-        if (!mounted || !ref.read(chapterProvider((widget.aid, _cid))).hasValue) return true;
+        if (!mounted) return false;
         final position = _nav.page.value;
         if (_nextChapter == null && (position.$2 <= 0 || position.$1 >= position.$2 - 1)) return false;
         _nav.next?.call();
@@ -431,28 +490,23 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       },
     );
     _tts = ReaderTtsController(
+      notice: widget.ttsNotice,
       readPrefs: () => ref.read(readerPrefsProvider),
       resolveNoticeMeta: _resolveNoticeMeta,
-      onSaveProgress: (offset) => ReadingProgress.save(widget.aid, _cid, offset),
+      onSaveProgress: (offset) {
+        if (_shown != (_cid, _epoch)) return;
+        if (_background) {
+          _offset = offset;
+          _pos.value = offset;
+        }
+        if (!_preview) ReadingProgress.save(widget.aid, _cid, offset);
+      },
       onAdvanceChapter: _advanceTtsChapter,
       onError: (message) {
         if (mounted) ScaffoldMessenger.maybeOf(context)?.showSnackBar(SnackBar(content: Text('朗读出错，已停止：$message')));
       },
       onListeningChanged: _onTtsListeningChanged,
     );
-    _vol.setMethodCallHandler((call) async {
-      final inv = ref.read(readerPrefsProvider).volumeInvert;
-      // 长按：系统连发得很快，隔一段才翻一页，动画才放得完；菜单、弹窗开着时不连翻
-      final now = DateTime.now();
-      if (!mounted || !(ModalRoute.of(context)?.isCurrent ?? true)) return; // 设置面板、目录这类弹窗开着时不在下面翻页
-      if (call.arguments == true && (_bar || now.difference(_volTurn) < const Duration(milliseconds: 300))) return;
-      _volTurn = now;
-      // 菜单开着时按音量键先只收起菜单，再按才翻页
-      if (_bar && (call.method == 'volumeUp' || call.method == 'volumeDown')) return _toggleBar();
-      _autoScroll.pauseByUser();
-      if (call.method == (inv ? 'volumeUp' : 'volumeDown')) _nav.next?.call();
-      if (call.method == (inv ? 'volumeDown' : 'volumeUp')) _nav.prev?.call();
-    });
     _tick();
     _clock = Timer.periodic(const Duration(minutes: 1), (_) {
       _tick();
@@ -490,7 +544,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     }
     WidgetsBinding.instance.addObserver(this);
     _applyChrome(initPrefs);
-    _applyBrightness(initPrefs.customBrightness ? initPrefs.brightness : -1.0);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       try {
@@ -506,6 +559,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
 
   void _onTtsListeningChanged() {
     if (!mounted) return;
+    if (!_tts.isSpeaking) {
+      _ttsChapter?.close();
+      _ttsChapter = null;
+    }
     _syncVolumeKeys(ref.read(readerPrefsProvider).volumeKeys);
     if (_background) {
       if (_tts.isListening) {
@@ -530,6 +587,23 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     return (book: LibraryStore.shown(widget.aid, novel?.detail.title ?? ''), chapter: chapter, cover: cover);
   }
 
+  /// 屏幕关闭时 build 可能不再执行，朗读会话单独持有当前章，并跟踪规则与繁简变化。
+  void _listenTtsChapter() {
+    final cid = _cid, epoch = _epoch;
+    _ttsChapter?.close();
+    _ttsChapter = ref.listenManual(chapterProvider((widget.aid, cid)), (_, value) {
+      if (!mounted || cid != _cid || epoch != _epoch || value.isLoading || value.hasError) return;
+      if (value.value case final chapter?) {
+        if (chapter.locked) {
+          _shown = null;
+          unawaited(_tts.stop());
+        } else {
+          _tts.syncText(chapter.text);
+        }
+      }
+    });
+  }
+
   Future<String?> _advanceTtsChapter() async {
     if (!mounted) return null;
     final prefs = ref.read(readerPrefsProvider);
@@ -539,16 +613,23 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (next == null) return null;
     _nextChapter = next;
     _go(next.cid, keepTts: true);
-    _recordChapter(next.cid, next.title); // 熄屏时界面不重建，build 里记不到读过这章
+    final epoch = _epoch;
+    _listenTtsChapter();
     final c = await ref.read(chapterProvider((widget.aid, next.cid)).future);
-    if (!mounted || _cid != next.cid) return null;
+    if (!mounted || !_tts.isSpeaking || _cid != next.cid || _epoch != epoch || c.locked) return null;
+    _chapterReady(c, next.title);
     return c.text;
   }
 
   Future<void> _startTts(Chapter c) async {
+    if (c.locked) return;
     _autoScroll.stop();
+    _listenTtsChapter();
     final started = await _tts.start(c.text, fromOffset: _offset);
-    if (!started && mounted) {
+    if (started || !mounted || _tts.isSpeaking) return;
+    _ttsChapter?.close();
+    _ttsChapter = null;
+    if (splitSentences(c.text).isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('这一章没有可以朗读的文字')));
     }
   }
@@ -610,19 +691,25 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     clearVolumeEtaCache();
     FontStore.ready.removeListener(_onFontReady);
     HighlightStore.changes.removeListener(_onHighlightsChanged);
-    _screen.invokeMethod('setBrightness', {'value': -1.0}).ignore();
-    _syncVolumeKeys(false);
-    _vol.setMethodCallHandler(null);
+    if (_windowOwner == this) {
+      _applyBrightness(-1.0);
+      _syncVolumeKeys(false);
+      _screen.setMethodCallHandler(null);
+      _vol.setMethodCallHandler(null);
+      _windowOwner = null;
+    }
     _clock?.cancel();
     _searchFlashTimer?.cancel();
     _backBannerTimer?.cancel();
     _status.dispose();
     _pos.dispose();
     _slide.dispose();
+    _sidebarCurve.dispose();
     _sidebarSlide.dispose();
     _sidebarScroll.dispose();
     _nav.page.dispose();
     _autoScroll.dispose();
+    _ttsChapter?.close();
     _tts.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _flushStats();
@@ -642,16 +729,51 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     return rest.where((c) => !readSet.contains(c.cid));
   }
 
-  /// 记下读到了这一章：阅读历史、章节统计（每章只记一次，正文显示时也走这里）。
-  void _recordChapter(String cid, String title) {
+  /// 正文加载成功后才确认位置。前台 build 和后台朗读共用入口，同一次跳转只初始化一次。
+  void _chapterReady(Chapter chapter, String title, {Hant? dictionary}) {
+    if (chapter.locked) {
+      _shown = null;
+      return;
+    }
+    final cid = _cid, epoch = _epoch;
+    if (_shown != (cid, epoch)) {
+      _shown = (cid, epoch);
+      _watch.reset();
+      final saved = ReadingProgress.of(widget.aid);
+      final target = _pendingHighlight;
+      _offset = target == null
+          ? _initial ?? (saved?.cid == cid ? saved!.offset : _offset)
+          : resolveHighlight(chapter.text, target, hant: dictionary)?.start ?? target.start.clamp(0, chapter.text.length);
+      _pos.value = _offset == kToEnd ? 0 : _offset;
+      _pendingHighlight = null;
+      _initial = null;
+      // 往回翻章的 kToEnd 是排版指令，实际位置由正文排好版后上报。
+      if (!_preview && _offset != kToEnd && (epoch != 0 || saved?.cid != cid)) {
+        ReadingProgress.save(widget.aid, cid, _offset);
+        ReadingProgress.flush();
+      }
+    }
+    if (!_preview) _recordChapter(title);
+  }
+
+  // 书架的「继续阅读」按历史选章。预览书签还没移动时，历史和进度都保留原位。
+  void _recordChapter(String title) {
+    final cid = _cid, epoch = _epoch;
+    if (_recorded == cid) return;
     final novel = ref.read(readerNovelProvider(widget.aid)).value;
-    if (_recorded == cid || novel == null) return;
-    _recorded = cid;
+    if (novel == null) return;
     scheduleMicrotask(() {
+      if (!mounted || _shown != (cid, epoch) || _recorded == cid) return;
+      _recorded = cid;
       ReadingHistory.record(widget.aid, novel.detail.title, novel.detail.imgUrl, cid, title);
       ReadingStats.addChapter(widget.aid, cid);
       ReadingStats.setMeta(widget.aid, novel.detail.title, novel.detail.author, novel.detail.imgUrl);
     });
+  }
+
+  void _userNavigation() {
+    _autoScroll.pauseByUser();
+    _tts.beginUserNavigation();
   }
 
   /// 键盘：→ ↓ 空格 PageDown 下一页，← ↑ Shift+空格 PageUp 上一页，] [ 下一章 / 上一章，Esc 呼出 / 收起菜单。
@@ -659,13 +781,17 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (e is KeyUpEvent) return KeyEventResult.ignored;
     final key = e.logicalKey;
     final shift = HardwareKeyboard.instance.isShiftPressed;
-    final command = HardwareKeyboard.instance.isMetaPressed;
+    final meta = HardwareKeyboard.instance.isMetaPressed;
+    final ctrl = HardwareKeyboard.instance.isControlPressed;
     final alt = HardwareKeyboard.instance.isAltPressed;
-    if ((command && (key == LogicalKeyboardKey.bracketLeft || key == LogicalKeyboardKey.bracketRight)) ||
-        (alt && (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight))) {
+    final command = defaultTargetPlatform == TargetPlatform.windows ? ctrl && !meta : meta && !ctrl;
+    final bracket = key == LogicalKeyboardKey.bracketLeft || key == LogicalKeyboardKey.bracketRight;
+    final arrow = key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.arrowRight;
+    if (!shift && ((command && !alt && bracket) || (alt && !ctrl && !meta && arrow))) {
       if (e is KeyDownEvent) _moveHistory(forward: key == LogicalKeyboardKey.bracketRight || key == LogicalKeyboardKey.arrowRight);
       return KeyEventResult.handled;
     }
+    if (ctrl || alt || meta) return KeyEventResult.ignored;
     if (!kIsWeb && (defaultTargetPlatform == TargetPlatform.macOS || defaultTargetPlatform == TargetPlatform.windows) &&
         (e.character == '?' || key == LogicalKeyboardKey.question || (shift && key == LogicalKeyboardKey.slash))) {
       final focus = FocusManager.instance.primaryFocus?.context;
@@ -673,18 +799,19 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       if (e is KeyDownEvent) showReaderShortcuts(context);
       return KeyEventResult.handled;
     }
+    if (shift && key != LogicalKeyboardKey.space) return KeyEventResult.ignored;
     final scroll = mode == 0;
     if (key == LogicalKeyboardKey.arrowRight || key == LogicalKeyboardKey.pageDown || (key == LogicalKeyboardKey.space && !shift)) {
-      _autoScroll.pauseByUser();
+      _userNavigation();
       _nav.next?.call();
     } else if (key == LogicalKeyboardKey.arrowLeft || key == LogicalKeyboardKey.pageUp || (key == LogicalKeyboardKey.space && shift)) {
-      _autoScroll.pauseByUser();
+      _userNavigation();
       _nav.prev?.call();
     } else if (key == LogicalKeyboardKey.arrowDown) {
-      _autoScroll.pauseByUser();
+      _userNavigation();
       scroll ? _nav.scrollBy?.call(80) : _nav.next?.call();
     } else if (key == LogicalKeyboardKey.arrowUp) {
-      _autoScroll.pauseByUser();
+      _userNavigation();
       scroll ? _nav.scrollBy?.call(-80) : _nav.prev?.call();
     } else if (key == LogicalKeyboardKey.bracketRight && next != null) {
       _jump(next.cid);
@@ -717,7 +844,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (_bar || e is! PointerScrollEvent) return;
     final d = e.scrollDelta.dy != 0 ? e.scrollDelta.dy : e.scrollDelta.dx;
     final turn = _wheelFilter.feed(d, DateTime.now(), kind: e.kind);
-    if (turn != 0) _autoScroll.pauseByUser();
+    if (turn != 0) _userNavigation();
     if (turn > 0) _nav.next?.call();
     if (turn < 0) _nav.prev?.call();
   }
@@ -727,7 +854,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     _panDelta += details.delta.dy;
     if (_panDelta.abs() < 56) return;
     _panTurned = true;
-    _autoScroll.pauseByUser();
+    _userNavigation();
     _panDelta < 0 ? _nav.next?.call() : _nav.prev?.call();
   }
 
@@ -745,8 +872,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   /// 跳到某章的某个位置。[offset] 默认章首；往前翻章时传 [kToEnd]，落在上一章的最后一页。
   /// 手动切章会停掉朗读（[keepTts] 是朗读自己读完一章后的自动续读）；往后翻时把离开的这章标为已读。
   /// [lead] 和 [seamless] 是从正文翻进相邻章节时用的：画面已经翻到位了，不再放换章动画。
-  void _go(String cid, {int offset = 0, bool keepTts = false, bool keepAutoScroll = false, int lead = 0, bool seamless = false, bool browsing = false, bool keepMenu = false}) {
-    if (cid == _cid && offset == _offset) return;
+  void _go(String cid, {int offset = 0, bool keepTts = false, bool keepAutoScroll = false, int lead = 0, bool seamless = false,
+      bool browsing = false, bool keepMenu = false, HighlightEntry? highlight}) {
+    if (cid == _cid && offset == _offset && highlight == null) return;
     if (cid != _cid && ref.read(readerPrefsProvider).chapterToast) {
       final t = _chapterById(cid)?.title;
       if (t != null) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(t), duration: const Duration(seconds: 2)));
@@ -761,12 +889,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     }
     final next = _nextChapter;
     final forward = !browsing && next != null && cid == next.cid;
-    final leavingLocked = ref.read(chapterProvider((widget.aid, _cid))).value?.locked == true;
+    final leavingLocked = _shown != (_cid, _epoch) || ref.read(chapterProvider((widget.aid, _cid))).value?.locked != false;
     // 往后翻出了这一卷、这卷刚好读完：换过去之后弹庆祝卡片
     final finished = forward && !leavingLocked && Volumes.indexOf(widget.aid, cid) != Volumes.indexOf(widget.aid, _cid) ? _justFinished() : null;
     if (forward && !leavingLocked) _markRead();
-    ReadingProgress.save(widget.aid, cid, offset == kToEnd ? 0 : offset);
     ReadingProgress.flush();
+    _autoScroll.setChapter(AutoScrollChapter.loading);
+    if (!keepMenu && _bar) _toggleBar();
     if (finished != null) WidgetsBinding.instance.addPostFrameCallback((_) => _celebrate(finished, hasNext: true));
     setState(() {
       if (cid != _cid) _dir = (_chapterIndex[cid] ?? -1) >= (_chapterIndex[_cid] ?? -1) ? 1 : -1;
@@ -775,10 +904,11 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       _offset = offset == kToEnd ? 0 : offset;
       _pos.value = _offset;
       _cid = cid;
+      _preview = false;
       _initial = offset;
+      _pendingHighlight = highlight;
       _shown = null;
       _epoch++;
-      if (!keepMenu) _bar = false;
     });
   }
 
@@ -845,20 +975,21 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     return volumeCoverOf(ref, widget.aid, cid, fallback);
   }
 
-  /// 正文读到底：受限章节只有一句说明，一打开就“到底”了，不算读过；往后翻过去时 [_go] 照常标记。
+  /// 受限章和初次打开的书签预览都可能只有一屏。
   void _onEnd() {
-    if (ref.read(chapterProvider((widget.aid, _cid))).value?.locked != true) _markRead();
+    if (!_preview) _markRead();
   }
 
   void _markRead() {
-    final len = ref.read(chapterProvider((widget.aid, _cid))).value?.text.length ?? 0;
-    ReadState.mark(widget.aid, _cid, len);
+    final chapter = ref.read(chapterProvider((widget.aid, _cid))).value;
+    if (_shown != (_cid, _epoch) || chapter == null || chapter.locked) return;
+    ReadState.mark(widget.aid, _cid, chapter.text.length);
   }
 
-  void _jump(String cid, {int offset = 0}) {
-    if (cid == _cid && offset == _offset) return;
+  void _jump(String cid, {int offset = 0, HighlightEntry? highlight}) {
+    if (cid == _cid && offset == _offset && highlight == null) return;
     _markBack();
-    _go(cid, offset: offset, browsing: true);
+    _go(cid, offset: offset, browsing: true, highlight: highlight);
   }
 
   ReaderLocation get _location {
@@ -892,34 +1023,51 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   void _saveOffset(int offset) {
-    // 翻了页（点、滑、音量键）就收起菜单；拖底部进度条跳页、朗读/自动阅读跟着翻页时不收
-    if (_bar && !_scrubbing && !_tts.isFollowing && !_autoScroll.isStepping && offset != _offset) {
-      setState(() => _bar = false);
-      _setUi();
+    if (_shown != (_cid, _epoch)) return;
+    if (_preview) {
+      if (offset == _offset) return _tts.endUserNavigation();
+      _preview = false;
+      _recordChapter(_chapterTitle);
     }
+    final following = _tts.isFollowing;
+    // 翻了页（点、滑、音量键）就收起菜单；拖底部进度条跳页、朗读/自动阅读跟着翻页时不收
+    if (_bar && !_scrubbing && !following && !_autoScroll.isStepping && offset != _offset) _toggleBar();
     _offset = offset;
     _pos.value = offset;
     ReadingProgress.save(widget.aid, _cid, offset);
-    _tts.onUserOffsetChanged(offset, currentText: () => ref.read(chapterProvider((widget.aid, _cid))).value?.text ?? '');
+    _tts.onUserOffsetChanged(offset, autoFollow: following, currentText: () => ref.read(chapterProvider((widget.aid, _cid))).value?.text ?? '');
   }
 
   static final _wsRe = RegExp(r'[\s　]+');
 
   // ---- 书签 ----
-  Future<void> _addBookmark({String? selection}) async {
-    final text = ref.read(chapterProvider((widget.aid, _cid))).value?.text ?? '';
-    var at = _offset.clamp(0, text.length);
+  int _bookmarkOffset(Chapter c) {
+    if (_offset >= kToEnd) return c.text.length + c.images.length;
+    if (!c.hasBodyText && c.images.isNotEmpty && _offset <= c.text.length) return c.text.length + 1;
+    return _offset.clamp(0, c.text.length + c.images.length);
+  }
+
+  bool get _bookmarked {
+    final c = ref.read(chapterProvider((widget.aid, _cid))).value;
+    return c != null && Bookmarks.has(widget.aid, _cid, _bookmarkOffset(c), textLength: c.text.length);
+  }
+
+  Future<void> _addBookmark({String? selection, (int, int)? range}) async {
+    final chapter = ref.read(chapterProvider((widget.aid, _cid))).value;
+    if (chapter == null) return;
+    final text = chapter.text;
+    var at = _bookmarkOffset(chapter);
     String excerpt;
     if (selection != null && selection.trim().isNotEmpty) {
-      // 选中文字：书签落在选中的那一处（从当前页开头往后找，找不到再退回当前位置）
-      final idx = text.indexOf(selection.trim(), (at - 200).clamp(0, text.length));
-      if (idx >= 0) at = idx;
+      at = readerSelectionRange(text, selection, range, nearOffset: at)?.$1 ?? at;
       excerpt = selection.trim();
       if (excerpt.length > 40) excerpt = excerpt.substring(0, 40);
+    } else if (at > text.length) {
+      excerpt = '插图 ${at - text.length}';
     } else {
       excerpt = text.substring(at, (at + 40).clamp(0, text.length)).replaceAll(_wsRe, ' ').trim();
     }
-    final added = await Bookmarks.toggle(widget.aid, _bookTitle ?? '', _cid, _chapterTitle, at, excerpt);
+    final added = await Bookmarks.toggle(widget.aid, _bookTitle ?? '', _cid, _chapterTitle, at, excerpt, textLength: text.length);
     if (mounted) {
       setState(() {});
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(added ? '已加书签' : '已取消书签'), duration: const Duration(seconds: 1)));
@@ -974,9 +1122,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
           label: hz(context, '加书签'),
           onPressed: () {
             final text = _selected ?? '';
+            final range = _nav.selectionRange;
             state.clearSelection();
             state.hideToolbar();
-            _addBookmark(selection: text);
+            _addBookmark(selection: text, range: range);
           },
         ),
       ],
@@ -991,18 +1140,15 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     final rule = await showRuleDialog(context, initial: ReplaceRule(pattern: _patternOf(text), replacement: '', kind: RuleKind.replace));
     if (rule == null) return;
     await ReplaceRules.save([...ReplaceRules.all(), rule]);
-    if (mounted) ref.invalidate(chapterProvider);
   }
 
   /// 将选中文字保存为本章自由划线摘录，并弹出颜色/笔记编辑框。
   Future<void> _excerptSelection(SelectableRegionState state) async {
     final selected = (_selected ?? '').trim();
+    final text = ref.read(chapterProvider((widget.aid, _cid))).value?.text ?? '';
+    final matchRange = readerSelectionRange(text, selected, _nav.selectionRange, nearOffset: _offset);
     state.clearSelection();
     state.hideToolbar();
-    if (selected.isEmpty) return;
-    final text = ref.read(chapterProvider((widget.aid, _cid))).value?.text ?? '';
-    if (text.isEmpty) return;
-    final matchRange = _locateSelectionRange(text, selected, _offset);
     if (matchRange == null) return;
     await _saveExcerpt(text, matchRange);
   }
@@ -1026,22 +1172,6 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
         duration: const Duration(seconds: 2),
         action: SnackBarAction(label: '编辑', onPressed: () { if (mounted) _editHighlight(entry); }),
       ));
-  }
-
-  /// 在章节正文里定位选中文本对应的 `[start, end)`，优先就近匹配当前偏移附近，支持跨段空白归一化。
-  static (int, int)? _locateSelectionRange(String text, String selected, int nearOffset) {
-    final anchor = nearOffset.clamp(0, text.length);
-    final searchStart = (anchor - 300).clamp(0, text.length);
-    var idx = text.indexOf(selected, searchStart);
-    if (idx >= 0) return (idx, idx + selected.length);
-    idx = text.indexOf(selected);
-    if (idx >= 0) return (idx, idx + selected.length);
-    final re = RegExp(_patternOf(selected));
-    final nearMatch = re.firstMatch(text.substring(searchStart));
-    if (nearMatch != null) return (searchStart + nearMatch.start, searchStart + nearMatch.end);
-    final anyMatch = re.firstMatch(text);
-    if (anyMatch != null) return (anyMatch.start, anyMatch.end);
-    return null;
   }
 
   /// 编辑单条自由划线摘录（切换颜色、写笔记、复制原文或删除）。
@@ -1074,11 +1204,13 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (text.isEmpty) return;
     final pattern = _patternOf(text);
     final rules = ReplaceRules.all();
-    var rule = rules.where((r) => r.kind == RuleKind.highlight && r.pattern == pattern && (r.aid == widget.aid || r.aid.isEmpty)).firstOrNull;
+    var rule = ReplaceRules.selectionRule(widget.aid, RuleKind.highlight, pattern, hant: _readerHant, includeGlobal: true);
     if (rule == null) {
       rule = ReplaceRule(pattern: pattern, replacement: '', kind: RuleKind.highlight, color: ruleColors[2], name: text.length <= 8 ? text : '', id: 'h${DateTime.now().microsecondsSinceEpoch}', aid: widget.aid);
       await ReplaceRules.save([...rules, rule]);
-      if (mounted) ref.invalidate(chapterProvider);
+    } else if (!rule.enabled && rule.aid == widget.aid) {
+      rule = rule.copyWith(enabled: true);
+      await ReplaceRules.save([for (final r in rules) r.id == rule.id ? rule : r]);
     }
     if (mounted) await _editNote(rule);
   }
@@ -1086,12 +1218,14 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   /// 变色选中的文字：只改字的颜色、不带备注（比如给人物名分色）。同一本书里相同的文字共用一条规则，再选一次可以换色、取消。
   Future<void> _colorSelection(SelectableRegionState state) async {
     final text = (_selected ?? '').trim();
+    final body = ref.read(chapterProvider((widget.aid, _cid))).value?.text ?? '';
+    final range = readerSelectionRange(body, text, _nav.selectionRange, nearOffset: _offset);
+    final hant = _readerHant;
     state.clearSelection();
     state.hideToolbar();
     if (text.isEmpty) return;
     final pattern = _patternOf(text);
-    final rules = ReplaceRules.all();
-    final old = rules.where((r) => r.kind == RuleKind.color && r.pattern == pattern && r.aid == widget.aid).firstOrNull;
+    final old = ReplaceRules.selectionRule(widget.aid, RuleKind.color, pattern, hant: hant);
     var color = old?.color ?? ruleColors[5];
     final picked = await showDialog<int>(
       context: context,
@@ -1100,7 +1234,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
           title: Text('变色：${text.length > 12 ? '${text.substring(0, 12)}…' : text}'),
           content: SingleChildScrollView(child: ColorPickerField(color: color, sample: text.length > 8 ? text.substring(0, 8) : text, onChanged: (c) => setLocal(() => color = c))),
           actions: [
-            if (old != null) TextButton(onPressed: () => Navigator.pop(context, -1), child: const Text('取消变色')),
+            if (old?.enabled == true) TextButton(onPressed: () => Navigator.pop(context, -1), child: const Text('取消变色')),
             TextButton(onPressed: () => Navigator.pop(context), child: const Text('取消')),
             FilledButton(onPressed: () => Navigator.pop(context, color), child: const Text('确定')),
           ],
@@ -1109,16 +1243,15 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     );
     if (picked == null) return;
     if (old != null && picked == -1) {
-      await ReplaceRules.remove(old);
+      await ReplaceRules.clearBookColor(old, text, text: body, range: range, hant: hant);
     } else {
       final current = ReplaceRules.all();
       await ReplaceRules.save(
         old == null
             ? [...current, ReplaceRule(pattern: pattern, replacement: '', kind: RuleKind.color, color: picked, id: 'c${DateTime.now().microsecondsSinceEpoch}', aid: widget.aid)]
-            : [for (final r in current) r.id == old.id ? r.copyWith(color: picked) : r],
+            : [for (final r in current) r.id == old.id ? r.copyWith(color: picked, enabled: true) : r],
       );
     }
-    if (mounted) ref.invalidate(chapterProvider);
   }
 
   // 正文里鼠标拖动是选字，不滚动不翻页（翻页用滚轮、键盘、点两侧）
@@ -1176,15 +1309,12 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (result == null) return;
     final text = controller.text;
     if (result == 'remove') {
-      await ReplaceRules.remove(rule);
+      await ReplaceRules.cancelHighlight(rule);
     } else {
       if (text != initialText) await RuleNotes.set(widget.aid, rule.id, text);
       if (color != rule.color) await ReplaceRules.save([for (final r in ReplaceRules.all()) r.id == rule.id ? r.copyWith(color: color) : r]);
     }
-    if (mounted) {
-      ref.invalidate(chapterProvider);
-      setState(() {});
-    }
+    _refreshAnnotations();
   }
 
   Widget _floatingBackButton(ReaderPalette palette, {required bool visible}) => _ReaderFloatingBackButton(palette: palette, visible: visible, onPressed: _leaveReader);
@@ -1212,6 +1342,10 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     final bgImagePath = ref.watch(readerBgImageProvider);
     _autoScroll.syncPrefs(mode: prefs.mode, scrollSpeed: prefs.autoScrollSpeed, turnSeconds: prefs.autoTurnSeconds);
     _syncVolumeKeys(prefs.volumeKeys);
+    if (_windowOwner == this && _bright == null) {
+      final actual = ref.read(readerPrefsProvider);
+      _applyBrightness(actual.customBrightness ? actual.brightness : -1.0);
+    }
     _applyChrome(prefs);
     final novel = ref.watch(readerNovelProvider(widget.aid)).value;
     _useCatalogue(novel?.catalogue);
@@ -1222,6 +1356,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     final next = following.firstOrNull;
     _nextChapter = next;
     final content = ref.watch(chapterProvider((widget.aid, _cid)));
+    _autoScroll.setChapter(content.isLoading || (prefs.font == 2 && !FontStore.ready.value && !content.hasError)
+        ? AutoScrollChapter.loading
+        : content.hasError ? AutoScrollChapter.failed : AutoScrollChapter.ready);
     // 插图章：一加载好就把整章的图排进下载队列，翻页时不用一张一张现取（网页预览不走图片缓存）
     final images = content.value?.images ?? const <String>[];
     if (!isWebPreview) {
@@ -1355,7 +1492,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
           autofocus: true,
           onKeyEvent: (_, e) => _onKey(e, prev, next, prefs.mode),
           child: Listener(
-            onPointerSignal: prefs.mode == 0 ? null : _onWheel,
+            onPointerSignal: prefs.mode == 0 ? (e) { if (e is PointerScrollEvent && !_bar) _userNavigation(); } : _onWheel,
             child: Scaffold(
               resizeToAvoidBottomInset: false, // 键盘盖在上面，不把正文压矮（压矮会重新分页、跳页）
               backgroundColor: palette.bg,
@@ -1391,15 +1528,17 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                           data: (c) {
                             // 自选字体还在后台加载（刚启动就从小组件直接进来时）：等它好了再排版，不然分页按别的字体算
                             if (prefs.font == 2 && !FontStore.ready.value) return _loadingState(palette, title);
-                            if (_shown != (_cid, _epoch)) {
-                              // 这一章第一次显示：起点取书签 / 保存的进度，之后 _offset 随翻页更新
-                              _shown = (_cid, _epoch);
-                              final saved = ReadingProgress.of(widget.aid);
-                              _offset = _initial ?? (saved?.cid == _cid ? saved!.offset : _offset);
-                              _initial = null;
-                            }
-                            _recordChapter(_cid, title);
-                            final chapterHighlights = placeHighlights(c.text, HighlightStore.forChapter(widget.aid, _cid));
+                            if (content.isLoading && _shown != (_cid, _epoch)) return _loadingState(palette, title);
+                            final entries = HighlightStore.forChapter(widget.aid, _cid);
+                            bool missing(HighlightEntry h) => h.quote.isNotEmpty &&
+                                !(h.start >= 0 && h.start <= c.text.length && c.text.startsWith(h.quote, h.start)) && !c.text.contains(h.quote);
+                            final needDictionary = !c.locked && entries.isNotEmpty &&
+                                (Hant.loaded != null || ref.exists(_highlightDictionary) || entries.any(missing));
+                            final dictionary = needDictionary ? ref.watch(_highlightDictionary) : null;
+                            final hant = dictionary?.value ?? Hant.loaded;
+                            if (_pendingHighlight != null && hant == null && dictionary?.isLoading == true) return _loadingState(palette, title);
+                            _chapterReady(c, title, dictionary: hant);
+                            final chapterHighlights = placeHighlights(c.text, entries, hant: hant);
                             InlineSpan spanOfHighlight(int from, int to, (int, int)? hl) {
                               final activeHl = _tts.text == c.text
                                   ? hl
@@ -1408,6 +1547,14 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                             }
                             InlineSpan spanOf(int from, int to) => spanOfHighlight(from, to, _tts.highlight.value);
                             final key = ValueKey((_cid, _epoch, prefs.mode));
+                            bool current() => mounted && !c.locked && key.value.$1 == _cid && key.value.$2 == _epoch && _shown == (_cid, _epoch);
+                            bool canFollow() => current() && _tts.text == c.text && _tts.isFollowing;
+                            void onOffset(int value) {
+                              if (current()) _saveOffset(value);
+                            }
+                            void onEnd() {
+                              if (current()) _onEnd();
+                            }
                             void onMark(Mark m) => _onMarkTap(m, palette, accent, c, style);
                             // 相邻章节：有缓存、或者预加载已经取了才接上，不为这个多联网（预加载关了、不在 Wi-Fi 时就还是原来的换章动画）
                             ChapterPeek? peek(CatChapter? ch) {
@@ -1416,7 +1563,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                               if (!ChapterCache.has(widget.aid, ch.cid) && !ref.exists(p)) return null;
                               final v = ch == next ? preparedNext : ref.watch(p).value;
                               if (v == null) return null;
-                              final peekHighlights = placeHighlights(v.text, HighlightStore.forChapter(widget.aid, ch.cid));
+                              final peekHighlights = placeHighlights(v.text, HighlightStore.forChapter(widget.aid, ch.cid), hant: hant);
                               return ChapterPeek(
                                 chapter: v,
                                 title: _bodyTitle(ch.title),
@@ -1433,6 +1580,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                     spanOf: spanOf,
                                     spanOfHighlight: spanOfHighlight,
                                     highlight: _tts.highlight,
+                                    canFollow: canFollow,
                                     style: style,
                                     margin: prefs.margin,
                                     ruleStyle: prefs.ruleStyle,
@@ -1445,10 +1593,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                     headingAccent: heading,
                                     titleOptions: prefs.titleOptions,
                                     startOffset: _offset,
-                                    onOffset: (value) {
-                                      if (key.value.$1 == _cid && key.value.$2 == _epoch) _saveOffset(value);
-                                    },
-                                    onEnd: _onEnd,
+                                    reportInitialPosition: !_preview,
+                                    onOffset: onOffset,
+                                    onEnd: onEnd,
                                     // 全书最后一章滑到底再往后：这卷刚读完就庆祝一下
                                     onNext: next == null ? (_justFinished() == null ? null : () => _celebrate(_justFinished()!, hasNext: false)) : () => _go(next.cid),
                                     nextLabel: next == null ? '读完了' : '下一章',
@@ -1463,8 +1610,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                     nav: _nav,
                                     hasSelection: () => _hasSelection,
                                     onPullDown: _addBookmark,
-                                    marked: () => Bookmarks.has(widget.aid, _cid, _offset),
-                                    onUserInteract: _autoScroll.pauseByUser,
+                                    marked: () => _bookmarked,
+                                    onUserInteract: _userNavigation,
                                     showHeader: prefs.showStatus && chromeConfig.hasHeader,
                                     imageColorFilter: imageWarmFilter,
                                     imageTint: imageTint,
@@ -1475,6 +1622,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                     spanOf: spanOf,
                                     spanOfHighlight: spanOfHighlight,
                                     highlight: _tts.highlight,
+                                    canFollow: canFollow,
                                     style: style,
                                     margin: prefs.margin,
                                     frameStyle: prefs.frameStyle,
@@ -1502,18 +1650,21 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                     animate: prefs.pageAnim,
                                     volumeProgress: _volumeProgress,
                                     onPullDown: _addBookmark,
-                                    marked: () => Bookmarks.has(widget.aid, _cid, _offset),
+                                    marked: () => _bookmarked,
                                     background: palette.bg,
                                     pageBackground: hasCustomBg ? readerBg : null,
                                     backgroundKey: bgKey,
                                     imageColorFilter: imageWarmFilter,
                                     imageTint: imageTint,
                                     chromeConfig: chromeConfig,
-                                    onUserInteract: _autoScroll.pauseByUser,
+                                    onUserInteract: _userNavigation,
+                                    onUserNavigationEnd: () {
+                                      if (current()) _tts.endUserNavigation();
+                                    },
                                     color: palette.fg,
                                     startOffset: _offset,
-                                    onOffset: _saveOffset,
-                                    onEnd: _onEnd,
+                                    onOffset: onOffset,
+                                    onEnd: onEnd,
                                     onPrev: prev == null ? null : () => _go(prev.cid, offset: kToEnd),
                                     // 全书最后一章再往后翻：这卷刚读完就庆祝一下
                                     onNext: next == null ? (_justFinished() == null ? null : () => _celebrate(_justFinished()!, hasNext: false)) : () => _go(next.cid),
@@ -1767,6 +1918,14 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                     icon: Icon(Icons.people_outline, size: 22, color: palette.fg),
                                     onPressed: _openCharactersPage,
                                   ),
+                                  if (defaultTargetPlatform == TargetPlatform.windows)
+                                    IconButton(
+                                      key: const ValueKey('reader_windows_stats'),
+                                      tooltip: hz(context, '阅读统计'),
+                                      visualDensity: VisualDensity.compact,
+                                      icon: Icon(Icons.data_usage_rounded, size: 22, color: palette.fg),
+                                      onPressed: () => _openReaderStats(palette, accent, novel),
+                                    ),
                                   const SizedBox(width: 4),
                                 ],
                               ),
@@ -1964,7 +2123,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
                                               ),
                                             for (final item in <(IconData, String, VoidCallback, VoidCallback?)>[
                                               (Icons.format_list_bulleted_rounded, '目录', () => _openCatalogueSheet(novel?.catalogue ?? const [], palette, accent), null),
-                                              (Bookmarks.has(widget.aid, _cid, _offset) ? Icons.bookmark : Icons.bookmark_border, '书签', _addBookmark, null),
+                                              (_bookmarked ? Icons.bookmark : Icons.bookmark_border, '书签', _addBookmark, null),
                                               (
                                                 autoActive ? Icons.stop_circle_outlined : Icons.slow_motion_video_rounded,
                                                 autoActive ? '停自动' : '自动阅读',
@@ -2032,7 +2191,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     final extent = _sidebarExtent(prefs);
     final sidebar = extent > 0;
     final characterId = _sidebarCharacterId;
-    final character = (sidebar || (_macSidebar && _sidebarOpen)) && characterId != null ? BookCharacters.byId(widget.aid, characterId) : null;
+    final showCharacter = sidebar || (_macSidebar && (_sidebarOpen || !_sidebarSlide.isDismissed));
+    final character = showCharacter && characterId != null ? BookCharacters.byId(widget.aid, characterId) : null;
     final media = MediaQuery.of(context);
     final readerMedia = sidebar ? media.copyWith(size: Size(media.size.width - extent, media.size.height)) : media;
     final Widget layout;
@@ -2140,8 +2300,9 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     if (pending != null && cid != _nextChapter?.cid) return;
     final private = Incognito.on;
     final ticket = ChapterCache.ticket(widget.aid, cid);
-    final download = downloads[key] ??= runInBackground(
-      () => _fetchChapterRaw(
+    final download = pending ?? _ChapterDownload();
+    if (pending == null) {
+      download.result = runInBackground(() => _fetchChapterRaw(
         ref.read(wenku8ClientProvider),
         ref.read(wenku8UrlsProvider),
         ref.read(unlockServiceProvider),
@@ -2149,14 +2310,16 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
         widget.aid,
         cid,
         cancelToken: _preloadCancel,
+        onPageReceived: () => download.received = true,
         // 即将翻入的正文沿用正常阅读的取页方式，但不触发前台验证提示。
         // 无痕、远处的预取和批量缓存只走静默请求。
         allowChallengeFallback: !private && cid == _nextChapter?.cid,
-      ),
-    );
+      ));
+      downloads[key] = download;
+    }
     try {
-      final raw = await download;
-      if (!mounted || _preloadCancel.isCancelled || isLockedContent(raw) || (Wenku8Parser.isCopyrightLockedText(raw.text) && raw.images.isEmpty)) return;
+      final raw = await download.result;
+      if (!mounted || _preloadCancel.isCancelled || _isReaderChapterLocked(raw)) return;
       if (cid == _nextChapter?.cid && downloads[key] == download && (!ref.exists(provider) || ref.read(provider).hasError)) {
         if (ref.exists(provider)) ref.invalidate(provider);
         // 订阅到转换、替换规则和高亮处理完成，避免 autoDispose 在异步处理中释放章节。
@@ -2174,7 +2337,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
     } on ChapterLockedException {
       // 取不到的受限章节留到前台打开时处理。
     } finally {
-      if (pending == null) unawaited(downloads.remove(key));
+      if (pending == null && downloads[key] == download) downloads.remove(key);
     }
   }
 
@@ -2200,11 +2363,15 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
   }
 
   /// 正文里的章节标题跟阅读设置的「繁体」走（不跟界面繁体）
-  String _bodyTitle(String t) => ref.read(readerPrefsProvider).hant ? Hant.loaded?.convert(t) ?? t : t;
+  Hant? get _readerHant => ref.read(readerPrefsProvider).hant ? Hant.loaded : null;
+  String _bodyTitle(String t) => _readerHant?.convert(t) ?? t;
 
   void _openCatalogueSheet(List<CatVolume> volumes, ReaderPalette palette, Color accent, {int tab = 0}) async {
     if (_allowsSidebar(ref.read(readerPrefsProvider))) {
-      setState(() => _sidebarCharacterId = null);
+      setState(() {
+        _sidebarCharacterId = null;
+        _sidebarTab = tab;
+      });
       if (await _setSidebar(true) || !mounted) return;
     }
     final panel = ++_bookmarkPanel;
@@ -2225,7 +2392,8 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       if (floatingHeader != null && docked) _setSidebar(false);
     }
     return ReaderCataloguePanel(
-      initialTab: initialTab,
+      initialTab: docked ? _sidebarTab : initialTab,
+      onTabChanged: docked ? (tab) => setState(() => _sidebarTab = tab) : null,
       docked: docked,
       floatingHeader: floatingHeader,
       onClose: floatingHeader == null || !docked ? null : () => _setSidebar(false),
@@ -2246,7 +2414,7 @@ class _ReaderPageState extends ConsumerState<ReaderPage> with WidgetsBindingObse
       },
       onSelectHighlight: (h) {
         closeFloating();
-        _jump(h.cid, offset: h.start);
+        _jump(h.cid, offset: h.start, highlight: h);
       },
       onEditHighlight: _editHighlight,
       onEditNote: _editNote,

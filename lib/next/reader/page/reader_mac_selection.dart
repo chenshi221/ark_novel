@@ -1,35 +1,20 @@
 part of '../reader_page.dart';
 
-extension _MacSelection on _ReaderPageState {
-  /// SelectionListener 给出的是正文中的实际位置。仅去掉选区两端的空白，保留原文换行和缩进。
-  (int, int)? _excerptRange(String body, String selected) {
-    final range = _nav.selectionRange;
-    if (range == null || range.$1 < 0 || range.$2 > body.length) return null;
-    final slice = body.substring(range.$1, range.$2);
-    final quote = slice.trim();
-    if (quote.isEmpty || quote.replaceAll(_ReaderPageState._wsRe, '') != selected.replaceAll(_ReaderPageState._wsRe, '')) return null;
-    final start = range.$1 + slice.length - slice.trimLeft().length;
-    return (start, start + quote.length);
-  }
+typedef _InkContext = ({String body, (int, int)? range, Hant? hant});
 
+extension _MacSelection on _ReaderPageState {
   /// 只编辑本书的同词规则，不改全局规则或其他书。关闭带有备注/人物关联的高亮时保留关联。
-  Future<void> _applyMark(ReplaceRule rule, Color? color, {String? note, required String inkWord}) async {
-    if (color == null && rule.kind == RuleKind.color) {
-      await ReplaceRules.clearBookColor(rule, inkWord);
+  Future<void> _applyMark(ReplaceRule rule, Color? color, {String? note, required String inkWord, _InkContext? inkContext}) async {
+    if (color == null) {
+      if (rule.kind == RuleKind.color) {
+        await ReplaceRules.clearBookColor(rule, inkWord, text: inkContext?.body, range: inkContext?.range, hant: inkContext?.hant);
+      } else {
+        await ReplaceRules.cancelHighlight(rule);
+      }
       return;
     }
     final rules = ReplaceRules.all();
     final index = rules.indexWhere((r) => r.id == rule.id);
-    if (color == null) {
-      if (index == -1) return;
-      if (rule.kind == RuleKind.highlight && (RuleNotes.get(widget.aid, rule.id).isNotEmpty || BookCharacters.byRuleId(widget.aid, rule.id) != null)) {
-        rules[index] = rules[index].copyWith(enabled: false);
-        await ReplaceRules.save(rules);
-      } else {
-        await ReplaceRules.remove(rule);
-      }
-      return;
-    }
     final updated = (index < 0 ? rule : rules[index]).copyWith(enabled: true, color: color.toARGB32());
     if (index < 0) {
       // 本书手动设置的字色要能覆盖已有的全局同词规则。
@@ -98,9 +83,10 @@ extension _MacSelection on _ReaderPageState {
     final raw = _selected ?? '';
     final chapter = ref.read(chapterProvider((widget.aid, _cid))).value;
     final body = chapter?.text ?? '';
-    final range = _excerptRange(body, raw);
+    final range = readerSelectionRange(body, raw, _nav.selectionRange);
+    final hant = _readerHant;
     final selected = range == null ? raw.trim() : body.substring(range.$1, range.$2);
-    final excerpt = range == null ? null : placeHighlights(body, HighlightStore.forChapter(widget.aid, _cid))
+    final excerpt = range == null ? null : placeHighlights(body, HighlightStore.forChapter(widget.aid, _cid), hant: hant)
         .where((h) => h.start == range.$1 && h.end == range.$2).firstOrNull;
     final pattern = _ReaderPageState._patternOf(selected);
     final rules = ReplaceRules.allView();
@@ -116,7 +102,6 @@ extension _MacSelection on _ReaderPageState {
 
     // Mac 直接右键可能只选到人名中的一个汉字。仅字色操作针对整个命中的词，复制、摘录等仍用实际选区。
     final inkMark = covering(chapter?.ink);
-    final hant = ref.read(readerPrefsProvider).hant ? Hant.loaded : null;
     final global = inkMark != null && inkMark.rule.aid.isEmpty
         ? inkMark
         : range == null ? null : ReplaceRules.globalColorAt(body, range.$1, range.$2, hant == null ? rules : ReplaceRules.traditionalView(hant));
@@ -125,12 +110,9 @@ extension _MacSelection on _ReaderPageState {
     final target = inkMark ?? (global?.rule.enabled == true ? global : null);
     final inkWord = target == null ? selected : body.substring(target.start, target.end);
     final inkPattern = ReplaceRule.selectionPattern(inkWord);
-    ReplaceRule? local(RuleKind kind, String target) {
-      final matches = rules.where((r) => r.aid == widget.aid && r.kind == kind && r.pattern == target);
-      return matches.where((r) => r.enabled).firstOrNull ?? matches.firstOrNull;
-    }
-    final ink = local(RuleKind.color, inkPattern);
-    final highlight = local(RuleKind.highlight, pattern);
+    final inkContext = (body: body, range: target == null ? range : (target.start, target.end), hant: hant);
+    final ink = ReplaceRules.selectionRule(widget.aid, RuleKind.color, inkPattern, hant: hant);
+    final highlight = ReplaceRules.selectionRule(widget.aid, RuleKind.highlight, pattern, hant: hant);
     final visibleInk = inkMark?.rule ?? (ink?.enabled == true ? ink : null);
     final visibleHighlight = covering(chapter?.marks)?.rule ?? (highlight?.enabled == true ? highlight : null);
     ReplaceRule ruleFor(RuleKind kind) => (kind == RuleKind.color ? ink : highlight) ?? ReplaceRule(
@@ -166,14 +148,14 @@ extension _MacSelection on _ReaderPageState {
             noted: visibleHighlight != null && RuleNotes.get(widget.aid, visibleHighlight.id).isNotEmpty,
             onPick: (kind, color) {
               close();
-              if (pattern.isNotEmpty) _applyMark(ruleFor(kind), color, inkWord: inkWord);
+              if (pattern.isNotEmpty) _applyMark(ruleFor(kind), color, inkWord: inkWord, inkContext: inkContext);
             },
             onCustom: (kind) {
               close();
               if (pattern.isEmpty) return;
               final other = kind == RuleKind.color ? visibleHighlight : visibleInk;
               _customMark(ruleFor(kind), kind == RuleKind.color ? inkWord : selected, palette, style, other == null ? null : Color(other.color),
-                  canClear: kind == RuleKind.color ? visibleInk != null : highlight?.enabled == true);
+                  canClear: kind == RuleKind.color ? visibleInk != null : highlight?.enabled == true, inkContext: inkContext);
             },
             onCopy: () {
               Clipboard.setData(ClipboardData(text: raw));
@@ -190,7 +172,7 @@ extension _MacSelection on _ReaderPageState {
             },
             onBookmark: () {
               close();
-              _addBookmark(selection: raw);
+              _addBookmark(selection: raw, range: range);
             },
             onReplace: () => _replaceFromSelection(region),
           ),
@@ -199,7 +181,8 @@ extension _MacSelection on _ReaderPageState {
     );
   }
 
-  Future<void> _customMark(ReplaceRule rule, String sample, ReaderPalette palette, TextStyle style, Color? other, {bool canClear = true}) async {
+  Future<void> _customMark(ReplaceRule rule, String sample, ReaderPalette palette, TextStyle style, Color? other,
+      {bool canClear = true, _InkContext? inkContext}) async {
     final isInk = rule.kind == RuleKind.color;
     var color = Color(rule.color);
     var note = isInk ? '' : RuleNotes.get(widget.aid, rule.id);
@@ -248,7 +231,7 @@ extension _MacSelection on _ReaderPageState {
         )),
       ),
     );
-    if (mounted && saved != null) await _applyMark(rule, saved ? color : null, note: isInk ? null : note.trim(), inkWord: sample);
+    if (mounted && saved != null) await _applyMark(rule, saved ? color : null, note: isInk ? null : note.trim(), inkWord: sample, inkContext: inkContext);
   }
 }
 
