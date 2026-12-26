@@ -236,16 +236,23 @@ class _AnnualBooks {
   _AnnualBooks(int year) : prefix = '$year-';
   final String prefix;
   final seconds = <String, int>{};
-  final days = <String, Set<String>>{};
+  final dated = <String, ({int seconds, Set<String> days})>{};
 
   void add(String aid, Map<String, Map<String, int>> chapters) {
+    var total = 0;
+    var hasDates = false;
+    final days = <String>{};
     for (final dates in chapters.values) {
+      if (dates.isNotEmpty) hasDates = true;
       for (final e in dates.entries) {
-        if (!e.key.startsWith(prefix) || e.value <= 0) continue;
-        seconds[aid] = (seconds[aid] ?? 0) + e.value;
-        (days[aid] ??= {}).add(e.key);
+        if (e.value <= 0) continue;
+        total += e.value;
+        days.add(e.key);
+        if (e.key.startsWith(prefix)) seconds[aid] = (seconds[aid] ?? 0) + e.value;
       }
     }
+    // 即使章节记录只有零秒，也不能当作完全没有日期，按完卷年份计入全书时长。
+    if (hasDates) dated[aid] = (seconds: total, days: days);
   }
 }
 
@@ -310,32 +317,32 @@ YearlySummary _buildYearlySummary({
 
   // 按章节秒数汇总当年每本书的阅读时长与天数
   final bookSec = totals.seconds;
-  final bookDays = totals.days;
+  final bookDays = {for (final e in totals.dated.entries) e.key: e.value.days.where((d) => d.startsWith(prefix)).length};
 
-  // 老数据回退：按章记时上线之前只有 bookDays 与 perBook，按该年天数占比估算
+  // 一本书可能同时有按天和按章的记录。扣除所有年份的章节时长，只在没有章节计时的阅读日之间分摊余量。
   final touchedAids = <String>{...bookSec.keys, for (final v in yearDone) v.$1};
+  final undated = {for (final v in yearDone) if (!totals.dated.containsKey(v.$1)) v.$1};
   for (final e in fallbackBookDays) {
-    final allDays = e.value;
-    final inYear = allDays.where((d) => d.startsWith(prefix)).toSet();
-    if (inYear.isEmpty) continue;
+    if (e.value.isEmpty) continue;
+    undated.remove(e.key);
+    final dated = totals.dated[e.key];
+    final missing = {for (final day in e.value) if (dated?.days.contains(day) != true) day};
+    final inYear = missing.where((d) => d.startsWith(prefix)).length;
+    if (inYear == 0) continue;
     touchedAids.add(e.key);
-    if (!bookSec.containsKey(e.key)) {
-      final totalBook = fallbackPerBook[e.key] ?? 0;
-      if (totalBook > 0 && allDays.isNotEmpty) {
-        final est = (totalBook * inYear.length / allDays.length).round();
-        if (est > 0) {
-          bookSec[e.key] = est;
-          bookDays[e.key] = inYear;
-        }
-      }
-    }
+    final residual = (fallbackPerBook[e.key] ?? 0) - (dated?.seconds ?? 0);
+    if (residual <= 0) continue;
+    // 用年末和年初的累计估值之差，避免各年分别取整多算或漏算一秒。
+    final before = missing.where((d) => d.compareTo(prefix) < 0).length;
+    int share(int days) => (residual * days / missing.length).round();
+    final estimate = share(before + inYear) - share(before);
+    if (estimate > 0) bookSec[e.key] = (bookSec[e.key] ?? 0) + estimate;
+    bookDays[e.key] = (bookDays[e.key] ?? 0) + inYear;
   }
   // 若按章与按天都没有（极早期仅存在 perBook 且当年有完卷），用完卷书籍兜底
-  if (bookSec.isEmpty && yearDone.isNotEmpty) {
-    for (final aid in yearDone.map((v) => v.$1).toSet()) {
-      final sec = fallbackPerBook[aid] ?? 0;
-      if (sec > 0) bookSec[aid] = sec;
-    }
+  for (final aid in undated) {
+    final sec = fallbackPerBook[aid] ?? 0;
+    if (sec > 0) bookSec[aid] = sec;
   }
 
   final infoCache = <String, ({String title, String author, String img})>{};
@@ -345,7 +352,7 @@ YearlySummary _buildYearlySummary({
     ..sort((a, b) {
       final cmp = bookSec[b]!.compareTo(bookSec[a]!);
       if (cmp != 0) return cmp;
-      final dCmp = (bookDays[b]?.length ?? 0).compareTo(bookDays[a]?.length ?? 0);
+      final dCmp = (bookDays[b] ?? 0).compareTo(bookDays[a] ?? 0);
       return dCmp != 0 ? dCmp : a.compareTo(b);
     });
 
@@ -359,7 +366,7 @@ YearlySummary _buildYearlySummary({
           author: info.author,
           img: info.img,
           seconds: bookSec[aid]!,
-          days: bookDays[aid]?.length ?? 0,
+          days: bookDays[aid] ?? 0,
         );
       }(),
   ];

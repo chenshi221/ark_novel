@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import '../../models/cat_chapter.dart';
 import '../../models/cat_volume.dart';
@@ -12,6 +15,30 @@ import '../routes.dart';
 import '../widgets.dart';
 import '../novel_providers.dart';
 import '../text.dart';
+
+/// 同时监听 Hive 索引变更与 [ChapterCache.changes]（在内存计数和热缓存更新完成后发出），
+/// 避免慢写盘时页面提前读到旧计数，也避免连续写入、删除同一章被去重。传 null 订阅整份离线列表。
+final cachePageChangesProvider = StreamProvider.autoDispose.family<int, String?>((ref, aid) {
+  final controller = StreamController<int>();
+  var tick = 0;
+  void emit() {
+    if (!controller.isClosed) controller.add(++tick);
+  }
+
+  final hiveSub = Hive.box('chapter_index').watch().listen((event) {
+    final key = event.key;
+    if (key is String && (aid == null ? !key.startsWith('pt|') : key.startsWith('$aid:'))) emit();
+  });
+  final tallySub = ChapterCache.changes.listen((changedAid) {
+    if (aid == null || changedAid.isEmpty || changedAid == aid) emit();
+  });
+  ref.onDispose(() {
+    hiveSub.cancel();
+    tallySub.cancel();
+    controller.close();
+  });
+  return controller.stream;
+});
 
 /// 单本书的缓存管理：按卷列出章节，标出已缓存的，可选中若干章下载或删除。
 class CacheBookPage extends ConsumerStatefulWidget {
@@ -25,6 +52,7 @@ class CacheBookPage extends ConsumerStatefulWidget {
 
 class _CacheBookPageState extends ConsumerState<CacheBookPage> {
   final _picked = <String>{};
+  Set<String>? _deleting;
   final _expanded = <String>{};
   bool _expandedInit = false;
   List<CatVolume>? _cachedCatalogue;
@@ -46,6 +74,7 @@ class _CacheBookPageState extends ConsumerState<CacheBookPage> {
     super.didUpdateWidget(old);
     if (old.aid != widget.aid) {
       _picked.clear();
+      _deleting = null;
       _expanded.clear();
       _expandedInit = false;
       _cachedCatalogue = null;
@@ -53,9 +82,31 @@ class _CacheBookPageState extends ConsumerState<CacheBookPage> {
     }
   }
 
+  Future<void> _deletePicked() async {
+    if (_deleting != null || _picked.isEmpty) return;
+    final aid = widget.aid;
+    final submitted = Set.of(_picked);
+    setState(() => _deleting = submitted);
+    Object? error;
+    try {
+      await ChapterCache.removeChapters(aid, submitted);
+    } catch (e) {
+      error = e;
+    }
+    if (!mounted || aid != widget.aid || !identical(_deleting, submitted)) return;
+    setState(() {
+      _deleting = null;
+      if (error == null) _picked.removeAll(submitted);
+    });
+    if (error != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('删除缓存失败：$error')));
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final novel = ref.watch(novelProvider(widget.aid));
+    ref.watch(cachePageChangesProvider(widget.aid));
     final task = ref.watch(downloadProvider.select((m) => m[widget.aid]));
     final data = novel.value;
     final canExport = data != null && ExportBook.availableCount(widget.aid, data.catalogue) > 0;
@@ -158,12 +209,7 @@ class _CacheBookPageState extends ConsumerState<CacheBookPage> {
                         const Spacer(),
                         OutlinedButton(
                           style: OutlinedButton.styleFrom(minimumSize: const Size(0, 44)),
-                          onPressed: _picked.isEmpty
-                              ? null
-                              : () async {
-                                  await ChapterCache.removeChapters(widget.aid, _picked);
-                                  setState(_picked.clear);
-                                },
+                          onPressed: _picked.isEmpty || _deleting != null ? null : _deletePicked,
                           child: const Text('删除选中'),
                         ),
                         const SizedBox(width: 8),

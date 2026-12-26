@@ -1,5 +1,14 @@
 part of '../volumes_page.dart';
 
+// 正文卷允许跳过插图，纯插图卷则用插图章本身显示阅读进度。
+extension _VolumeProgress on Vol {
+  bool get _illustrationsOnly => illus != null && cids.isNotEmpty && textCids.isEmpty;
+
+  Iterable<String> get progressCids => _illustrationsOnly ? cids : textCids;
+
+  bool finished(Map<String, int> done, Set<String> read) => _illustrationsOnly ? cids.every(read.contains) : done.containsKey(title);
+}
+
 /// 叠在一起的卷封面：最前面的最大，越往两边越小、越往后压，越暗。
 /// 封面自己画（按离当前页的距离排先后），上面盖一层透明的 PageView 只管滑动和点击。
 class _Carousel extends StatelessWidget {
@@ -41,6 +50,7 @@ class _Carousel extends StatelessWidget {
       for (var i = 0; i < vols.length; i++)
         if (!vols[i].cids.any(read.contains)) i,
     };
+    final finishedVols = {for (final v in vols) if (v.finished(done, read)) v};
     return LayoutBuilder(
       builder: (context, c) {
         final h = c.maxHeight * 0.92;
@@ -88,7 +98,7 @@ class _Carousel extends StatelessWidget {
                             final card = _VolumeCard(
                               url: coverOf(v),
                               width: w,
-                              done: done.containsKey(v.title),
+                              done: finishedVols.contains(v),
                               reading: i == reading,
                               untouched: from == null && untouched,
                               shade: lerp(from?.dim ?? 0, shade + (from != null && untouched ? 0.2 : 0)),
@@ -123,8 +133,12 @@ class _Carousel extends StatelessWidget {
                 button: true,
                 selected: i == cur,
                 label: vols[i].title,
-                hint: hz(context, i == cur ? '点击开始阅读，长按换封面' : '点击切换到这一卷'),
-                child: GestureDetector(behavior: HitTestBehavior.opaque, onTap: () => onTap(i, vols[i]), onLongPress: () => onLongPress(vols[i])),
+                hint: hz(context, i != cur ? '点击切换到这一卷' : (vols[i].cids.isEmpty ? '暂无章节，长按换封面' : '点击开始阅读，长按换封面')),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: i == cur && vols[i].cids.isEmpty ? null : () => onTap(i, vols[i]),
+                  onLongPress: () => onLongPress(vols[i]),
+                ),
               ),
             ),
           ],
@@ -204,10 +218,13 @@ class _VolumeCard extends StatelessWidget {
 }
 
 String _progress(String aid, Vol v) {
+  if (v.cids.isEmpty) return '暂无章节';
   final read = ReadState.readView(aid);
-  final at = Volumes.done(aid)[v.title];
+  final cids = v.progressCids;
+  final done = Volumes.done(aid);
+  final at = v.finished(done, read) ? done[v.title] : null;
   final d = at == null ? null : DateTime.fromMillisecondsSinceEpoch(at);
-  return ['已读 ${v.textCids.where(read.contains).length} / ${v.textCids.length} 章', if (d != null) '${d.year}.${d.month}.${d.day} 读完'].join(' · ');
+  return ['已读 ${cids.where(read.contains).length} / ${cids.length} 章', if (d != null) '${d.year}.${d.month}.${d.day} 读完'].join(' · ');
 }
 
 /// 没展开时封面下面的一行：卷名和进度，切卷时按方向在遮罩内滚入。
@@ -338,7 +355,7 @@ class _DetailsState extends State<_Details> {
     final p = ReadingProgress.of(aid);
     final inVol = p != null && v.cids.contains(p.cid);
     final next = startCid(aid, v);
-    final label = inVol ? '继续读' : (v.textCids.every(read.contains) ? '重读这一卷' : '开始读');
+    final label = next == null ? '暂无章节' : (inVol ? '继续读' : (v.progressCids.every(read.contains) ? '重读这一卷' : '开始读'));
     final rating = Volumes.rating(aid, v.title);
     final markedCids = Bookmarks.bookmarkedCids(aid);
     const muted = TextStyle(color: Colors.white60);
@@ -377,9 +394,11 @@ class _DetailsState extends State<_Details> {
                         scale: 0.975,
                         child: FilledButton.icon(
                           style: FilledButton.styleFrom(minimumSize: const Size(0, 40), textStyle: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
-                          onPressed: () => context.push(Routes.reader(aid, next)).then((_) {
-                            if (mounted) setState(() {});
-                          }),
+                          onPressed: next == null
+                              ? null
+                              : () => context.push(Routes.reader(aid, next)).then((_) {
+                                  if (mounted) setState(() {});
+                                }),
                           icon: const Icon(Icons.play_arrow, size: 20),
                           label: Text(label),
                         ),
@@ -631,9 +650,10 @@ class _VolList extends StatelessWidget {
               itemCount: vols.length,
               itemBuilder: (context, i) {
                 final v = vols[i];
-                final finished = done.containsKey(v.title);
-                final total = v.textCids.length;
-                final progress = i == reading && !finished && total > 0 ? v.textCids.where(read.contains).length / total : null;
+                final finished = v.finished(done, read);
+                final cids = v.progressCids;
+                final total = cids.length;
+                final progress = i == reading && !finished && total > 0 ? cids.where(read.contains).length / total : null;
                 return AppPressScale(
                   scale: 0.96,
                   child: GestureDetector(

@@ -99,8 +99,8 @@ class _VolumesPageState extends ConsumerState<VolumesPage> with SingleTickerProv
   /// 点最前面那卷：封面绕书脊翻开、放大铺满屏幕，进阅读页。动画放在最上层的 Overlay 里，阅读页推上来以后再淡出。
   void _openBook(Vol v, String url) {
     final cid = startCid(widget.aid, v);
+    if (cid == null || _opening != null) return;
     final box = _coverKey.currentContext?.findRenderObject() as RenderBox?;
-    if (_opening != null) return;
     if (MediaQuery.disableAnimationsOf(context) || box == null || !box.hasSize) {
       context.push(Routes.reader(widget.aid, cid)).then((_) {
         if (mounted) setState(() {});
@@ -269,7 +269,7 @@ class _VolumesPageState extends ConsumerState<VolumesPage> with SingleTickerProv
       return KeyEventResult.handled;
     }
     if ((key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.numpadEnter || key == LogicalKeyboardKey.space) && vols.isNotEmpty) {
-      _openBook(vols[cur], cover);
+      if (vols[cur].cids.isNotEmpty) _openBook(vols[cur], cover);
       return KeyEventResult.handled;
     }
     if (key == LogicalKeyboardKey.escape) {

@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/material.dart' hide Text;
+import 'package:flutter/services.dart' show MissingPluginException;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:hive_ce_flutter/hive_flutter.dart';
@@ -28,21 +29,38 @@ class _StoragePageState extends ConsumerState<StoragePage> {
 
   static const _customResourceDirs = ['font', 'reader_bg', 'char_avatar', 'avatar'];
 
+  Future<int> _fileBytes(File file) async {
+    try {
+      return await file.length();
+    } on PathNotFoundException {
+      return 0; // 扫描时缓存可能刚被清除。权限等其他错误交给页面报告。
+    }
+  }
+
+  Stream<FileSystemEntity> _list(Directory dir, {bool recursive = false}) {
+    try {
+      // 递归枚举途中某个子目录被清理时，略过该错误，仍接收后续条目。
+      return dir.list(recursive: recursive, followLinks: false).handleError((Object _) {}, test: (e) => e is PathNotFoundException);
+    } on PathNotFoundException {
+      return const Stream.empty();
+    }
+  }
+
   Future<int> _dirBytes(Directory dir) async {
-    if (!await dir.exists()) return 0;
     var n = 0;
-    await for (final entity in dir.list(recursive: true)) {
-      if (entity is File) n += await entity.length();
+    await for (final entity in _list(dir, recursive: true)) {
+      if (entity is File) n += await _fileBytes(entity);
     }
     return n;
   }
 
   /// Hive 的数据文件都在同一个目录：正文、网页备份单列，其余算"其他数据"；同时统计自定义资源目录。
   Future<List<(String, int)>> _measure() async {
+    final imageStore = ref.read(imageStoreProvider);
     var text = 0, pages = 0, other = 0;
-    await for (final f in File(Hive.box('session').path!).parent.list()) {
+    await for (final f in _list(File(Hive.box('session').path!).parent)) {
       if (f is! File || !f.path.endsWith('.hive')) continue;
-      final n = await f.length();
+      final n = await _fileBytes(f);
       switch (p.basename(f.path)) {
         case 'chapters.hive':
           text += n;
@@ -59,9 +77,11 @@ class _StoragePageState extends ConsumerState<StoragePage> {
       for (final sub in _customResourceDirs) {
         customBytes += await _dirBytes(Directory(p.join(support.path, sub)));
       }
-    } catch (_) {}
+    } on MissingPluginException {
+      // 没有应用支持目录的环境仍可统计 Hive 和图片。
+    }
 
-    final images = await ref.read(imageStoreProvider).diskBytes();
+    final images = await imageStore.diskBytes();
 
     return [
       ('章节正文', text),
@@ -147,7 +167,10 @@ class _StoragePageState extends ConsumerState<StoragePage> {
                             }
                           : null,
                     ),
-                  if (!snap.hasData) const XTile(title: '正在计算…'),
+                  if (snap.hasError)
+                    XTile(title: '存储空间计算失败', trailing: TextButton(onPressed: _refresh, child: const Text('重试')))
+                  else if (!snap.hasData)
+                    const XTile(title: '正在计算…'),
                 ],
               ),
             ),

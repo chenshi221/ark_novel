@@ -4,7 +4,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../color_picker.dart';
 import '../library.dart' show LibraryStore;
 import '../motion.dart';
-import '../reader/reader_page.dart';
 import '../rules.dart';
 import '../stats.dart';
 import '../widgets.dart';
@@ -20,37 +19,52 @@ class RulesPage extends ConsumerStatefulWidget {
 }
 
 class _RulesPageState extends ConsumerState<RulesPage> {
-  late List<ReplaceRule> _rules = ReplaceRules.all();
+  final _swipeStarts = <String, ReplaceRule>{};
 
-  Future<void> _commit(List<ReplaceRule> next) async {
-    await ReplaceRules.save(next);
-    _refresh();
+  int _locate(List<ReplaceRule> rules, String id) {
+    final index = rules.indexWhere((r) => r.id == id);
+    if (index < 0) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('这条规则已被删除')));
+    return index;
   }
 
-  void _refresh() {
-    if (!mounted) return;
-    ref.invalidate(chapterProvider);
-    setState(() => _rules = ReplaceRules.all());
+  // 同步可能只调整了顺序或其他规则。仅目标本身发生冲突时中止。
+  int _unchangedIndex(List<ReplaceRule> rules, ReplaceRule initial, {bool deleting = false}) {
+    final index = _locate(rules, initial.id);
+    Record fields(ReplaceRule r) => (r.pattern, r.replacement, r.enabled, r.kind, r.color, r.name, r.aid);
+    if (index < 0 || fields(rules[index]) == fields(initial)) return index;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(deleting ? '这条规则已被修改，已取消删除' : '这条规则已被修改，请重新编辑')));
+    return -1;
   }
 
-  Future<void> _edit(int? index) async {
-    final rule = await showRuleDialog(context, initial: index == null ? null : _rules[index]);
-    if (rule == null) return;
-    final next = [..._rules];
-    final at = index;
-    if (at == null) {
+  Future<void> _edit(ReplaceRule? initial) async {
+    final rule = await showRuleDialog(context, initial: initial);
+    if (!mounted || rule == null) return;
+    final next = ReplaceRules.all();
+    if (initial == null) {
       next.add(rule);
     } else {
+      final at = _unchangedIndex(next, initial);
+      if (at < 0) return;
       next[at] = rule;
     }
-    await _commit(next);
+    await ReplaceRules.save(next);
   }
 
-  Future<void> _deleteAt(int index) async {
-    final removed = _rules[index];
+  Future<void> _toggle(String id, bool enabled) async {
+    final next = ReplaceRules.all();
+    final index = _locate(next, id);
+    if (index < 0 || next[index].enabled == enabled) return;
+    next[index] = next[index].copyWith(enabled: enabled);
+    await ReplaceRules.save(next);
+  }
+
+  Future<bool> _delete(ReplaceRule initial) async {
+    final rules = ReplaceRules.allView();
+    final index = _unchangedIndex(rules, initial, deleting: true);
+    if (index < 0) return false;
+    final removed = rules[index];
     final removedNotes = await ReplaceRules.remove(removed);
-    _refresh();
-    if (!mounted) return;
+    if (!mounted) return true;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
@@ -58,22 +72,20 @@ class _RulesPageState extends ConsumerState<RulesPage> {
           content: Text('已删除规则「${removed.kind == RuleKind.replace ? removed.pattern : removed.label}」'),
           action: SnackBarAction(
             label: hz(context, '撤销'),
-            onPressed: () async {
-              await ReplaceRules.undoRemove(removed, index, removedNotes);
-              _refresh();
-            },
+            onPressed: () => ReplaceRules.undoRemove(removed, index, removedNotes),
           ),
         ),
       );
+    return true;
   }
 
-  Widget _row(int i, ReplaceRule r) {
+  Widget _row(ReplaceRule r) {
     final scheme = Theme.of(context).colorScheme;
     final replace = r.kind == RuleKind.replace;
     final bookTitle = r.aid.isEmpty ? '' : LibraryStore.shown(r.aid, ReadingStats.info(r.aid).title);
     final scope = r.aid.isNotEmpty ? (bookTitle.isNotEmpty && !bookTitle.startsWith('#') ? ' · 仅《$bookTitle》' : ' · 仅本书') : ' · 全局';
     return Dismissible(
-      key: ValueKey('${r.id}_$i'),
+      key: ValueKey(r.id),
       direction: DismissDirection.endToStart,
       background: Container(
         color: scheme.error,
@@ -88,23 +100,32 @@ class _RulesPageState extends ConsumerState<RulesPage> {
           ],
         ),
       ),
-      onDismissed: (_) => _deleteAt(i),
+      // 列表重建会更新回调，必须保留手势开始时看到的规则。确认与实际删除之间不再等待收起动画。
+      onUpdate: (details) {
+        if (details.progress == 0) {
+          _swipeStarts.remove(r.id);
+        } else {
+          _swipeStarts.putIfAbsent(r.id, () => r);
+        }
+      },
+      resizeDuration: null,
+      confirmDismiss: (_) => _delete(_swipeStarts.remove(r.id) ?? r),
       child: XTile(
         leading: replace
             ? const XLeading(icon: Icons.find_replace)
             : XLeading(color: Color(r.color), child: Text('文', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: Color(r.color)))),
         title: replace ? r.pattern : r.label,
         subtitle: replace ? (r.replacement.isEmpty ? '删除匹配内容$scope' : '替换为「${r.replacement}」$scope') : '${r.kind == RuleKind.color ? '文字着色' : '背景高亮'}$scope${r.pattern == r.label ? '' : ' · ${r.pattern}'}',
-        onTap: () => _edit(i),
+        onTap: () => _edit(r),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
             IconButton(
               tooltip: hz(context, '删除规则'),
               icon: Icon(Icons.delete_outline, size: 20, color: scheme.onSurfaceVariant),
-              onPressed: () => _deleteAt(i),
+              onPressed: () => _delete(r),
             ),
-            Switch(value: r.enabled, onChanged: (v) => _commit([..._rules]..[i] = r.copyWith(enabled: v))),
+            Switch(value: r.enabled, onChanged: (v) => _toggle(r.id, v)),
           ],
         ),
       ),
@@ -113,13 +134,21 @@ class _RulesPageState extends ConsumerState<RulesPage> {
 
   @override
   Widget build(BuildContext context) {
-    final replaces = [for (final (i, r) in _rules.indexed) if (r.kind == RuleKind.replace) (i, r)];
-    final marks = [for (final (i, r) in _rules.indexed) if (r.kind != RuleKind.replace) (i, r)];
+    ref.watch(replaceRulesChangesProvider);
+    // 手势期间被同步删除的行会直接移出列表，不再进入 confirmDismiss。
+    ref.listen(replaceRulesChangesProvider, (_, _) {
+      if (_swipeStarts.isEmpty) return;
+      final rules = ReplaceRules.allView();
+      _swipeStarts.removeWhere((id, _) => _locate(rules, id) < 0);
+    });
+    final rules = ReplaceRules.allView();
+    final replaces = [for (final r in rules) if (r.kind == RuleKind.replace) r];
+    final marks = [for (final r in rules) if (r.kind != RuleKind.replace) r];
     return Scaffold(
       appBar: AppBar(title: const Text('正则规则'), actions: [IconButton(tooltip: hz(context, '添加规则'), icon: const Icon(Icons.add), onPressed: () => _edit(null))]),
       body: AppCrossfade(
         fill: true,
-        child: _rules.isEmpty
+        child: rules.isEmpty
             ? KeyedSubtree(
                 key: const ValueKey('empty'),
                 child: contentWidth(XEmpty(icon: Icons.find_replace, title: '还没有规则', detail: '替换：去除章节中的广告、统一用字\n着色 / 高亮：标出人名等关键词，阅读时点按可添加备注', action: '添加规则', onAction: () => _edit(null))),
@@ -129,9 +158,9 @@ class _RulesPageState extends ConsumerState<RulesPage> {
                 child: contentWidth(ListView(
                   padding: const EdgeInsets.only(bottom: 32),
                   children: [
-                    if (replaces.isNotEmpty) ...[const XGroupTitle('替换'), for (final (i, r) in replaces) _row(i, r)],
+                    if (replaces.isNotEmpty) ...[const XGroupTitle('替换'), for (final r in replaces) _row(r)],
                     if (replaces.isNotEmpty && marks.isNotEmpty) const XDivider(),
-                    if (marks.isNotEmpty) ...[const XGroupTitle('着色与高亮'), for (final (i, r) in marks) _row(i, r)],
+                    if (marks.isNotEmpty) ...[const XGroupTitle('着色与高亮'), for (final r in marks) _row(r)],
                   ],
                 )),
               ),

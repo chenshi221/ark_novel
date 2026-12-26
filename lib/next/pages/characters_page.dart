@@ -5,7 +5,7 @@ import 'dart:ui' as ui;
 
 import 'package:dio/dio.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show kIsWeb, listEquals;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -13,7 +13,6 @@ import 'package:hive_ce_flutter/hive_flutter.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../models/cat_volume.dart';
-import '../../models/content.dart';
 import '../bangumi.dart';
 import '../book_search.dart';
 import '../cache.dart';
@@ -32,11 +31,25 @@ import '../volumes.dart';
 import '../widgets.dart';
 import '../x_list.dart';
 import 'book_search_sheet.dart';
-import '../novel_providers.dart' show novelProvider;
+import '../novel_providers.dart' show novelProvider, readerNovelProvider;
 
 part 'characters/character_detail_sheets.dart';
 part 'characters/character_bgm_import.dart';
 part 'characters/character_editor.dart';
+
+/// 只在搜索或选图时需要目录。保持订阅直到首份数据到达，避免自动释放中断加载。
+Future<List<CatVolume>> _loadCharacterCatalogue(WidgetRef ref, String aid) async {
+  final reader = readerNovelProvider(aid);
+  final detail = novelProvider(aid);
+  final useReader = ref.exists(reader) && !ref.read(reader).hasError;
+  if (!useReader && ref.exists(detail) && ref.read(detail).hasError) ref.invalidate(detail);
+  final sub = ref.listenManual(useReader ? reader.future : detail.future, (_, _) {});
+  try {
+    return (await sub.read()).catalogue;
+  } finally {
+    sub.close();
+  }
+}
 
 /// 人物 / 设定词典页面（路由 `/novel/:aid/characters`）。
 class CharactersPage extends ConsumerStatefulWidget {
@@ -57,6 +70,7 @@ class _CharactersPageState extends ConsumerState<CharactersPage> {
   bool _onlyHighlighted = false;
   final _revealed = <String>{}; // 当前会话中已点击展开防剧透笔记的角色 id
   bool _batchFetchingCn = false;
+  bool _loadingCatalogue = false;
   int _batchCnDone = 0;
   int _batchCnTotal = 0;
   CancelToken? _batchToken;
@@ -77,12 +91,12 @@ class _CharactersPageState extends ConsumerState<CharactersPage> {
   }
 
   String _bookTitle() {
-    final novel = ref.read(novelProvider(widget.aid)).value;
+    final reader = readerNovelProvider(widget.aid);
+    final detail = novelProvider(widget.aid);
+    final novel = (ref.exists(reader) ? ref.read(reader).value : null) ?? (ref.exists(detail) ? ref.read(detail).value : null);
     if (novel != null && novel.detail.title.isNotEmpty) return novel.detail.title;
     return BangumiCovers.bookTitle(widget.aid) ?? LibraryStore.shown(widget.aid, ReadingStats.info(widget.aid).title);
   }
-
-  List<CatVolume> _catalogue() => ref.read(novelProvider(widget.aid)).value?.catalogue ?? const [];
 
   void _snack(String msg) {
     if (!mounted) return;
@@ -108,7 +122,7 @@ class _CharactersPageState extends ConsumerState<CharactersPage> {
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
-      builder: (_) => _CharacterEditorSheet(aid: widget.aid, initial: initial, catalogue: _catalogue()),
+      builder: (_) => _CharacterEditorSheet(aid: widget.aid, initial: initial),
     );
     if (saved == true && mounted) {
       setState(() {});
@@ -261,17 +275,33 @@ class _CharactersPageState extends ConsumerState<CharactersPage> {
     }
   }
 
-  void _searchAppearances(BookCharacter c) {
+  Future<void> _searchAppearances(BookCharacter c) async {
     final terms = c.searchTerms;
-    if (terms.isEmpty) return;
-    showBookSearchSheet(
+    if (terms.isEmpty || _loadingCatalogue) return;
+    final aid = widget.aid;
+    setState(() => _loadingCatalogue = true);
+    final List<CatVolume> catalogue;
+    try {
+      catalogue = await _loadCharacterCatalogue(ref, aid);
+    } catch (_) {
+      if (mounted && widget.aid == aid) _snack('目录加载失败，请重试');
+      return;
+    } finally {
+      if (mounted) setState(() => _loadingCatalogue = false);
+    }
+    if (!mounted || widget.aid != aid || ModalRoute.of(context)?.isCurrent == false) return;
+    if (catalogue.every((v) => v.chapters.isEmpty)) {
+      _snack('本书暂无章节');
+      return;
+    }
+    await showBookSearchSheet(
       context,
-      aid: widget.aid,
-      catalogue: _catalogue(),
+      aid: aid,
+      catalogue: catalogue,
       initialQuery: terms.length > 1 ? terms.map(RegExp.escape).join('|') : terms.first,
       initialRegex: terms.length > 1,
       initialScope: BookSearchScope.allCached,
-      onSelectHit: (hit) => context.push(Routes.reader(widget.aid, hit.cid, offset: hit.offset)),
+      onSelectHit: (hit) => context.push(Routes.reader(aid, hit.cid, offset: hit.offset)),
     );
   }
 
@@ -301,6 +331,7 @@ class _CharactersPageState extends ConsumerState<CharactersPage> {
     return Scaffold(
       appBar: AppBar(
         title: const Text('人物词典'),
+        bottom: _loadingCatalogue ? const PreferredSize(preferredSize: Size.fromHeight(2), child: LinearProgressIndicator(minHeight: 2)) : null,
         actions: [
           IconButton(
             tooltip: hz(context, '从 Bangumi 导入'),
@@ -610,7 +641,8 @@ class _CharactersPageState extends ConsumerState<CharactersPage> {
                         child: Switch(
                           value: hlOn,
                           onChanged: (v) async {
-                            await BookCharacters.upsert(c, enableHighlight: v);
+                            final latest = BookCharacters.byId(widget.aid, c.id);
+                            if (latest != null) await BookCharacters.upsert(latest, enableHighlight: v);
                           },
                         ),
                       ),

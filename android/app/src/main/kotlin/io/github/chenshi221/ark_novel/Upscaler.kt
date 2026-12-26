@@ -49,18 +49,26 @@ class Upscaler private constructor(private val context: Context) {
 
     // 一张图要分配几十 MB（输出 4 倍大小的浮点缓冲、Bitmap），像素按行读写避免整图 IntArray 峰值，用完的 Bitmap 马上 recycle，不等 GC
     private fun run(input: ByteArray): ByteArray {
-        var bmp = BitmapFactory.decodeByteArray(input, 0, input.size) ?: throw IllegalArgumentException("图片解码失败")
-        val long = max(bmp.width, bmp.height)
-        if (long > MAX_INPUT) {
-            val s = MAX_INPUT.toFloat() / long
-            val scaled = Bitmap.createScaledBitmap(bmp, (bmp.width * s).roundToInt(), (bmp.height * s).roundToInt(), true)
-            if (scaled !== bmp) bmp.recycle()
-            bmp = scaled
-        }
-        val w = bmp.width
-        val h = bmp.height
-        val inBuf = ByteBuffer.allocateDirect(w * h * 3 * 4).order(ByteOrder.nativeOrder())
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(input, 0, input.size, bounds)
+        require(bounds.outWidth > 0 && bounds.outHeight > 0) { "图片尺寸无效" }
+        val long = max(bounds.outWidth, bounds.outHeight)
+        // 首次分配像素时长边最多约为目标的两倍，再按原始宽高比精确缩放。
+        var sample = 1
+        while (long / sample >= 2 * MAX_INPUT) sample *= 2
+        val scale = minOf(1f, MAX_INPUT.toFloat() / long)
+        val w = (bounds.outWidth * scale).roundToInt().coerceAtLeast(1)
+        val h = (bounds.outHeight * scale).roundToInt().coerceAtLeast(1)
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        var bmp = BitmapFactory.decodeByteArray(input, 0, input.size, options) ?: throw IllegalArgumentException("图片解码失败")
+        val inBuf: ByteBuffer
         try {
+            if (bmp.width != w || bmp.height != h) {
+                val scaled = Bitmap.createScaledBitmap(bmp, w, h, true)
+                if (scaled !== bmp) bmp.recycle()
+                bmp = scaled
+            }
+            inBuf = ByteBuffer.allocateDirect(w * h * 3 * 4).order(ByteOrder.nativeOrder())
             val inRow = IntArray(w)
             for (y in 0 until h) {
                 bmp.getPixels(inRow, 0, w, 0, y, w, 1)
@@ -94,7 +102,7 @@ class Upscaler private constructor(private val context: Context) {
                 result.setPixels(outRow, 0, ow, 0, y, ow, 1)
             }
             return ByteArrayOutputStream().use {
-                result.compress(Bitmap.CompressFormat.JPEG, 92, it)
+                check(result.compress(Bitmap.CompressFormat.JPEG, 92, it) && it.size() > 0) { "JPEG 编码失败" }
                 it.toByteArray()
             }
         } finally {

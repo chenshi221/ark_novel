@@ -6,15 +6,25 @@ import 'package:hive_ce_flutter/hive_flutter.dart';
 
 import '../env.dart';
 import '../motion.dart';
+import '../read_state.dart';
 import '../routes.dart';
 import '../stats.dart';
 import '../volume_covers.dart';
 import '../volumes.dart' show Vol, Volumes, volumeChangeForProvider, volumeMetaChangesProvider;
 import '../widgets.dart';
 import '../text.dart';
+import 'report_page.dart';
+
+// 目录或同名卷的已读章节变化时，按卷名存储的完读日期可能不变。
+final _wallChanges = StreamProvider.autoDispose((ref) {
+  return Hive.box('session').watch().where((event) {
+    final key = event.key;
+    return key is String && (key.startsWith('vols:') || key.startsWith('vdone:') || key.startsWith('read:'));
+  }).map((event) => (event, event.deleted));
+});
 
 /// 书籍墙：读完的每一卷（参考豆瓣的年度记录），按年份分组，每年顶部是数量和每月柱状图。点一卷进它的阅读报告。
-/// 整页只在已读完卷列表（`vdone:*` / `vols:*`）实际变化时重建；单本书后台抓到封面或改评分只刷新该书的 [_VolumeTile]。
+/// 卷名重复时额外关注该书的已读章节。单本书后台抓到封面或改评分只刷新该书的 [_VolumeTile]。
 class WallPage extends ConsumerStatefulWidget {
   const WallPage({super.key});
 
@@ -25,6 +35,7 @@ class WallPage extends ConsumerStatefulWidget {
 class _WallPageState extends ConsumerState<WallPage> {
   Map<String, Map<String, int>> _doneRefs = const {};
   Map<String, List<Vol>> _volRefs = const {};
+  final _duplicateAids = <String>{};
   List<(String, int, Vol, int)> _all = const [];
   Map<int, List<(String, int, Vol, int)>> _years = const {};
   Map<String, ({String title, String author, String img})> _infos = const {};
@@ -63,7 +74,28 @@ class _WallPageState extends ConsumerState<WallPage> {
     final (doneRefs, volRefs) = _snapshotDoneRefs();
     _doneRefs = doneRefs;
     _volRefs = volRefs;
-    final all = Volumes.allDone();
+    final all = <(String, int, Vol, int)>[];
+    _duplicateAids.clear();
+    for (final MapEntry(key: aid, value: done) in doneRefs.entries) {
+      if (done.isEmpty) continue;
+      final vols = volRefs[aid]!;
+      final seen = <String>{};
+      final duplicates = {for (final v in vols) if (done.containsKey(v.title) && !seen.add(v.title)) v.title};
+      if (duplicates.isNotEmpty) _duplicateAids.add(aid);
+      late final read = ReadState.readView(aid);
+      for (final (index, v) in vols.indexed) {
+        final at = done[v.title];
+        if (at == null) continue;
+        // 唯一卷名仍可使用旧完读记录。同名时逐卷核对正文，纯插图卷核对插图章。
+        if (duplicates.contains(v.title)) {
+          final text = v.textCids;
+          final cids = text.isEmpty ? v.cids : text;
+          if (cids.isEmpty || !cids.every(read.contains)) continue;
+        }
+        all.add((aid, index, v, at));
+      }
+    }
+    all.sort((a, b) => b.$4.compareTo(a.$4));
     final years = <int, List<(String, int, Vol, int)>>{};
     final infos = <String, ({String title, String author, String img})>{};
     for (final e in all) {
@@ -75,14 +107,23 @@ class _WallPageState extends ConsumerState<WallPage> {
     _infos = infos;
   }
 
+  void _refreshIfChanged() {
+    final (nextDone, nextVols) = _snapshotDoneRefs();
+    if (!_sameRefs(nextDone, nextVols)) setState(_rebuildData);
+  }
+
   @override
   Widget build(BuildContext context) {
-    // 仅订阅卷完读/结构变更，避免后台单张封面下载触发整墙检查与重建
-    ref.listen<int>(volumeMetaChangesProvider, (_, _) {
-      final (nextDone, nextVols) = _snapshotDoneRefs();
-      if (!_sameRefs(nextDone, nextVols) && mounted) {
-        setState(_rebuildData);
+    ref.listen<int>(volumeMetaChangesProvider, (_, _) => _refreshIfChanged());
+    ref.listen(_wallChanges, (_, change) {
+      final key = change.value?.$1.key;
+      if (key is! String) return;
+      if (key.startsWith('read:')) {
+        if (_duplicateAids.contains(key.substring(5))) setState(_rebuildData);
+        return;
       }
+      if (key.startsWith('vols:') && _doneRefs[key.substring(5)]?.isNotEmpty != true) return;
+      _refreshIfChanged();
     });
     final theme = Theme.of(context);
     final all = _all;
@@ -216,7 +257,7 @@ class _VolumeTile extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final (aid, index, v, at) = entry;
+    final (aid, _, v, at) = entry;
     // 按书号细粒度订阅卷封面与评分变化，单张封面下载完成只刷新对应项
     ref.watch(volumeChangeForProvider(aid));
     final cover = ref.read(volumeCoverQueueProvider).volCover(aid, v, info.img);
@@ -227,7 +268,14 @@ class _VolumeTile extends ConsumerWidget {
       hoverScale: isDesktop ? 1.015 : 1.0,
       child: InkWell(
         borderRadius: BookCoverFrame.radius,
-        onTap: () => context.push(Routes.report(aid, vol: index)),
+        onTap: () {
+          final index = ReportPage.volumeIndex(aid, v);
+          if (index == null) {
+            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('目录已更新，无法定位这一卷')));
+            return;
+          }
+          context.push(Routes.report(aid, vol: index));
+        },
         child: Stack(
           fit: StackFit.expand,
           children: [

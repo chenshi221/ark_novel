@@ -9,7 +9,12 @@ import 'incognito.dart';
 import 'motion.dart';
 import 'text.dart';
 
-bool get lockSupported => !kIsWeb && (defaultTargetPlatform == TargetPlatform.android || defaultTargetPlatform == TargetPlatform.iOS || defaultTargetPlatform == TargetPlatform.macOS);
+bool get lockSupported =>
+    !kIsWeb &&
+    switch (defaultTargetPlatform) {
+      TargetPlatform.android || TargetPlatform.iOS || TargetPlatform.macOS || TargetPlatform.windows => true,
+      _ => false,
+    };
 
 bool get secureScreenSupported => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
 
@@ -63,28 +68,39 @@ class _AppGuardState extends ConsumerState<AppGuard> with WidgetsBindingObserver
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     if (_locked) WidgetsBinding.instance.addPostFrameCallback((_) => _unlock());
+    if (secureScreenSupported) {
+      _secure.setMethodCallHandler((call) async {
+        if (call.method != 'onWindowAttached') throw MissingPluginException();
+        if (mounted) _syncSecure(force: true);
+      });
+    }
     _syncSecure();
   }
 
-  void _syncSecure() {
+  void _syncSecure({bool force = false}) {
     if (!secureScreenSupported) return;
     final incognito = ref.read(incognitoProvider);
     final mode = AppPrefs.read(P.secure, 0);
     final want = mode == 1 || (mode == 2 && incognito);
-    if (want != _secureOn) {
+    if (force || want != _secureOn) {
       _secureOn = want;
-      _secure.invokeMethod('setSecure', {'secure': want}).ignore();
+      _secure.invokeMethod<void>('setSecure', {'secure': want}).catchError((_) {
+        if (_secureOn == want) _secureOn = null;
+      });
     }
   }
 
   @override
   void dispose() {
+    if (secureScreenSupported) _secure.setMethodCallHandler(null);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    // audio_service 复用引擎时 Android 的窗口可能已经换过，即使没开应用锁也要重新下发。
+    if (state == AppLifecycleState.resumed) _syncSecure(force: true);
     // 系统的验证界面会让 App 暂停又恢复：验证期间的这些事件不算离开，不然刚解锁又锁上、反复弹验证
     if (!lockSupported || !AppPrefs.read(P.lock, false) || _asking) return;
     final desktop = defaultTargetPlatform == TargetPlatform.macOS || defaultTargetPlatform == TargetPlatform.windows;
@@ -106,10 +122,10 @@ class _AppGuardState extends ConsumerState<AppGuard> with WidgetsBindingObserver
     _asking = true;
     final bool ok;
     try {
-      // 开锁之后系统里关掉了锁屏密码：没法验证了，直接放行，不然再也进不了 App
+      // Windows Hello 忙碌时也会报告不可用，必须保持锁定等用户重试。其他平台保留移除系统锁屏后的放行行为。
       final canAuth = widget.canAuth ?? _canAuthenticate;
       final auth = widget.onAuthenticate ?? _prompt;
-      ok = !await canAuth() || await auth('解锁 Ark Novel');
+      ok = await canAuth() ? await auth('解锁 Ark Novel') : defaultTargetPlatform != TargetPlatform.windows;
     } finally {
       _asking = false;
       _pausedAt = null;

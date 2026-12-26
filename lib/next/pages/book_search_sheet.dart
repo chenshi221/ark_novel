@@ -113,6 +113,7 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
   final List<BookSearchHit> _pendingHits = [];
   BookSearchCancelToken? _cancel;
   bool _searching = false;
+  String _resultsQuery = '';
   int _scanned = 0;
   int _total = 0;
   int _totalHits = 0;
@@ -142,9 +143,7 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
 
   @override
   void dispose() {
-    _debounce?.cancel();
-    _clearPendingProgress();
-    _cancel?.cancel();
+    _cancelSearch();
     _controller.dispose();
     super.dispose();
   }
@@ -164,7 +163,13 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
     _lastProgressFlushAt = null;
   }
 
-  void _resetResults() {
+  void _resetResults(String query) {
+    _resultsQuery = query;
+    _scanned = 0;
+    _total = 0;
+    _totalHits = 0;
+    _truncated = false;
+    _error = null;
     _hits.clear();
     _rows.clear();
     _lastGroupCid = null;
@@ -212,90 +217,92 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
     });
   }
 
-  Future<void> _runSearch() async {
+  void _cancelSearch() {
     _debounce?.cancel();
-    _clearPendingProgress();
+    _debounce = null;
     _cancel?.cancel();
+    _cancel = null;
+    _clearPendingProgress();
+  }
+
+  void _stopSearch() {
+    // 输入已变化但防抖还未触发时，列表和待刷新的命中仍属于上一个关键词。
+    final keep = _controller.text.trim() == _resultsQuery;
+    if (keep) _flushPendingProgress();
+    _cancelSearch();
+    setState(() {
+      _searching = false;
+      if (!keep) _resetResults('');
+    });
+  }
+
+  Future<void> _runSearch() async {
+    _cancelSearch();
     final q = _controller.text.trim();
-    if (q.isEmpty) {
-      setState(() {
-        _searching = false;
-        _scanned = 0;
-        _total = 0;
-        _totalHits = 0;
-        _truncated = false;
-        _error = null;
-        _resetResults();
-      });
-      return;
-    }
+    setState(() {
+      _searching = q.isNotEmpty;
+      _resetResults(q);
+    });
+    if (q.isEmpty) return;
 
     final token = BookSearchCancelToken();
     _cancel = token;
-    setState(() {
-      _searching = true;
-      _error = null;
-      _scanned = 0;
-      _total = 0;
-      _totalHits = 0;
-      _truncated = false;
-      _resetResults();
-    });
 
-    Hant? hant;
-    if (ref.read(readerPrefsProvider).hant) {
-      try {
-        hant = Hant.loaded ?? await Hant.load();
-      } catch (_) {}
-    }
-    if (!mounted || token.isCancelled) return;
+    bool current() => mounted && identical(_cancel, token) && !token.isCancelled;
+    try {
+      Hant? hant;
+      if (ref.read(readerPrefsProvider).hant) {
+        try {
+          hant = Hant.loaded ?? await Hant.load();
+        } catch (_) {}
+      }
+      if (!current()) return;
 
-    final result = await BookSearchEngine.search(
-      aid: widget.aid,
-      catalogue: widget.catalogue,
-      query: q,
-      scope: _scope,
-      currentCid: widget.currentCid,
-      currentChapterText: widget.currentChapterText,
-      isRegex: _isRegex,
-      hant: hant,
-      cancelToken: token,
-      onProgress: (p) {
-        if (!mounted || token.isCancelled) return;
-        _pendingProgress = p;
-        if (p.newHits.isNotEmpty) _pendingHits.addAll(p.newHits);
-        final now = DateTime.now();
-        final last = _lastProgressFlushAt;
-        if (last == null || now.difference(last) >= _progressThrottle) {
-          _flushPendingProgress();
-        } else if (_progressTimer == null) {
-          final remain = _progressThrottle - now.difference(last);
-          _progressTimer = Timer(remain, () {
-            if (!mounted || token.isCancelled) return;
+      final result = await BookSearchEngine.search(
+        aid: widget.aid,
+        catalogue: widget.catalogue,
+        query: q,
+        scope: _scope,
+        currentCid: widget.currentCid,
+        currentChapterText: widget.currentChapterText,
+        isRegex: _isRegex,
+        hant: hant,
+        cancelToken: token,
+        onProgress: (p) {
+          if (!current()) return;
+          _pendingProgress = p;
+          if (p.newHits.isNotEmpty) _pendingHits.addAll(p.newHits);
+          final now = DateTime.now();
+          final last = _lastProgressFlushAt;
+          if (last == null || now.difference(last) >= _progressThrottle) {
             _flushPendingProgress();
-          });
-        }
-      },
-    );
+          } else if (_progressTimer == null) {
+            final remain = _progressThrottle - now.difference(last);
+            _progressTimer = Timer(remain, () {
+              if (!current()) return;
+              _flushPendingProgress();
+            });
+          }
+        },
+      );
 
-    if (!mounted || token.isCancelled) return;
-    _progressTimer?.cancel();
-    _progressTimer = null;
-    _pendingProgress = null;
-    final leftover = _pendingHits.isEmpty ? const <BookSearchHit>[] : List<BookSearchHit>.of(_pendingHits);
-    _pendingHits.clear();
-    setState(() {
-      _searching = false;
+      if (!current()) return;
       _scanned = result.scannedChapters;
       _total = result.totalChapters;
       _totalHits = result.totalHits;
       _truncated = result.truncated;
       _error = result.error;
-      if (leftover.isNotEmpty) _appendHits(leftover);
-      if (_hits.length < result.hits.length) {
-        _appendHits(result.hits.sublist(_hits.length));
+      // 最终结果包含尚未显示的节流批次，只补齐未追加的部分。
+      if (_hits.length < result.hits.length) _appendHits(result.hits.sublist(_hits.length));
+    } catch (e) {
+      if (current()) _error = '搜索失败：$e';
+    } finally {
+      if (current()) {
+        _clearPendingProgress();
+        _cancel = null;
+        setState(() => _searching = false);
       }
-    });
+    }
   }
 
   Widget _snippetText(BookSearchHit hit, ThemeData theme) {
@@ -433,11 +440,7 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
                   axis: Axis.horizontal,
                   duration: AppMotion.fast,
                   child: TextButton(
-                    onPressed: () {
-                      _cancel?.cancel();
-                      _flushPendingProgress();
-                      setState(() => _searching = false);
-                    },
+                    onPressed: _stopSearch,
                     child: const Text('停止'),
                   ),
                 ),
@@ -475,7 +478,7 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
                                 : (_searching
                                       ? '正在检索中…'
                                       : (_error != null
-                                            ? '请检查正则表达式语法。'
+                                            ? (_error!.startsWith('正则表达式无效') ? '请检查正则表达式语法。' : '请重新搜索。')
                                             : (_scope == BookSearchScope.allCached && cachedCount == 0 && _scanned == 0
                                                   ? '未找到结果（当前暂无已缓存章节）。'
                                                   : '未找到匹配内容。'))),
@@ -513,6 +516,7 @@ class _BookSearchSheetState extends ConsumerState<_BookSearchSheet> {
                         final hit = (row as _HitRow).hit;
                         return InkWell(
                           onTap: () {
+                            if (_controller.text.trim() != _resultsQuery) return;
                             Navigator.pop(context);
                             widget.onSelectHit(hit);
                           },

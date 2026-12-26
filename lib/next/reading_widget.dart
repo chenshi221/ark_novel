@@ -22,20 +22,31 @@ class ReadingWidget {
   static const _channel = MethodChannel('ark/widget');
   static StreamController<Uri>? _clickController;
   static bool _handlerRegistered = false;
+  static int _refreshId = 0;
+  static int _lastLaunchId = 0;
+  static Future<void>? _receiving;
 
   @visibleForTesting
   static bool? supportedOverride;
 
   static bool get supported => supportedOverride ?? (!kIsWeb && Platform.isAndroid);
 
+  /// 变动后的刷新会防抖两秒，等待期间也不能再写入旧历史。
+  static void invalidatePendingRefresh() => _refreshId++;
+
   static Future<void> push(VolumeCoverQueue covers, ImageStore images, AppPalette palette, ThemeMode mode) async {
     if (!supported) return;
+    final request = ++_refreshId;
     try {
-      final books = [
-        for (final h in ReadingHistory.latest(limit: 4))
-          if (splitCrop(covers.bookCover(h.aid, h.img)) case (:final url, :final crop)) // 和书架上同一张封面，手动裁过的按裁剪框裁
-            {'aid': h.aid, 'cid': h.cid, 'cover': await _coverPath(images, url), if (crop != null) 'crop': [crop.left, crop.top, crop.width, crop.height]},
-      ];
+      final books = <Map<String, Object>>[];
+      for (final h in ReadingHistory.latest(limit: 4)) {
+        final (:url, :crop) = splitCrop(covers.bookCover(h.aid, h.img));
+        final path = await _coverPath(images, url);
+        if (request != _refreshId) return;
+        books.add({'aid': h.aid, 'cid': h.cid, 'cover': path, if (crop != null) 'crop': [crop.left, crop.top, crop.width, crop.height]});
+      }
+      final icon = palette.art == null ? null : await _icon(palette.art!);
+      if (request != _refreshId) return;
       await _channel.invokeMethod<void>('saveAll', <String, String?>{
         'books': jsonEncode(books),
         'mode': switch (mode) {
@@ -49,21 +60,45 @@ class ReadingWidget {
         'accentDark': _hex(palette.accentDark),
         'subLight': _hex(AppColors.inkSoft),
         'subDark': _hex(AppColors.paperSoft),
-        'icon': palette.art == null ? null : await _icon(palette.art!),
+        'icon': icon,
       });
+      if (request != _refreshId) return;
       await _channel.invokeMethod<void>('updateWidget');
     } catch (_) {} // 小组件更新失败不影响 App
   }
 
-  /// 读取冷启动（或 Activity 重建）时由桌面小组件带入的初始链接；读取后原生侧会清空防止重复触发。
-  static Future<Uri?> initialUri() async {
+  /// 同一点击可能同时触发通道推送和前台恢复。主界面切换时 [accept] 可拒收，留给新界面重新读取。
+  static Future<Uri?> initialUri({bool Function(Uri uri)? accept}) => receiveLaunch(accept ?? (_) => true);
+
+  /// 切换书籍时旧阅读器退出需要等待动画。串行接收，确保并发的唤醒不会同时处理同一队首。
+  static Future<Uri?> receiveLaunch(FutureOr<bool> Function(Uri uri) accept) async {
     if (!supported) return null;
+    final previous = _receiving;
+    final done = Completer<void>();
+    _receiving = done.future;
     try {
-      final raw = await _channel.invokeMethod<String>('getInitialUri');
-      if (raw == null || raw.isEmpty) return null;
-      return Uri.tryParse(raw);
+      if (previous != null) await previous;
+      final raw = await _channel.invokeMethod<Object?>('getInitialUri');
+      final (id, text) = switch (raw) {
+        {'id': final int id, 'uri': final String text} => (id, text),
+        final String text => (null, text),
+        _ => (null, ''),
+      };
+      final uri = text.isEmpty ? null : Uri.tryParse(text);
+      if (uri == null) return null;
+      final duplicate = id != null && id <= _lastLaunchId;
+      if (!duplicate && !await accept(uri)) return null;
+      if (id != null) {
+        if (!duplicate) _lastLaunchId = id;
+        // 通道在确认前断开时，下次重新确认，避免跳转两次。原生侧按编号匹配，旧确认不会清掉新点击。
+        await _channel.invokeMethod<void>('ackWidgetLaunch', id).catchError((_) {});
+      }
+      return duplicate ? null : uri;
     } catch (_) {
       return null;
+    } finally {
+      if (identical(_receiving, done.future)) _receiving = null;
+      done.complete();
     }
   }
 

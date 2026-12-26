@@ -24,6 +24,7 @@ import '../motion.dart';
 import '../volume_covers.dart';
 import '../volumes.dart' show Vol, Volumes, volumeChangeForProvider;
 import 'book_search_sheet.dart';
+import 'cache_book_page.dart' show cachePageChangesProvider;
 import 'categories_page.dart';
 import 'cover_picker_page.dart';
 import '../progress.dart';
@@ -283,6 +284,7 @@ class _BodyState extends ConsumerState<_Body> {
     final theme = Theme.of(context);
     final d = data.detail;
     ref.watch(volumeChangeForProvider(aid)); // 仅订阅本书卷封面/读完状态变化
+    ref.watch(cachePageChangesProvider(aid));
     final cover = ref.read(volumeCoverQueueProvider).bookCover(aid, d.imgUrl);
     final inLib = ref.watch(libraryProvider.select((s) => s.books.containsKey(aid)));
     final progress = ReadingProgress.of(aid);
@@ -1144,13 +1146,13 @@ class _DownloadRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final task = ref.watch(downloadProvider.select((m) => m[aid]));
-    final cached = task?.done ?? ChapterCache.count(aid);
     final running = task?.running ?? false;
+    final cached = running ? task!.done : ChapterCache.count(aid);
     return Row(
       children: [
         Expanded(
           child: Text(
-            running ? '正在缓存 $cached/${chapters.length}' : (task?.error ?? '已缓存正文 $cached/${chapters.length} 章'),
+            running ? '正在缓存 $cached/${chapters.length}' : '已缓存正文 $cached/${chapters.length} 章${task?.error == null ? '' : ' · ${task!.error}'}',
             style: Theme.of(context).textTheme.bodySmall?.copyWith(color: Theme.of(context).colorScheme.onSurfaceVariant),
           ),
         ),
