@@ -55,8 +55,9 @@ class Wenku8NovelDetail {
 class Wenku8Parser {
   const Wenku8Parser._();
 
-  static final _bookHtmRe = RegExp(r'/book/(\d+)\.htm');
-  static final _articleInfoIdRe = RegExp(r'articleinfo\.php\?id=(\d+)');
+  static final _bookHtmRe = RegExp(r'(?:^|/)book/(\d+)\.htm$');
+  static final _tableEnd = RegExp(r'</table\s*>', caseSensitive: false);
+  static final _catalogueCell = RegExp(r'<td\b[^>]*\b[cv]css\b', caseSensitive: false);
   static final _heatRe = RegExp(r'[热熱]度[：:]\s*([^，,\s]+)');
   static final _trendingRe = RegExp(r'指[数數][^：:]*[：:]\s*([^，,\s]+)');
   static final _bookIdRe = RegExp(r'book/(\d+)');
@@ -66,6 +67,20 @@ class Wenku8Parser {
   static final _trimEdgesRe = RegExp(r'^[\n\s]*|[\n\s]*$');
   static final _paraSplitRe = RegExp(r'\n\s*\n');
 
+  static String? _listAid(String href) {
+    try {
+      final uri = Uri.tryParse(href);
+      if (uri == null) return null;
+      final pathId = _bookHtmRe.firstMatch(uri.path)?[1];
+      if (pathId != null) return pathId;
+      final query = uri.queryParameters;
+      final id = query['aid'] ?? (uri.path.endsWith('articleinfo.php') ? query['id'] : null);
+      return id != null && _digitsRe.hasMatch(id) ? id : null;
+    } on FormatException {
+      return null;
+    }
+  }
+
   /// 排行、分类、搜索等列表页。[baseUrl] 用于补全详情页和缺省封面地址。
   static List<NovelCover> novelList(String html, {required String baseUrl}) => novelListDoc(parse(html), baseUrl: baseUrl);
 
@@ -73,36 +88,28 @@ class Wenku8Parser {
     final origin = baseUrl.startsWith('http://') || baseUrl.startsWith('https://') ? baseUrl : 'https://$baseUrl';
     final List<NovelCover> result = [];
     final Element? contentElement = doc.getElementById("content");
-    if (contentElement == null) return result;
+    if (contentElement == null || isErrorPageDoc(doc)) _throwUnexpected(doc, '未找到书籍列表');
 
     const String targetStyle = "width:373px;height:136px;float:left;margin:5px 0px 5px 5px;";
     for (final Element novelItem in contentElement.querySelectorAll('[style="$targetStyle"]')) {
       final String rawImg = novelItem.querySelector("img")?.attributes['src'] ?? '';
       final String title = novelItem.querySelector("a")?.attributes['title'] ?? "";
       final String href = novelItem.querySelector("div")?.querySelector("a")?.attributes['href'] ?? '';
-      if (href.isEmpty) continue;
-      final String detailUrl = href.startsWith('http') ? href : "$origin$href";
+      final aid = _listAid(href);
+      if (aid == null) continue;
 
       final String img = (rawImg == "/images/noimg.jpg" || rawImg.isEmpty)
           ? "$origin/modules/article/images/nocover.jpg"
           : ImageUrlHelper.normalize(rawImg);
 
-      String aid = "";
-      final bookIndex = detailUrl.indexOf("book/");
-      final htmIndex = detailUrl.indexOf(".htm");
-      if (bookIndex != -1 && htmIndex != -1 && htmIndex > bookIndex + 5) {
-        aid = detailUrl.substring(bookIndex + 5, htmIndex);
-      } else {
-        final aidIndex = detailUrl.indexOf("aid=");
-        final bidIndex = detailUrl.indexOf("&bid=");
-        if (aidIndex != -1 && bidIndex != -1 && bidIndex > aidIndex + 4) {
-          aid = detailUrl.substring(aidIndex + 4, bidIndex);
-        }
-      }
-
       if (title.isNotEmpty) result.add(NovelCover(title, img, aid));
     }
-    return result.isNotEmpty ? result : _novelListFallback(contentElement);
+    if (result.isNotEmpty) return result;
+    final fallback = _novelListFallback(contentElement);
+    if (fallback.isEmpty && contentElement.querySelector('table.grid') == null && maxPageDoc(doc) == 0) {
+      _throwUnexpected(doc, '书籍列表页面结构异常');
+    }
+    return fallback;
   }
 
   /// 结构和预期不一致时的兜底：收集页面里所有指向书籍详情的链接（`/book/123.htm` 或 `articleinfo.php?id=123`），按书号去重。
@@ -111,7 +118,8 @@ class Wenku8Parser {
     final out = <NovelCover>[];
     for (final a in content.querySelectorAll('a')) {
       final href = a.attributes['href'] ?? '';
-      final aid = _bookHtmRe.firstMatch(href)?.group(1) ?? _articleInfoIdRe.firstMatch(href)?.group(1);
+      if (!href.contains('book/') && !href.contains('articleinfo.php') && !href.contains('readbookcase.php')) continue;
+      final aid = _listAid(href);
       if (aid == null) continue;
       final title = (a.attributes['title'] ?? a.text).trim();
       if (title.isEmpty || !seen.add(aid)) continue;
@@ -237,6 +245,7 @@ class Wenku8Parser {
       if (i == 3) title = title.split("(")[0];
       blocks.add(RecommendBlock(title, main.querySelectorAll(_coverStyle).map(_recommendCover).nonNulls.toList()));
     }
+    if (isErrorPageDoc(document) || !blocks.any((block) => block.list.isNotEmpty)) _throwUnexpected(document, '首页推荐页面结构异常');
     return blocks;
   }
 
@@ -248,6 +257,10 @@ class Wenku8Parser {
 
     final List<CatVolume> volumes = [];
     const invalid = '章节目录结构不完整';
+    // HTML 解析器会自动补齐表格。只认最后一个目录单元格之后原文中的结束标签。
+    final raw = html.replaceAll(RegExp(r'<!--[\s\S]*?(?:-->|$)'), '');
+    final lastCell = raw.lastIndexOf(_catalogueCell);
+    if (lastCell < 0 || raw.indexOf(_tableEnd, lastCell) < 0) _throwUnexpected(doc, invalid);
     final seen = <String>{};
     String? currentVolumeTitle;
     List<CatChapter> currentChapters = [];
@@ -265,7 +278,10 @@ class Wenku8Parser {
 
       for (final td in row.querySelectorAll('td.ccss')) {
         final linkEl = td.querySelector('a');
-        if (linkEl == null) continue;
+        if (linkEl == null) {
+          if (td.text.trim().isNotEmpty) _throwUnexpected(doc, invalid);
+          continue;
+        }
         final title = linkEl.text.trim();
         final href = linkEl.attributes['href']?.trim() ?? '';
         String? cid;
@@ -282,7 +298,7 @@ class Wenku8Parser {
     if (currentVolumeTitle != null) {
       volumes.add(CatVolume(title: currentVolumeTitle, chapters: currentChapters));
     }
-    if (seen.isEmpty) _throwUnexpected(doc, invalid);
+    if (seen.isEmpty || currentChapters.isEmpty) _throwUnexpected(doc, invalid);
     return volumes;
   }
 
@@ -488,9 +504,9 @@ class Wenku8Parser {
       if (tables.isEmpty) return null;
       final String title = tables[0].querySelectorAll('span').first.querySelector('b')?.text.trim() ?? '';
       final String imgUrl = ImageUrlHelper.normalize(content.querySelectorAll('img').first.attributes['src']?.trim() ?? '');
-      final int idx = bookHref.indexOf('bid=');
-      if (idx == -1) return null;
-      return NovelCover(title, imgUrl, bookHref.substring(idx + 4));
+      final bid = Uri.tryParse(bookHref)?.queryParameters['bid'];
+      if (title.isEmpty || bid == null || !_digitsRe.hasMatch(bid)) return null;
+      return NovelCover(title, imgUrl, bid);
     } catch (_) {
       return null;
     }

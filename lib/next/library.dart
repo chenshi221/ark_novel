@@ -214,6 +214,16 @@ class LibraryState {
 class LibraryController extends Notifier<LibraryState> {
   // 同步合并完会重建这个 provider：放在实例上的话，新实例不知道旧实例还在推送，会同时推一遍
   static bool _syncing = false;
+  static LibraryController? _pendingPush;
+
+  static void _finishSync() {
+    _syncing = false;
+    final pending = _pendingPush;
+    _pendingPush = null;
+    // 只再跑普通推送。结果未知的 sent / verify 必须等下次拉取网站书架再核对。
+    if (pending != null) unawaited(pending._push());
+  }
+
   static int _bgPauseCount = 0;
   static Completer<void>? _bgResumeCompleter;
 
@@ -451,7 +461,11 @@ class LibraryController extends Notifier<LibraryState> {
 
   /// 只推本地排队的操作，不拉网站书架（加入 / 移出后马上调）。
   Future<void> _push() async {
-    if (!ref.mounted || !_online || _syncing) return;
+    if (!ref.mounted || !_online) return;
+    if (_syncing) {
+      _pendingPush = this;
+      return;
+    }
     final uid = (ref.read(sessionProvider) as SessionLoggedIn).user.uid;
     // 新账号先拉书架建立自己的绑定，不能把旧账号的队列和 bid 发给它。
     if (_box.get('lib:imported') != uid || _box.get('lib:opsFor') != uid) return;
@@ -459,7 +473,7 @@ class LibraryController extends Notifier<LibraryState> {
     try {
       await _flush(ref.read(apiProvider), null, uid);
     } finally {
-      _syncing = false;
+      _finishSync();
     }
   }
 
@@ -613,7 +627,7 @@ class LibraryController extends Notifier<LibraryState> {
     } catch (e) {
       return e.toString();
     } finally {
-      _syncing = false;
+      _finishSync();
     }
   }
 

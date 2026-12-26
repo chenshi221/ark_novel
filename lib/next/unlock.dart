@@ -42,6 +42,17 @@ class UnlockAddonStore {
 
   static String? _lastRaw;
   static UnlockAddonConfig? _lastConfig;
+  static CancelToken _generation = CancelToken();
+
+  static void _invalidate() {
+    _generation.cancel('扩展配置已更改');
+    _generation = CancelToken();
+    _lastRaw = null;
+    _lastConfig = null;
+  }
+
+  static Future<void> _clearMisses(Box box) =>
+      box.deleteAll([for (final key in box.keys.whereType<String>()) if (key.startsWith('unlock:txt:')) key]);
 
   static UnlockAddonConfig? get current {
     if (!Hive.isBoxOpen('session')) return null;
@@ -68,17 +79,17 @@ class UnlockAddonStore {
 
   static Future<void> save(UnlockAddonConfig config) async {
     final raw = jsonEncode(config.toJson());
-    await Hive.box('session').put(storageKey, raw);
-    _lastRaw = raw;
-    _lastConfig = config;
+    final box = Hive.box('session');
+    if (raw == box.get(storageKey)) return;
+    _invalidate();
+    await Future.wait([box.put(storageKey, raw), _clearMisses(box)]);
   }
 
   static Future<void> clear() async {
-    if (Hive.isBoxOpen('session')) {
-      await Hive.box('session').delete(storageKey);
-    }
-    _lastRaw = null;
-    _lastConfig = null;
+    _invalidate();
+    if (!Hive.isBoxOpen('session')) return;
+    final box = Hive.box('session');
+    await Future.wait([box.delete(storageKey), _clearMisses(box)]);
   }
 }
 
@@ -141,6 +152,10 @@ class UnlockService {
   Dio _getTxtDio() => _txtDio ??= _createTxtDio();
 
   void dispose() {
+    for (final task in _importing.values) {
+      if (!task.internalCancel.isCancelled) task.internalCancel.cancel('扩展服务已关闭');
+    }
+    _importing.clear();
     _apiDio?.close();
     _apiDio = null;
     _txtDio?.close();
@@ -176,10 +191,46 @@ class UnlockService {
     return dio;
   }
 
-  Future<Content> chapter(String aid, String cid, Future<List<CatVolume>> Function(CancelToken token) catalogue, {CancelToken? cancelToken}) async {
+  Future<Content> chapter(
+    String aid,
+    String cid,
+    Future<List<CatVolume>> Function(CancelToken token) catalogue, {
+    CancelToken? cancelToken,
+    BookCacheSnapshot? bookGen,
+  }) async {
     if (cancelToken?.isCancelled == true) {
       throw cancelToken!.cancelError ?? DioException.requestCancelled(requestOptions: RequestOptions(path: 'unlock:$aid:$cid'), reason: 'cancelled');
     }
+    // 在任何异步步骤之前固定书和扩展的代号，包括备用接口及首次查缓存的等待。
+    final snapshot = bookGen ?? ChapterCache.snapshot(aid);
+    if (snapshot.ticket(cid) != ChapterCache.ticket(aid, cid)) throw const ChapterLockedException('本章缓存已删除');
+    final generation = UnlockAddonStore._generation;
+    final request = CancelToken();
+    void cancel(DioException e) {
+      if (!request.isCancelled) request.cancel(e.error);
+    }
+
+    final detachConfig = listenForCancel(generation, cancel);
+    final detachCaller = cancelToken == null ? null : listenForCancel(cancelToken, cancel);
+    try {
+      final result = await _chapter(aid, cid, catalogue, snapshot, generation, request);
+      if (generation.cancelError case final error?) throw error;
+      if (request.cancelError case final error?) throw error;
+      return result;
+    } finally {
+      detachConfig();
+      detachCaller?.call();
+    }
+  }
+
+  Future<Content> _chapter(
+    String aid,
+    String cid,
+    Future<List<CatVolume>> Function(CancelToken token) catalogue,
+    BookCacheSnapshot snapshot,
+    CancelToken generation,
+    CancelToken cancelToken,
+  ) async {
     final addon = UnlockAddonStore.current;
     if (addon == null) {
       throw const ChapterLockedException('尚未导入妙妙小工具扩展包。');
@@ -187,9 +238,9 @@ class UnlockService {
 
     if (addon.api != null && apiEnabled) {
       try {
-        return await _fetchFromApi(addon.api!, aid, cid, cancelToken: cancelToken);
+        return await _fetchFromApi(addon.api!, aid, cid, addon.match, cancelToken: cancelToken);
       } catch (e) {
-        if ((e is DioException && e.type == DioExceptionType.cancel) || cancelToken?.isCancelled == true) rethrow;
+        if ((e is DioException && e.type == DioExceptionType.cancel) || cancelToken.isCancelled || generation.isCancelled) rethrow;
         if (addon.fullText == null) {
           if (e is ChapterLockedException) rethrow;
           throw ChapterLockedException('$e');
@@ -209,6 +260,9 @@ class UnlockService {
     }
 
     final done = await cached();
+    if (generation.cancelError case final error?) throw error;
+    if (cancelToken.cancelError case final error?) throw error;
+    if (snapshot.ticket(cid) != ChapterCache.ticket(aid, cid)) throw const ChapterLockedException('本章缓存已删除');
     if (done != null) return done;
 
     final seen = _box.get('unlock:txt:$aid') as Map?;
@@ -217,72 +271,62 @@ class UnlockService {
     final lastTs = (seen?['ts'] as int?) ?? 0;
     final stale = DateTime.now().millisecondsSinceEpoch - lastTs > const Duration(minutes: 30).inMilliseconds;
     if (had || !known || stale) {
-      await _importFullTextSingleFlight(fullText, aid, catalogue, cancelToken: cancelToken);
-      final c = await cached();
-      if (c != null) return c;
+      // 若节点已选完或旧任务不能写入重下的章节，先等落盘，仍缺目标章时再以该章为目标补查。
+      bool lateJoin;
+      do {
+        lateJoin = await _importFullTextSingleFlight(fullText, aid, cid, catalogue, snapshot, generation, cancelToken);
+        if (snapshot.ticket(cid) != ChapterCache.ticket(aid, cid)) throw const ChapterLockedException('本章缓存已删除');
+        final c = await cached();
+        if (c != null) return c;
+      } while (lateJoin);
     }
     throw ChapterLockedException(fullText.lockedMessage);
   }
 
-  Future<void> _importFullTextSingleFlight(
+  Future<bool> _importFullTextSingleFlight(
     UnlockFullTextRule rule,
     String aid,
-    Future<List<CatVolume>> Function(CancelToken token) catalogue, {
-    CancelToken? cancelToken,
-  }) {
-    if (cancelToken?.isCancelled == true) {
-      return Future.error(cancelToken!.cancelError ?? DioException.requestCancelled(requestOptions: RequestOptions(path: 'unlock:txt:$aid'), reason: 'cancelled'));
-    }
+    String cid,
+    Future<List<CatVolume>> Function(CancelToken token) catalogue,
+    BookCacheSnapshot snapshot,
+    CancelToken generation,
+    CancelToken cancelToken,
+  ) {
     var entry = _importing[aid];
-    if (entry != null && entry.internalCancel.isCancelled) {
+    if (entry != null && (entry.internalCancel.isCancelled || entry.generation != generation || entry.snapshot.book != snapshot.book)) {
+      if (!entry.internalCancel.isCancelled) entry.internalCancel.cancel('导入任务已失效');
       _importing.remove(aid);
       entry = null;
     }
     if (entry == null) {
       final internalCancel = CancelToken();
-      final created = _InflightImport(internalCancel);
+      final created = _InflightImport(internalCancel, snapshot, generation);
       _importing[aid] = created;
-      created.future = _importFullText(rule, aid, catalogue, cancelToken: internalCancel).whenComplete(() {
+      created.future = _importFullText(rule, aid, catalogue, created).whenComplete(() {
         if (identical(_importing[aid], created)) _importing.remove(aid);
       });
       entry = created;
     }
     final active = entry;
+    final lateJoin = active.snapshot.ticket(cid) != snapshot.ticket(cid) || (active.selectionDone && !active.requested.contains(cid));
+    if (!lateJoin) active.requested.add(cid);
     active.waiters++;
-    if (cancelToken == null) {
-      return active.future.whenComplete(() => active.waiters--);
-    }
     var cancelled = false;
     return waitWithCancel(active.future, cancelToken, onCancel: () {
       cancelled = true;
       if (--active.waiters == 0) {
         if (identical(_importing[aid], active)) _importing.remove(aid);
-        active.internalCancel.cancel(cancelToken.cancelError?.error);
+        if (!active.internalCancel.isCancelled) active.internalCancel.cancel(cancelToken.cancelError?.error);
       }
-    }).whenComplete(() {
+    }).then((_) => lateJoin).whenComplete(() {
       if (!cancelled) active.waiters--;
     });
   }
 
-  Future<Content> _fetchFromApi(UnlockApiRule rule, String aid, String cid, {CancelToken? cancelToken}) async {
+  Future<Content> _fetchFromApi(UnlockApiRule rule, String aid, String cid, UnlockMatchRule match, {CancelToken? cancelToken}) async {
     final vars = {'aid': aid, 'cid': cid};
-    final raw = await _requestApi(
-      rule,
-      body: renderAddonTemplate(rule.bodyTemplate, vars),
-      query: rule.queryTemplate == null ? null : renderAddonTemplate(rule.queryTemplate!, vars),
-      accept: (value) => value.trim().isNotEmpty,
-      cancelToken: cancelToken,
-    );
-    return parseApiChapter(rule, raw);
-  }
-
-  Future<String> _requestApi(
-    UnlockApiRule rule, {
-    required String body,
-    String? query,
-    bool Function(String text)? accept,
-    CancelToken? cancelToken,
-  }) async {
+    final body = renderAddonTemplate(rule.bodyTemplate, vars);
+    final query = rule.queryTemplate == null ? null : renderAddonTemplate(rule.queryTemplate!, vars);
     final dio = _getApiDio();
     final failures = <String>[];
     for (final endpoint in rule.endpoints) {
@@ -307,11 +351,12 @@ class UnlockService {
           failures.add('$endpoint: 返回了错误页');
           continue;
         }
-        if (accept != null && !accept(text)) {
-          failures.add('$endpoint: 返回内容格式不对');
+        final parsed = parseApiChapter(rule, text);
+        if (match.matches(parsed.text, parsed.images) || (parsed.images.isEmpty && Wenku8Parser.isCopyrightLockedText(parsed.text))) {
+          failures.add('$endpoint: 返回内容不可用');
           continue;
         }
-        return text;
+        return parsed;
       } on DioException catch (e) {
         if (e.type == DioExceptionType.cancel || cancelToken?.isCancelled == true) rethrow;
         failures.add('$endpoint: ${_describeDioException(e)}');
@@ -373,17 +418,69 @@ class UnlockService {
   Future<void> _importFullText(
     UnlockFullTextRule rule,
     String aid,
-    Future<List<CatVolume>> Function(CancelToken token) catalogue, {
-    required CancelToken cancelToken,
-  }) async {
+    Future<List<CatVolume>> Function(CancelToken token) catalogue,
+    _InflightImport task,
+  ) async {
+    final bookTicket = task.snapshot.book;
+    final generation = task.generation;
+    final cancelToken = task.internalCancel;
+    void checkActive() {
+      if (cancelToken.cancelError case final error?) throw error;
+      if (generation.cancelError case final error?) throw error;
+      if (ChapterCache.ticket(aid, '').$1 != bookTicket) throw const ChapterLockedException('本书缓存已删除');
+    }
+
+    checkActive();
     final cat = await catalogue(cancelToken);
-    if (cancelToken.cancelError case final error?) throw error;
+    checkActive();
     final all = [for (final v in cat) ...v.chapters];
-    final tickets = {for (final c in all) c.cid: ChapterCache.ticket(aid, c.cid)};
-    final bookTicket = ChapterCache.ticket(aid, '').$1;
-    final bytes = await _fetchFullTextBytes(rule, aid, cancelToken: cancelToken);
-    if (cancelToken.cancelError case final error?) throw error;
-    final Map<String, ({int length, Uint8List? gzipped, String? text})> packedChapters;
+    final tickets = {for (final c in all) c.cid: task.snapshot.ticket(c.cid)};
+    final matchRule = UnlockAddonStore.current!.match;
+    final (packedChapters, title, exhausted) = await _fetchFullText(rule, aid, cat, matchRule, task, checkActive: checkActive);
+    checkActive();
+    final matched = packedChapters.keys.toList();
+    final batch = <String, ({int length, List<String> images, Uint8List? gzipped, String? text})>{};
+    var batchBytes = 0;
+    Future<void> flush() async {
+      checkActive();
+      await ChapterCache.putBatch(aid, batch, bookTicket: bookTicket, tickets: tickets, isCurrent: () => !generation.isCancelled);
+      batch.clear();
+      batchBytes = 0;
+      checkActive();
+    }
+
+    for (final cid in matched) {
+      checkActive();
+      final item = packedChapters.remove(cid)!;
+      if (tickets[cid] != ChapterCache.ticket(aid, cid)) continue;
+      if (ChapterCache.has(aid, cid)) {
+        final old = await ChapterCache.get(aid, cid);
+        final oldLocked = old != null && matchRule.matches(old.text, old.images);
+        if (old != null && !oldLocked) continue;
+      }
+      final size = item.gzipped?.length ?? item.length * 2;
+      if (batch.isNotEmpty && batchBytes + size > 1 << 20) await flush();
+      batch[cid] = (length: item.length, images: const <String>[], gzipped: item.gzipped, text: item.text);
+      batchBytes += size;
+      if (batch.length >= 32 || batchBytes >= 1 << 20) await flush();
+    }
+    if (batch.isNotEmpty) await flush();
+    checkActive();
+    // 仅当用户已经手动开启过该书的离线缓存（meta 已存在）时才刷新 meta；单章在线试读不把整本书塞进「离线缓存」列表，也不阻止自动清理
+    if (!Incognito.on && ChapterCache.offline(aid) && all.isNotEmpty) {
+      final book = LibraryStore.get(aid);
+      final seen = ReadingHistory.all().where((e) => e.aid == aid).firstOrNull;
+      final name = (book?['title'] as String?) ?? seen?.title ?? title ?? aid;
+      final img = [book?['img'] as String?, seen?.img].whereType<String>().where((e) => e.isNotEmpty).firstOrNull ?? Wenku8Parser.coverUrl(aid);
+      await ChapterCache.setMeta(aid, name, all.length, img, all.first.cid);
+    }
+    checkActive();
+    // 按需提前结束时，其他章还没试过剩下的节点，不能记成半小时缺章。
+    await _box.put('unlock:txt:$aid', {'m': matched, 'a': exhausted ? [for (final c in all) c.cid] : matched, 'ts': DateTime.now().millisecondsSinceEpoch});
+  }
+
+  Future<(_PackedChapters, String?)> _splitFullText(UnlockFullTextRule rule, Uint8List bytes, List<CatVolume> cat, UnlockMatchRule match) async {
+    final _PackedChapters packedChapters;
     final String? title;
     if (kIsWeb) {
       final (texts, t) = splitFullTextByCatalogue(
@@ -395,6 +492,7 @@ class UnlockService {
         separatorPattern: rule.separatorPattern,
         bannerContainsAny: rule.bannerContainsAny,
       );
+      texts.removeWhere((_, text) => match.matches(text, const []) || Wenku8Parser.isCopyrightLockedText(text));
       packedChapters = {for (final e in texts.entries) e.key: (length: e.value.length, gzipped: null, text: e.value)};
       title = t;
     } else {
@@ -402,72 +500,40 @@ class UnlockService {
       final (rawPacked, t) = await compute(_splitAndCompressFullTextTask, (
         data: transferable,
         catalogue: cat,
+        match: match,
         charset: rule.charset,
         decodeEntities: rule.decodeEntities,
         titlePattern: rule.titlePattern,
         separatorPattern: rule.separatorPattern,
         bannerContainsAny: rule.bannerContainsAny,
       ));
-      if (cancelToken.cancelError case final error?) throw error;
       packedChapters = {
         for (final e in rawPacked.entries) e.key: (length: e.value.length, gzipped: e.value.gzipped.materialize().asUint8List(), text: null),
       };
       title = t;
     }
-    if (cancelToken.cancelError case final error?) throw error;
     if (packedChapters.isEmpty) {
       throw ChapterLockedException(rule.mismatchMessage);
     }
-    if (ChapterCache.ticket(aid, '').$1 != bookTicket) return;
-    final matchRule = UnlockAddonStore.current?.match;
-    final matched = packedChapters.keys.toList();
-    final batch = <String, ({int length, List<String> images, Uint8List? gzipped, String? text})>{};
-    var batchBytes = 0;
-    Future<void> flush() async {
-      if (cancelToken.cancelError case final error?) throw error;
-      await ChapterCache.putBatch(aid, batch, bookTicket: bookTicket, tickets: tickets);
-      batch.clear();
-      batchBytes = 0;
-      if (cancelToken.cancelError case final error?) throw error;
-    }
-
-    for (final cid in matched) {
-      if (cancelToken.cancelError case final error?) throw error;
-      if (ChapterCache.ticket(aid, '').$1 != bookTicket) return;
-      final item = packedChapters.remove(cid)!;
-      if (ChapterCache.has(aid, cid)) {
-        final old = await ChapterCache.get(aid, cid);
-        final oldLocked = old != null && (matchRule?.matches(old.text, old.images) ?? false);
-        if (old != null && !oldLocked) continue;
-      }
-      final size = item.gzipped?.length ?? item.length * 2;
-      if (batch.isNotEmpty && batchBytes + size > 1 << 20) await flush();
-      batch[cid] = (length: item.length, images: const <String>[], gzipped: item.gzipped, text: item.text);
-      batchBytes += size;
-      if (batch.length >= 32 || batchBytes >= 1 << 20) await flush();
-    }
-    if (batch.isNotEmpty) await flush();
-    if (cancelToken.cancelError case final error?) throw error;
-    if (ChapterCache.ticket(aid, '').$1 != bookTicket) return;
-    // 仅当用户已经手动开启过该书的离线缓存（meta 已存在）时才刷新 meta；单章在线试读不把整本书塞进「离线缓存」列表，也不阻止自动清理
-    if (!Incognito.on && ChapterCache.offline(aid) && all.isNotEmpty) {
-      final book = LibraryStore.get(aid);
-      final seen = ReadingHistory.all().where((e) => e.aid == aid).firstOrNull;
-      final name = (book?['title'] as String?) ?? seen?.title ?? title ?? aid;
-      final img = [book?['img'] as String?, seen?.img].whereType<String>().where((e) => e.isNotEmpty).firstOrNull ?? Wenku8Parser.coverUrl(aid);
-      await ChapterCache.setMeta(aid, name, all.length, img, all.first.cid);
-    }
-    if (cancelToken.cancelError case final error?) throw error;
-    if (ChapterCache.ticket(aid, '').$1 != bookTicket) return;
-    await _box.put('unlock:txt:$aid', {'m': matched, 'a': [for (final c in all) c.cid], 'ts': DateTime.now().millisecondsSinceEpoch});
+    return (packedChapters, title);
   }
 
-  Future<Uint8List> _fetchFullTextBytes(UnlockFullTextRule rule, String aid, {required CancelToken cancelToken}) async {
+  Future<(_PackedChapters, String?, bool)> _fetchFullText(
+    UnlockFullTextRule rule,
+    String aid,
+    List<CatVolume> cat,
+    UnlockMatchRule match,
+    _InflightImport task, {
+    required void Function() checkActive,
+  }) async {
     final dio = _getTxtDio();
+    final cancelToken = task.internalCancel;
+    final collected = <String, ({int length, Uint8List? gzipped, String? text})>{};
+    String? title;
     Object? lastError;
     for (var i = 0; i < rule.urlTemplates.length; i++) {
       final url = renderAddonTemplate(rule.urlTemplates[i], {'aid': aid, 'node': '${i + 1}'});
-      if (cancelToken.cancelError case final error?) throw error;
+      checkActive();
       try {
         final response = await dio.get<ResponseBody>(
           url,
@@ -492,7 +558,16 @@ class UnlockService {
           lastError = ChapterLockedException('节点 ${i + 1} 返回了错误页');
           continue;
         }
-        return data;
+        checkActive();
+        final (packed, name) = await _splitFullText(rule, data, cat, match);
+        title ??= name;
+        for (final e in packed.entries) {
+          collected.putIfAbsent(e.key, () => e.value);
+        }
+        if (task.requested.every(collected.containsKey)) {
+          task.selectionDone = true;
+          return (collected, title, i == rule.urlTemplates.length - 1 && lastError == null);
+        }
       } on DioException catch (e) {
         if (e.type == DioExceptionType.cancel || cancelToken.isCancelled) rethrow;
         lastError = e;
@@ -502,6 +577,8 @@ class UnlockService {
         lastError = e;
       }
     }
+    task.selectionDone = true;
+    if (collected.isNotEmpty) return (collected, title, lastError == null);
     throw lastError ?? const ChapterLockedException('整本文本下载失败');
   }
 
@@ -569,10 +646,16 @@ class UnlockService {
   }
 }
 
+typedef _PackedChapters = Map<String, ({int length, Uint8List? gzipped, String? text})>;
+
 class _InflightImport {
-  _InflightImport(this.internalCancel);
+  _InflightImport(this.internalCancel, this.snapshot, this.generation);
 
   final CancelToken internalCancel;
+  final BookCacheSnapshot snapshot;
+  final requested = <String>{};
+  bool selectionDone = false;
+  final CancelToken generation;
   late final Future<void> future;
   int waiters = 0;
 }
@@ -580,6 +663,7 @@ class _InflightImport {
 typedef _SplitTransferArgs = ({
   TransferableTypedData data,
   List<CatVolume> catalogue,
+  UnlockMatchRule match,
   String charset,
   bool decodeEntities,
   String? titlePattern,
@@ -600,6 +684,7 @@ typedef _SplitTransferArgs = ({
   );
   final packed = <String, ({int length, TransferableTypedData gzipped})>{};
   for (final e in texts.entries) {
+    if (args.match.matches(e.value, const []) || Wenku8Parser.isCopyrightLockedText(e.value)) continue;
     final gz = Uint8List.fromList(gzip.encode(utf8.encode(e.value)));
     packed[e.key] = (length: e.value.length, gzipped: TransferableTypedData.fromList([gz]));
   }

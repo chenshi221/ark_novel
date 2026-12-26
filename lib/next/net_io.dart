@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io' show Platform;
 import 'dart:typed_data';
 
@@ -48,10 +49,15 @@ class CupertinoFallbackAdapter implements HttpClientAdapter {
 
   @override
   Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? requestStream, Future<void>? cancelFuture) async {
+    var cancelled = false;
+    if (options.cancelToken == null) unawaited(cancelFuture?.then<void>((_) => cancelled = true));
     try {
       return await primary.fetch(options, requestStream, cancelFuture);
     } catch (error) {
-      if (!_closed && requestStream == null && isSpuriousBadUrl(error, options.uri)) {
+      final safeMethod = options.method == 'GET' || options.method == 'HEAD';
+      // 共享适配器也服务普通资源 GET。文库的有副作用请求显式禁用重放。
+      final replay = safeMethod && (options.extra['allowReplay'] ?? true) == true;
+      if (!_closed && !cancelled && options.cancelToken?.isCancelled != true && replay && requestStream == null && isSpuriousBadUrl(error, options.uri)) {
         final fb = _fallback ??= _fallbackFactory();
         return fb.fetch(options, null, cancelFuture);
       }

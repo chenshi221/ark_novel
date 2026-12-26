@@ -64,12 +64,31 @@ class UpdateStore {
 
   static Map get _known => (_box.get('updates:known') as Map?) ?? {};
 
-  static Future<void> save(Map<String, int> known, List<Map> feed, {required Map<String, int> at}) => _box.putAll({
+  static Future<void> save(Map<String, int> known, List<Map> feed, {required Map<String, int> at, bool completed = true}) => _box.putAll({
     'updates:known': known,
     'updates': _distinctChapters(feed).take(300).toList(),
-    'updates:check': DateTime.now().millisecondsSinceEpoch,
+    if (completed) 'updates:check': DateTime.now().millisecondsSinceEpoch,
     for (final e in at.entries) 'updates:at:${e.key}': e.value,
   });
+
+  /// 用原来的 vols:aid 作为 CID 基准，和本书发现的动态、章数一起提交。
+  /// 动态排在基准之前，即使写磁盘时中断，重查也只会遇到可去重的旧动态。
+  static Future<void> _commitBook(String aid, int? before, int count, List<Map> additions, Map<String, Object> catalogue) async {
+    final writes = <String, Object>{};
+    if (additions.isNotEmpty) {
+      final rows = _distinctChapters([...additions.reversed, ..._rows]).toList();
+      final order = {for (final (i, row) in rows.indexed) row: i};
+      rows.sort((a, b) {
+        final byTime = (b['time'] as int).compareTo(a['time'] as int);
+        return byTime != 0 ? byTime : order[a]!.compareTo(order[b]!);
+      });
+      writes['updates'] = rows.take(300).toList();
+      writes['updates:at:$aid'] = additions.first['time'] as int;
+    }
+    if (before != count && _known[aid] == before) writes['updates:known'] = (knownCounts()..[aid] = count);
+    writes.addAll(catalogue);
+    if (writes.isNotEmpty) await _box.putAll(writes);
+  }
 
   /// 只存基准，不算检查完成。
   static Future<void> saveBaseline(Map<String, int> known) => _box.put('updates:known', known);
@@ -81,7 +100,7 @@ class UpdateStore {
 
   /// 打开详情页或分卷页拿到最新目录时顺手刷新这本书的已知总章数，避免读完最新章回到书架仍挂着旧未读角标。
   static Future<void> noteKnownCount(String aid, int count) async {
-    if (!LibraryStore.contains(aid) || count <= 0 || known(aid) == count) return;
+    if (!LibraryStore.contains(aid) || count <= 0 || known(aid) >= count) return;
     final next = knownCounts()..[aid] = count;
     await _box.put('updates:known', next);
   }
@@ -191,24 +210,13 @@ class UpdateController extends Notifier<UpdateProgress> {
         for (final b in all)
           if ((only == null ? _catOk(b) && !(firstRun && known.containsKey(b.aid)) : only.contains(b.aid)) && _wanted(b, known)) b.aid: (title: b.title, img: b.img),
       };
-      final recorded = {for (final e in UpdateStore._rows) (e['aid'], e['cid'])};
-      final checked = <String, ({int? before, int after})>{};
-      Map<String, int> mergedKnown() {
-        final latest = UpdateStore.knownCounts();
-        for (final e in checked.entries) {
-          if (latest[e.key] == e.value.before) latest[e.key] = e.value.after;
-        }
-        return latest..removeWhere((aid, _) => !LibraryStore.contains(aid));
-      }
-      final at = <String, int>{};
-      final fresh = <Map>[];
       var succeeded = 0;
       var consecutiveErrors = 0;
       var circuitBroken = false;
       Object? lastErr;
       total = books.length;
       state = UpdateProgress(running: true, total: total);
-      // 逐本检查（Wenku8Client 节流器本身单通道串行），每 4 本存一次基准进度；遇 CF/429 立即中止，连续 3 次网络错误自动熔断
+      // 逐本检查并提交。遇 CF/429 立即中止，连续 3 次网络错误自动熔断。
       final entries = books.entries.toList();
       for (final e in entries) {
         if (!ref.mounted) return;
@@ -219,6 +227,7 @@ class UpdateController extends Notifier<UpdateProgress> {
             continue;
           }
           final before = UpdateStore._known[e.key] as int?;
+          final oldCids = {for (final v in Volumes.of(e.key)) ...v.cids};
           final api = ref.read(apiProvider);
           final cat = await runInBackground(() => api.catalogue(e.key, fresh: true, cancelToken: cancelToken));
           if (!ref.mounted) return;
@@ -227,30 +236,26 @@ class UpdateController extends Notifier<UpdateProgress> {
             done++;
             continue;
           }
-          await Volumes.saveCatalogue(e.key, cat);
-          if (!ref.mounted) return;
+          Volumes.validateCatalogue(e.key, cat);
           final chapters = cat.expand((v) => v.chapters).toList();
-          consecutiveErrors = 0;
-          succeeded++;
-          if (before != null && chapters.length > before) {
+          final fresh = <Map>[];
+          if (before != null) {
             final now = DateTime.now().millisecondsSinceEpoch;
-            for (final c in chapters.skip(before)) {
-              if (!recorded.add((e.key, c.cid))) continue;
-              at[e.key] = now;
+            final additions = oldCids.isEmpty ? chapters.skip(before) : chapters.where((c) => !oldCids.contains(c.cid));
+            late final recorded = {for (final row in UpdateStore._rows) if (row['aid'] == e.key) row['cid']};
+            for (final c in additions) {
+              if (!recorded.add(c.cid)) continue;
               fresh.add({'aid': e.key, 'title': e.value.title, 'img': e.value.img, 'chapter': c.title, 'cid': c.cid, 'time': now});
             }
           }
-          checked[e.key] = (before: before, after: chapters.length);
+          await Volumes.saveCatalogue(e.key, cat, commit: (rows) => UpdateStore._commitBook(e.key, before, chapters.length, fresh, rows));
+          if (!ref.mounted) return;
+          consecutiveErrors = 0;
+          succeeded++;
         } catch (err) {
           if (!ref.mounted) return;
           if (_cancelled || (err is DioException && err.type == DioExceptionType.cancel)) break;
-          if (_shouldAbortImmediately(err)) {
-            if (firstRun && succeeded > 0) {
-              await UpdateStore.saveBaseline(mergedKnown());
-              if (!ref.mounted) return;
-            }
-            rethrow;
-          }
+          if (_shouldAbortImmediately(err)) rethrow;
           lastErr = err;
           consecutiveErrors++;
           if (consecutiveErrors >= _maxConsecutiveErrors) {
@@ -260,27 +265,15 @@ class UpdateController extends Notifier<UpdateProgress> {
           }
         }
         done++;
-        if (firstRun && succeeded > 0 && (done % 4 == 0 || done == entries.length)) {
-          await UpdateStore.saveBaseline(mergedKnown());
-          if (!ref.mounted) return;
-        }
         state = UpdateProgress(running: true, done: done, total: total);
       }
 
       if (!ref.mounted) return;
       if (_cancelled || cancelToken.isCancelled) {
-        if (firstRun && succeeded > 0) {
-          await UpdateStore.saveBaseline(mergedKnown());
-          if (!ref.mounted) return;
-        }
         state = UpdateProgress(done: done, total: total);
         return;
       }
       if (circuitBroken) {
-        if (firstRun && succeeded > 0) {
-          await UpdateStore.saveBaseline(mergedKnown());
-          if (!ref.mounted) return;
-        }
         state = UpdateProgress(done: done, total: total, error: '连续多次网络错误，已中止检查：${friendlyError(lastErr!)}', errorObject: lastErr);
         return;
       }
@@ -288,21 +281,8 @@ class UpdateController extends Notifier<UpdateProgress> {
         state = UpdateProgress(done: done, total: total, error: '检查更新失败：${friendlyError(lastErr)}', errorObject: lastErr);
         return;
       }
-      fresh.removeWhere((e) => !LibraryStore.contains(e['aid'] as String));
-      at.removeWhere((aid, _) => !LibraryStore.contains(aid));
-      final latestFeed = UpdateStore._rows.toList();
-      final existing = {for (final row in latestFeed) (row['aid'], row['cid'])};
-      final rows = [
-        ...fresh.reversed.where((row) => !existing.contains((row['aid'], row['cid']))),
-        ...latestFeed,
-      ];
-      // 同毫秒发现的章节保持原目录倒序。
-      final order = {for (final (i, row) in rows.indexed) row: i};
-      rows.sort((a, b) {
-        final byTime = (b['time'] as int).compareTo(a['time'] as int);
-        return byTime != 0 ? byTime : order[a]!.compareTo(order[b]!);
-      });
-      await UpdateStore.save(mergedKnown(), rows, at: at);
+      final latest = UpdateStore.knownCounts()..removeWhere((aid, _) => !LibraryStore.contains(aid));
+      await UpdateStore.save(latest, UpdateStore._rows.toList(), at: {});
       if (!ref.mounted) return;
       state = UpdateProgress(done: done, total: total);
     } catch (e) {

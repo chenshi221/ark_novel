@@ -1,8 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io' show Platform;
 
-import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/foundation.dart' show TargetPlatform, defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart' hide Text;
 import 'package:flutter/services.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart';
@@ -11,10 +10,18 @@ import 'package:go_router/go_router.dart';
 
 import '../../data/wenku8/wenku8_client.dart';
 import '../../models/common/wenku8_node.dart';
+import '../cache.dart';
 import '../image_cache.dart';
 import '../session.dart';
 import '../web_fetch.dart';
 import '../text.dart';
+
+/// 与 net_io.dart 的 Cronet / NSURLSession 适配器支持范围保持一致。
+bool get nativeNetworkSupported => !kIsWeb && const {TargetPlatform.android, TargetPlatform.iOS, TargetPlatform.macOS}.contains(defaultTargetPlatform);
+
+bool get webViewUsesSystemProxy => !kIsWeb && const {TargetPlatform.windows, TargetPlatform.macOS, TargetPlatform.iOS}.contains(defaultTargetPlatform);
+
+const webViewProxyNote = '内置登录和验证页（WebView）使用系统代理，不会沿用 App 内的 HTTP 代理。请保持两者的出口 IP 一致。';
 
 class WebSessionResult {
   const WebSessionResult(this.cookies, this.userAgent, {this.origin});
@@ -167,17 +174,16 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
     if (_events.length > 12) _events.removeAt(0);
   }
 
-  String _appleProxyNote() {
-    if (kIsWeb || !(Platform.isIOS || Platform.isMacOS)) return '';
+  String _proxyNote() {
+    if (!webViewUsesSystemProxy) return '';
     final proxy = ref.read(sessionStoreProvider).proxy;
-    return proxy.isEmpty ? '' : '（提示：当前平台验证页走系统网络，请确保系统代理出口与 App 内代理一致）';
+    return proxy.isEmpty ? '' : ' $webViewProxyNote';
   }
 
   @override
   void initState() {
     super.initState();
-    final note = _appleProxyNote();
-    _hint = (widget.isLogin ? '正在打开登录页，如遇人机验证请点击通过…' : '请在页面中完成人机验证，通过后将自动返回…') + note;
+    _hint = widget.isLogin ? '正在打开登录页，如遇人机验证请点击通过…' : '请在页面中完成人机验证，通过后将自动返回…';
     _prepare();
   }
 
@@ -188,6 +194,8 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
         _waitForPage();
         setState(() => _ready = true);
       }
+    } on StateError catch (error) {
+      _showLoadFailure(error.message);
     } catch (_) {
       _showLoadFailure('内置网页初始化失败，请重试');
     }
@@ -197,7 +205,7 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
     await applyWebViewProxy(ref.read(sessionStoreProvider).proxy);
     final webUri = WebUri(widget.url);
     if (widget.isLogin) {
-      await clearWebViewLoginCookies();
+      await clearWebViewLoginCookies(verify: true);
     } else {
       // 验证模式：清掉已失效的旧 cf_clearance，避免刚打开就误判已经通过验证；同时同步本地登录 cookie，避免主站把验证页踢去登录页
       for (final u in [webUri, WebUri('https://$_root/')]) {
@@ -208,6 +216,8 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
       }
       if (isMainSiteHost(_host)) {
         await syncWebViewLoginCookies(ref.read(sessionStoreProvider).cookie, ['https://$_host', 'https://www.wenku8.net', 'https://www.wenku8.cc']);
+      } else {
+        await ensureWebViewCookiesClean();
       }
     }
   }
@@ -360,7 +370,7 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
       if (mounted) {
         setState(() {
           _blocked = false;
-          _hint = '请点击完成页面中的 Cloudflare 人机验证，通过后将自动继续…${_appleProxyNote()}';
+          _hint = '请点击完成页面中的 Cloudflare 人机验证，通过后将自动继续…';
         });
       }
       return;
@@ -463,7 +473,7 @@ class _LoginWebViewPageState extends ConsumerState<LoginWebViewPage> {
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
-                          _hint,
+                          '$_hint${_proxyNote()}',
                           style: Theme.of(context).textTheme.bodySmall?.copyWith(color: _blocked ? Theme.of(context).colorScheme.error : null),
                         ),
                       ),
@@ -561,17 +571,16 @@ class VerifyPage extends ConsumerWidget {
         } else if (origin != null) {
           final store = ref.read(sessionStoreProvider);
           final jar = ref.read(imageCookieJarProvider);
-          if (r.cookies.isNotEmpty) {
-            await store.setCfCookie(origin, r.cookies);
-            await jar.saveFromResponse(Uri.parse(origin), Wenku8Client.parseCookieString(r.cookies));
-          }
+          await store.acceptImageCookies(jar, origin, r.cookies);
           final ua = r.userAgent;
           if (ua != null && ua.isNotEmpty && ua != store.userAgent) {
             await store.setUserAgent(ua);
             ref.read(wenku8ClientProvider).dio.options.headers['User-Agent'] = ua;
           }
         }
-        if (context.mounted) context.pop(true);
+        if (!context.mounted) return;
+        if (ref.exists(downloadProvider)) ref.read(downloadProvider.notifier).resumeAfterVerification();
+        context.pop(true);
       },
     );
   }

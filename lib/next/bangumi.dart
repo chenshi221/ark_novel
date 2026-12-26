@@ -506,6 +506,8 @@ class _Semaphore {
   }
 }
 
+typedef _SeriesResult = ({BgmSeries? series, bool searched});
+
 /// 去 Bangumi（bgm.tv）找各卷封面：文库没插图的卷（受限书、没有插图章节的卷）只有一张很小的书封。
 /// 一本书只查一次（搜系列、取各卷），结果存在 `bgm:aid`；没找到也记下，30 天后再试；网络出错不记，下次再试。
 class BangumiCovers {
@@ -513,7 +515,7 @@ class BangumiCovers {
 
   final Dio _dio;
   final Duration rateLimitBase;
-  final _running = <String, _InflightCall<BgmSeries?>>{};
+  final _running = <String, _InflightCall<_SeriesResult>>{};
   final _runningInfo = <String, _InflightCall<BgmSubjectInfo?>>{};
   final _runningChars = <String, _InflightCall<List<BgmCharacter>>>{};
   final _revalidatingSeries = <String>{};
@@ -537,9 +539,16 @@ class BangumiCovers {
   static const seriesCacheTtl = Duration(days: 30);
 
   /// 网站上的原书名（不是自己改的显示名）：书架、统计、离线缓存里有哪个用哪个
-  static String? bookTitle(String aid) =>
-      (Hive.isBoxOpen('session') ? (LibraryStore.get(aid)?['title'] as String?) ?? ReadingStats.meta(aid)?.title : null) ??
-      (Hive.isBoxOpen('chapter_index') ? ChapterCache.metaOf(aid)?.$1 : null);
+  static String? bookTitle(String aid) {
+    if (Hive.isBoxOpen('session')) {
+      final title = (LibraryStore.get(aid)?['title'] as String?)?.trim();
+      if (title != null && title.isNotEmpty) return title;
+      final saved = ReadingStats.meta(aid)?.title.trim();
+      if (saved != null && saved.isNotEmpty) return saved;
+    }
+    final offline = ChapterCache.metaOf(aid)?.$1.trim();
+    return offline == null || offline.isEmpty ? null : offline;
+  }
 
   static BgmSeries? _parseSeries(Map? m) {
     if (m == null || (m['id'] as num?)?.toInt() == 0) return null;
@@ -592,7 +601,7 @@ class BangumiCovers {
       _boxOpen ? _parseCharacters(await MetaCache.getMap('bgm_chars:$aid')) : null;
 
   /// 同一本书同时要几次（几卷一起补、信息卡与封面队列并发）只查一次；全局最多同时查 2 本书。
-  Future<BgmSeries?> series(String aid) => _seriesSingleFlight(aid);
+  Future<BgmSeries?> series(String aid) async => (await _seriesSingleFlight(aid)).series;
 
   /// 通用引用计数单飞合并：多调用方并发共享同一在途任务，全部取消时才取消底层 `internalCancel`。
   /// 若已有无标题任务正在执行而本次携带标题，或本次 `forceRefresh == true` 而旧任务非强刷，均不复用旧任务。
@@ -646,14 +655,14 @@ class BangumiCovers {
   }
 
   /// 在已有单飞任务时直接复用；统一在单飞层获取 `_bookSem`，避免外层持锁等待内部信号量产生 AB-BA 死锁。
-  Future<BgmSeries?> _seriesSingleFlight(
+  Future<_SeriesResult> _seriesSingleFlight(
     String aid, {
     String? fallbackTitle,
     CancelToken? cancelToken,
   }) {
     final hasFallback = fallbackTitle != null && fallbackTitle.trim().isNotEmpty;
     final hasTitle = hasFallback || (bookTitle(aid)?.trim().isNotEmpty ?? false);
-    return _runSingleFlight<BgmSeries?>(
+    return _runSingleFlight<_SeriesResult>(
       _running,
       aid,
       (internalCancel) => _bookSem.run(() => _series(aid, fallbackTitle: fallbackTitle, cancelToken: internalCancel), internalCancel),
@@ -696,9 +705,11 @@ class BangumiCovers {
     }
     final stale = _parseInfo(cachedMap);
     try {
-      final s = await _seriesSingleFlight(aid, fallbackTitle: fallbackTitle, cancelToken: cancelToken);
+      final result = await _seriesSingleFlight(aid, fallbackTitle: fallbackTitle, cancelToken: cancelToken);
       if (cancelToken?.cancelError case final error?) throw error;
+      final s = result.series;
       if (s == null) {
+        if (!result.searched) return stale;
         if (_boxOpen) await MetaCache.putMap('bgm_info:$aid', {'id': 0, 't': DateTime.now().millisecondsSinceEpoch});
         return null;
       }
@@ -759,7 +770,7 @@ class BangumiCovers {
         }
       }
     }
-    final s = await _seriesSingleFlight(aid, fallbackTitle: fallbackTitle, cancelToken: cancelToken);
+    final s = (await _seriesSingleFlight(aid, fallbackTitle: fallbackTitle, cancelToken: cancelToken)).series;
     if (s == null) return const [];
     return _bookSem.run(() async {
       final raw = ((await _request(cancelToken, () => _dio.get<List>('$_api/subjects/${s.id}/characters', cancelToken: cancelToken))).data ?? const []).whereType<Map>().toList();
@@ -899,7 +910,7 @@ class BangumiCovers {
     }
   }
 
-  Future<BgmSeries?> _series(String aid, {String? fallbackTitle, CancelToken? cancelToken}) async {
+  Future<_SeriesResult> _series(String aid, {String? fallbackTitle, CancelToken? cancelToken}) async {
     final m = _boxOpen ? await MetaCache.getMap('bgm:$aid') : null;
     if (cancelToken?.cancelError case final error?) throw error;
     if (m != null && (m['id'] as num?)?.toInt() != 0) {
@@ -909,11 +920,13 @@ class BangumiCovers {
       if (m['x'] == null || t <= 0 || elapsed < 0 || elapsed >= seriesCacheTtl.inMilliseconds) {
         unawaited(_revalidateSeries(aid, id, m));
       }
-      return _parseSeries(m);
+      return (series: _parseSeries(m), searched: false);
     }
-    if (m != null && DateTime.now().millisecondsSinceEpoch - ((m['t'] as num?)?.toInt() ?? 0) < seriesCacheTtl.inMilliseconds) return null;
-    final title = bookTitle(aid) ?? fallbackTitle;
-    if (title == null || title.trim().isEmpty) return null;
+    if (m != null && DateTime.now().millisecondsSinceEpoch - ((m['t'] as num?)?.toInt() ?? 0) < seriesCacheTtl.inMilliseconds) {
+      return (series: null, searched: false);
+    }
+    final title = bookTitle(aid) ?? fallbackTitle?.trim();
+    if (title == null || title.isEmpty) return (series: null, searched: false);
     // 有两个译名时先用拆开的（Bangumi 上的中文名多是其中一个），再用整个书名；
     // 优先匹配系列小说（series == true），都未命中时兜底匹配单卷小说（platform == '小说'）。
     Map? fallbackSingle;
@@ -923,16 +936,16 @@ class BangumiCovers {
       final hit = pickBgmNovelHit(list);
       if (hit == null) continue;
       if (hit['series'] == true) {
-        return _saveSeriesHit(aid, hit, cancelToken: cancelToken);
+        return (series: await _saveSeriesHit(aid, hit, cancelToken: cancelToken), searched: true);
       }
       fallbackSingle ??= hit;
     }
     if (fallbackSingle != null) {
-      return _saveSeriesHit(aid, fallbackSingle, cancelToken: cancelToken);
+      return (series: await _saveSeriesHit(aid, fallbackSingle, cancelToken: cancelToken), searched: true);
     }
     if (cancelToken?.cancelError case final error?) throw error;
     if (_boxOpen) await MetaCache.putMap('bgm:$aid', {'id': 0, 't': DateTime.now().millisecondsSinceEpoch});
-    return null;
+    return (series: null, searched: true);
   }
 
   Future<BgmSeries?> _saveSeriesHit(String aid, Map hit, {CancelToken? cancelToken}) async {
