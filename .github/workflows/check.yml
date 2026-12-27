@@ -86,8 +86,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # 第 0 个任务做分析，其余任务按文件平分全量测试。
-        task: [analyze, test-1, test-2, test-3]
+        # PR 优先反馈速度。预热、周检和手动检查仍用一台机器跑完分析与全量测试。
+        task: ${{ fromJSON(github.event_name == 'pull_request' && '["analyze","test-1","test-2","test-3","test-4"]' || '["full"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -102,11 +102,14 @@ jobs:
           cache: true
       - run: flutter pub get
       - name: Analyze
-        if: matrix.task == 'analyze'
+        if: strategy.job-index == 0
         run: flutter analyze --no-pub
-      - name: Test
-        if: matrix.task != 'analyze'
+      - name: Test shard
+        if: strategy.job-index > 0
         run: python3 .github/scripts/flutter_shard.py ${{ strategy.job-index }} $((${{ strategy.job-total }} - 1))
+      - name: Test full suite
+        if: matrix.task == 'full'
+        run: flutter test --no-pub
 
   # 分支保护只要求 check 和三端构建。即使前置任务失败或跳过也要给出明确结论。
   check:
