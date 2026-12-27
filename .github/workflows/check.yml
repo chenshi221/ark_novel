@@ -192,6 +192,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-nuget-downloads-
 
+      # /MP 只并行编译单个项目的源文件。让 MSBuild 在 Windows 的 4 个核上并行构建独立项目。
+      - name: Enable parallel Windows builds
+        if: matrix.platform == 'windows' && contains(needs.preflight.outputs.platforms, matrix.platform)
+        shell: bash
+        run: echo 'CMAKE_BUILD_PARALLEL_LEVEL=4' >> "$GITHUB_ENV"
+
       - name: Build
         if: matrix.platform != 'android' && contains(needs.preflight.outputs.platforms, matrix.platform)
         run: flutter build ${{ matrix.args }} -t lib/next/main.dart

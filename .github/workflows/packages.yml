@@ -101,6 +101,10 @@ jobs:
       - name: Restore locked dependencies
         working-directory: source
         run: flutter pub get --enforce-lockfile
+      - name: Enable parallel Windows builds
+        if: matrix.platform == 'windows'
+        shell: bash
+        run: echo 'CMAKE_BUILD_PARALLEL_LEVEL=4' >> "$GITHUB_ENV"
       - name: Build release from the tag
         working-directory: source
         run: flutter build ${{ matrix.args }} --release --no-pub --split-debug-info=build/app/outputs/symbols -t lib/next/main.dart
