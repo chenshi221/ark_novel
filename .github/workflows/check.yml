@@ -54,6 +54,7 @@ jobs:
           bash .github/scripts/test-release-metadata.sh
           bash .github/scripts/test-branches.sh
           bash .github/scripts/test-build.sh
+          python3 -B -m unittest discover -s .github/scripts
           python3 -B -m unittest discover -s tool/release
           bash -n tool/release/android.sh
           bash -n tool/release/macos.sh
@@ -79,36 +80,54 @@ jobs:
           echo "platforms=$platforms" >> "$GITHUB_OUTPUT"
           echo "skip_flutter=$skip_flutter" >> "$GITHUB_OUTPUT"
 
-  check:
+  flutter:
     needs: preflight
-    if: always()
+    if: needs.preflight.outputs.skip_flutter == 'false'
+    strategy:
+      fail-fast: false
+      matrix:
+        # PR 优先反馈速度。预热、周检和手动检查仍用一台机器跑完分析与全量测试。
+        task: ${{ fromJSON(github.event_name == 'pull_request' && '["analyze","test-1","test-2","test-3","test-4"]' || '["full"]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      # 分支保护接受 skipped，因此前置检查出错时须显式标红已有的 check。
-      - name: Require successful preflight
-        if: needs.preflight.result != 'success'
-        run: exit 1
-
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: needs.preflight.outputs.skip_flutter != 'true'
         with:
-          persist-credentials: false # 后面的 pub get、Gradle 跑的是第三方代码，不把令牌留在 .git/config 里
+          persist-credentials: false
 
       - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
-        if: needs.preflight.outputs.skip_flutter != 'true'
         with:
           flutter-version: '3.47.4'
           channel: stable
           cache: true
-      - if: needs.preflight.outputs.skip_flutter != 'true'
-        run: flutter pub get
+      - run: flutter pub get
       - name: Analyze
-        if: needs.preflight.outputs.skip_flutter != 'true'
+        if: strategy.job-index == 0
         run: flutter analyze --no-pub
-      - name: Test
-        if: needs.preflight.outputs.skip_flutter != 'true'
+      - name: Test shard
+        if: strategy.job-index > 0
+        run: python3 .github/scripts/flutter_shard.py ${{ strategy.job-index }} $((${{ strategy.job-total }} - 1))
+      - name: Test full suite
+        if: matrix.task == 'full'
         run: flutter test --no-pub
+
+  # 分支保护只要求 check 和三端构建。即使前置任务失败或跳过也要给出明确结论。
+  check:
+    needs: [preflight, flutter]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require successful preflight and Flutter checks
+        env:
+          PREFLIGHT: ${{ needs.preflight.result }}
+          SKIP: ${{ needs.preflight.outputs.skip_flutter }}
+          FLUTTER_RESULT: ${{ needs.flutter.result }}
+        run: |
+          case "$PREFLIGHT/$SKIP/$FLUTTER_RESULT" in
+            success/false/success|success/true/skipped) exit 0 ;;
+            *) echo "::error::preflight=$PREFLIGHT, skip_flutter=$SKIP, flutter=$FLUTTER_RESULT"; exit 1 ;;
+          esac
 
   build:
     name: build (${{ matrix.platform }})
